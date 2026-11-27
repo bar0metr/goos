@@ -891,6 +891,15 @@ long_directory=$(awk 'BEGIN { for (i = 0; i < 200; i++) printf "d" }')
 	done
 	sleep 1
 	printf 'echo arena-stress-complete\n'
+	# Hold the pipe open until the guest reports the marker. Closing it turns
+	# into stdin EOF, and the emulator exits with the guest's backlog still
+	# unread, so the last commands never run.
+	waited=0
+	while [ "$waited" -lt 5400 ]; do
+		grep -q '^arena-stress-complete$' "$log" 2>/dev/null && break
+		sleep 1
+		waited=$((waited + 1))
+	done
 ) | qemu-system-x86_64 -machine q35 -smp "$smp" -accel tcg,thread=multi -m "$memory" \
 	-drive "if=pflash,format=raw,readonly=on,file=$firmware" \
 	-drive "if=none,id=goosdisk,format=raw,file=$disk" \
