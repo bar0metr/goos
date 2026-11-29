@@ -362,12 +362,6 @@ func launchRemoteWorker(worker *remoteWorker, executable supervisor.Executable) 
 	notifyRemoteCounts()
 }
 
-// bindRemotePrincipal revalidates the username+key the worker authenticated
-// with against the current committed identity snapshot and fetches the full
-// principal. It binds the result to the worker only on success. A disabled,
-// missing, removed-key, recreated, corrupt or unavailable account fails closed,
-// and a worker-supplied name or AccountID never chooses the grant: the whole
-// decision is re-derived from the identity database at admission.
 // consumeAdmission accepts exactly the outstanding record for this worker and
 // clears it, so a second Authenticate with the same token fails. A mismatched
 // token, name or key also clears the record: an uncertain admission never
@@ -387,29 +381,36 @@ func (worker *remoteWorker) consumeAdmission(token uint64, username []byte, key 
 	return pending, true
 }
 
-func bindRemotePrincipal(worker *remoteWorker, username []byte, key [32]byte, pendingEpoch [16]byte, pendingAccount uint64) remoteapi.Result {
+// resolveRemotePrincipal revalidates the username+key against the current
+// committed identity snapshot and returns the full principal candidate. It
+// never mutates the worker: the caller installs the candidate only after the
+// registry Authenticate commits. A disabled, missing, removed-key, recreated,
+// corrupt or unavailable account fails closed, and a worker-supplied name or
+// AccountID never chooses the grant: the whole decision is re-derived from the
+// identity database at admission.
+func resolveRemotePrincipal(username []byte, key [32]byte, pendingEpoch [16]byte, pendingAccount uint64) (remotePrincipal, remoteapi.Result) {
 	// One coherent authorize-and-resolve: the key authorization and the
 	// principal record come from the same committed snapshot, so a concurrent
 	// key removal or account change cannot authorize one state and bind another.
 	record, result := identityAuthorizeAndResolve(username, key)
 	if result != identityproto.ResultOK {
 		if result == identityproto.ResultUnavailable || result == identityproto.ResultUnprovisioned {
-			return remoteapi.ResultUnavailable
+			return remotePrincipal{}, remoteapi.ResultUnavailable
 		}
-		return remoteapi.ResultPermissionDenied
+		return remotePrincipal{}, remoteapi.ResultPermissionDenied
 	}
 	// The probed record must still be the same identity in the same database
 	// epoch; a changed epoch or AccountID means deletion and recreation, which
 	// fails the outstanding admission even if the same key was re-added.
 	if record.Epoch != pendingEpoch || record.AccountID != pendingAccount {
-		return remoteapi.ResultPermissionDenied
+		return remotePrincipal{}, remoteapi.ResultPermissionDenied
 	}
 	if record.Kind != identityproto.RecordAccount || !record.Enabled || record.AccountID == 0 ||
 		record.UID == 0 || record.GID == 0 || len(record.Name) == 0 || len(record.Home) == 0 ||
 		len(record.Name) > identity.MaxName || len(record.Home) > identity.MaxHome ||
 		len(record.Groups) > identity.MaxSupplementaryGroups ||
 		!remotepolicy.ValidSFTPRoot(string(record.Home)) {
-		return remoteapi.ResultPermissionDenied
+		return remotePrincipal{}, remoteapi.ResultPermissionDenied
 	}
 	principal := remotePrincipal{
 		AccountID:  record.AccountID,
@@ -422,9 +423,7 @@ func bindRemotePrincipal(worker *remoteWorker, username []byte, key [32]byte, pe
 	copy(principal.Groups[:], record.Groups)
 	principal.HomeLen = uint8(copy(principal.Home[:], record.Home))
 	principal.NameLen = uint8(copy(principal.Name[:], record.Name))
-	worker.principal = principal
-	worker.principalBound = true
-	return remoteapi.ResultOK
+	return principal, remoteapi.ResultOK
 }
 
 // principalSessionIdentity is the trusted immutable VFS principal a session
@@ -435,20 +434,18 @@ func principalSessionIdentity(principal *remotePrincipal) vfs.SessionIdentity {
 }
 
 // remoteShellAuthority is the restricted VFS authority of a shell or exec
-// session: the validated account home read-write, the additional-volume root
-// read-write as the shared writable storage grant, and the program tree
-// read-only so the shell can read the command index and resolve programs
-// (ADR 0234).
+// session: the validated account home read-write (its root) and the program
+// tree read-only so the shell can read the command index and resolve programs
+// (ADR 0234). No other writable subtree is granted; additional storage is an
+// explicit trusted grant applied separately, never a default.
 func remoteShellAuthority(home []byte) (vfs.Authority, bool) {
 	authority, ok := vfs.RootedAuthority(home)
 	if !ok {
 		return authority, false
 	}
-	authority.Positives[0].Rights = vfs.Read | vfs.Write
-	authority.Positives[0].Size = uint8(copy(authority.Positives[0].Path[:], []byte("/mnt")))
-	authority.Positives[1].Rights = vfs.Read
-	authority.Positives[1].Size = uint8(copy(authority.Positives[1].Path[:], []byte("/system")))
-	authority.PositiveCount = 2
+	authority.Positives[0].Rights = vfs.Read
+	authority.Positives[0].Size = uint8(copy(authority.Positives[0].Path[:], []byte("/system")))
+	authority.PositiveCount = 1
 	return authority, true
 }
 
@@ -573,27 +570,34 @@ func pollRemoteWorker(worker *remoteWorker) {
 	case remoteapi.OperationAuthenticate:
 		// Accept only the matching outstanding record, consume it once, then
 		// revalidate the same identity against the current committed snapshot.
-		// The probe's allowed reply is never sufficient for admission.
+		// The probe's allowed reply is never sufficient for admission. The
+		// principal is installed exactly once, only after the registry
+		// Authenticate commits, so a rejected transition never leaves a
+		// partially admitted worker.
 		pending, ok := worker.consumeAdmission(request.Token, request.Username[:request.UserSize], request.Key)
 		if !ok {
 			result = remoteapi.ResultPermissionDenied
 			break
 		}
-		result = bindRemotePrincipal(worker, request.Username[:request.UserSize], request.Key, pending.epoch, pending.account)
-		if result != remoteapi.ResultOK {
+		principal, resolve := resolveRemotePrincipal(request.Username[:request.UserSize], request.Key, pending.epoch, pending.account)
+		if resolve != remoteapi.ResultOK {
+			result = resolve
 			break
 		}
 		result = remoteRegistry.Authenticate(worker.id, worker.owner, int(worker.limit))
-		if result == remoteapi.ResultOK {
-			notifyRemoteCounts()
-		}
-	case remoteapi.OperationOpen:
-		result = remoteRegistry.CheckOpen(worker.id, worker.owner, request.Mode, request.Geometry)
 		if result != remoteapi.ResultOK {
 			break
 		}
-		if request.Mode == remoteapi.ModeSFTP && !worker.principalBound {
+		worker.principal = principal
+		worker.principalBound = true
+		notifyRemoteCounts()
+	case remoteapi.OperationOpen:
+		if !worker.principalBound {
 			result = remoteapi.ResultPermissionDenied
+			break
+		}
+		result = remoteRegistry.CheckOpen(worker.id, worker.owner, request.Mode, request.Geometry)
+		if result != remoteapi.ResultOK {
 			break
 		}
 		if remoteTasks()+1 > supervisor.RemoteTaskLimit {

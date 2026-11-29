@@ -216,13 +216,13 @@ func TestAdmissionBindsThroughCoherentLookup(t *testing.T) {
 	var body *ast.FuncDecl
 	for _, declaration := range file.Decls {
 		function, ok := declaration.(*ast.FuncDecl)
-		if ok && function.Name.Name == "bindRemotePrincipal" {
+		if ok && function.Name.Name == "resolveRemotePrincipal" {
 			body = function
 			break
 		}
 	}
 	if body == nil {
-		t.Fatal("bindRemotePrincipal not found")
+		t.Fatal("resolveRemotePrincipal not found")
 	}
 	var coherent, splitAuthorize, splitResolve int
 	ast.Inspect(body, func(node ast.Node) bool {
@@ -245,10 +245,10 @@ func TestAdmissionBindsThroughCoherentLookup(t *testing.T) {
 		return true
 	})
 	if coherent != 1 {
-		t.Fatalf("bindRemotePrincipal makes %d coherent authorize-and-resolve calls, want 1", coherent)
+		t.Fatalf("resolveRemotePrincipal makes %d coherent authorize-and-resolve calls, want 1", coherent)
 	}
 	if splitAuthorize != 0 || splitResolve != 0 {
-		t.Fatalf("bindRemotePrincipal still splits authorization (%d) from resolution (%d)", splitAuthorize, splitResolve)
+		t.Fatalf("resolveRemotePrincipal still splits authorization (%d) from resolution (%d)", splitAuthorize, splitResolve)
 	}
 }
 

@@ -223,7 +223,22 @@ func launchExecutable(executable supervisor.Executable, processName string, loca
 			principal := &launchingJob.session.principal
 			authority, valid := remoteShellAuthority(principal.Home[:principal.HomeLen])
 			if !valid {
-				authority = vfs.Authority{}
+				// An account launch whose home cannot form a rooted authority
+				// is denied, never widened to an unrestricted session.
+				syslog.Error("APP_VFS_AUTHORITY_INVALID")
+				closeOpen(hostnameConfig)
+				closeOpen(remoteAdmin)
+				closeOpen(identityAdmin)
+				closeOpen(identityLookup)
+				closeOpen(netSession)
+				closeOpen(resolveSession)
+				closeUDP(udpSession)
+				closeUDP(tcpSession)
+				sys.HandleClose(checkBlock)
+				if useBlockCheck {
+					manager.CancelStop(filesystemName)
+				}
+				return 0, 0, supervisor.LaunchCapabilityInstallFailed
 			}
 			session, reason = openAccountSession(authority, principalSessionIdentity(principal))
 		} else {
