@@ -68,6 +68,21 @@ func openVFSSession() (handle.ID, string) {
 // diskCommandSeen records that an installed command has been launched.
 var diskCommandSeen bool
 
+// remoteGrantAllowlist is the ceiling of grants an admitted remote account
+// session may receive, whatever its trusted manifest declares (ADR 0234).
+// Ordinary remote commands get scoped VFS, the terminal, and ordinary
+// networking roles; every administrative, identity, launch, block-check and
+// name-based grant is denied by default.
+const remoteGrantAllowlist = commands.GrantVFS | commands.GrantTerminal |
+	commands.GrantNetworkPing | commands.GrantResolve | commands.GrantUDP | commands.GrantTCP |
+	commands.GrantTCPBulk | commands.GrantTCPRing | commands.GrantUDPRing
+
+// remoteAccountSession reports whether the launching job belongs to an admitted
+// remote account, whose grants and VFS authority are separately bounded.
+func remoteAccountSession() bool {
+	return launchingJob != nil && launchingJob.session.principalBound
+}
+
 // launch, when not nil, is the record of a job whose only stage may be given a
 // launch channel (ADR 0130); a child launched through one gets none.
 func launchApplication(path, command, cwd []byte, arguments, environment execproto.List, streams supervisor.Streams, launch *launcher) (uint64, handle.ID, supervisor.LaunchStatus) {
@@ -78,8 +93,12 @@ func launchApplication(path, command, cwd []byte, arguments, environment execpro
 	// the origin that index belongs to: the archive's from the archive, the
 	// installed system's from the protected volume. Any other program gets
 	// its standard streams and nothing more, whatever it is called
-	// (ADR 0097, ADR 0175).
+	// (ADR 0097, ADR 0175). A remote account session is capped at the remote
+	// allowlist before any handle or service session is opened.
 	granted, grantable := trustedGrants(path, executable.Image == systemImageHandle)
+	if remoteAccountSession() {
+		granted &= remoteGrantAllowlist
+	}
 	process, processHandle, launched := launchExecutable(executable, processName, located, grantable, granted, command, cwd, arguments, environment, streams, launch)
 	closeExecutable(executable)
 	// The validation markers stay as few as they were before the system moved
@@ -184,7 +203,7 @@ func launchExecutable(executable supervisor.Executable, processName string, loca
 	// goprobe logwait parks goroutines on a log cursor and writes the record
 	// that wakes them. Only the validation build's system goprobe gets the log,
 	// by name, so the command index format stays as it is.
-	useLog := validation.Enabled && !linuxProcess && grantable && equalBytes(command, "goprobe")
+	useLog := validation.Enabled && !linuxProcess && grantable && !remoteAccountSession() && equalBytes(command, "goprobe")
 	if useBlockCheck && boot.Mode() != supervisor.ModeRecovery {
 		// The running system starts its programs from the volume, so the
 		// volume is never taken from it for a check (ADR 0175).
