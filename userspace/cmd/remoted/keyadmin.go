@@ -7,50 +7,14 @@ import (
 	"goos/kernel/handle"
 	"goos/kernel/ipc"
 	"goos/kernel/kcall"
-	"goos/userspace/config"
 	"goos/userspace/remoteapi"
 	"goos/userspace/remotepolicy"
 	"goos/userspace/remoteservice"
 	"goos/userspace/runtime/sys"
-	"goos/userspace/utility"
 )
 
 var remoteUpdateBusy bool
 var adminKeyRequests [2]remoteapi.KeyRequestBuffer
-
-// Each operation binds the transient key-only authority, then restores the
-// controller's existing host-RW/key-R union. No new host grant is requested.
-type keyFiles struct{ channel handle.ID }
-
-func (f keyFiles) bind() func() {
-	utility.BindVFS(f.channel)
-	return func() { utility.BindVFS(vfsChannel) }
-}
-func (f keyFiles) Read(path string, limit int) ([]byte, error) {
-	restore := f.bind()
-	defer restore()
-	return files.Read(path, limit)
-}
-func (f keyFiles) Create(path string, data []byte) error {
-	restore := f.bind()
-	defer restore()
-	return files.Create(path, data)
-}
-func (f keyFiles) Rename(source, target string) error {
-	restore := f.bind()
-	defer restore()
-	return files.Rename(source, target)
-}
-func (f keyFiles) Replace(source, target string) error {
-	restore := f.bind()
-	defer restore()
-	return files.Replace(source, target)
-}
-func (f keyFiles) Remove(path string) error {
-	restore := f.bind()
-	defer restore()
-	return files.Remove(path)
-}
 
 func sendAdminWithin(channel handle.ID, message *ipc.Message, deadline uint64) bool {
 	var wire [ipc.WireMaxSize]byte
@@ -89,14 +53,6 @@ func queueKeyEnd(token uint64) {
 		sys.Exit(1)
 	}
 }
-func abandonKeyCall(op remoteapi.KeyControlOperation, token, correlation uint64) {
-	if op == remoteapi.KeyBegin {
-		queueKeyEnd(correlation)
-	}
-	if op == remoteapi.KeyEnd {
-		queueKeyEnd(token)
-	}
-}
 func reconcileKeyReply(message *ipc.Message) bool {
 	if reply, ok := remoteapi.DecodeKeyControlReply(message, remoteapi.KeyBegin, message.Correlation); ok {
 		remoteservice.CloseHandles(message)
@@ -111,178 +67,11 @@ func reconcileKeyReply(message *ipc.Message) bool {
 	return false
 }
 
-func keyControlCall(op remoteapi.KeyControlOperation, token uint64) (remoteapi.KeyControlReply, handle.ID, error) {
-	sequence++
-	corr := sequence
-	var request ipc.Message
-	if !remoteapi.EncodeKeyControlRequest(op, token, corr, &request) || !remoteapi.SendWithin(control, &request, remoteservice.Now()+budget) {
-		if op == remoteapi.KeyEnd {
-			queueKeyEnd(token)
-		}
-		return remoteapi.KeyControlReply{}, 0, errors.New("remote key authority request failed")
-	}
-	previous := pumpingRPC
-	pumpingRPC = true
-	defer func() { pumpingRPC = previous }()
-	deadline := remoteservice.Now() + budget
-	for remoteservice.Now() < deadline {
-		serviceTCP()
-		serviceSigners()
-		advance()
-		var message ipc.Message
-		status := remoteservice.Receive(control, 0, &message)
-		if status == kcall.StatusNotFound {
-			var interests [kcall.WaitAnyMaxObjects]sys.Interest
-			interests[0] = sys.Interest{Handle: control, Events: kcall.WaitReadable | kcall.WaitPeerClosed}
-			interests[1] = sys.Interest{Handle: tcpChannel, Events: kcall.WaitReadable | kcall.WaitPeerClosed}
-			_, waitStatus := sys.WaitAny(&interests, 2, 1)
-			if waitStatus != kcall.StatusOK && waitStatus != kcall.StatusTimeout {
-				break
-			}
-			continue
-		}
-		if status != kcall.StatusOK {
-			break
-		}
-		if message.Kind == ipc.KindNotification {
-			notice(&message)
-			continue
-		}
-		if message.Correlation != corr {
-			if reconcileKeyReply(&message) {
-				continue
-			}
-			var closed remoteapi.WorkerReply
-			if remoteapi.DecodeWorkerReply(&message, message.Correlation, remoteapi.WorkerClose, &closed) {
-				continue
-			}
-			remoteservice.CloseHandles(&message)
-			break
-		}
-		reply, valid := remoteapi.DecodeKeyControlReply(&message, op, corr)
-		if !valid || reply.Result != remoteapi.ResultOK {
-			remoteservice.CloseHandles(&message)
-			if !valid {
-				abandonKeyCall(op, token, corr)
-			}
-			return remoteapi.KeyControlReply{}, 0, errors.New("remote key authority denied or ownership changed")
-		}
-		reply.Path = []byte(string(reply.Path))
-		if message.HandleCount == 1 {
-			return reply, message.Handles[0], nil
-		}
-		return reply, 0, nil
-	}
-	abandonKeyCall(op, token, corr)
-	return remoteapi.KeyControlReply{}, 0, errors.New("remote key authority did not answer")
-}
-
-// rawKeyForFingerprint finds the raw 32-byte Ed25519 key whose SSH-blob
-// fingerprint matches the canonical "SHA256:base64" value.
-func rawKeyForFingerprint(data, fingerprint []byte) ([]byte, bool) {
-	entries, err := remotepolicy.ListAuthorizedKeys(data)
-	if err != nil {
-		return nil, false
-	}
-	keys, err := remotepolicy.ParseAuthorizedKeys(data)
-	if err != nil {
-		return nil, false
-	}
-	for index, entry := range entries {
-		if entry.Fingerprint != string(fingerprint) {
-			continue
-		}
-		key, ok := keys.At(index)
-		return key, ok
-	}
-	return nil, false
-}
-
-// syncKeyToAccount mirrors a committed key add or remove into the migrated
-// account database, so the account database stays authoritative. It is
-// best-effort: the legacy file keeps the change either way, and a mirror
-// failure is reported rather than undoing the file mutation.
-func syncKeyToAccount(remove bool, value [32]byte) bool {
-	sequence++
-	corr := sequence
-	var request ipc.Message
-	if !remoteapi.EncodeKeySyncRequest(remove, value, corr, &request) || !remoteapi.SendWithin(control, &request, remoteservice.Now()+budget) {
-		return false
-	}
-	previous := pumpingRPC
-	pumpingRPC = true
-	defer func() { pumpingRPC = previous }()
-	deadline := remoteservice.Now() + budget
-	for remoteservice.Now() < deadline {
-		serviceTCP()
-		serviceSigners()
-		advance()
-		var message ipc.Message
-		status := remoteservice.Receive(control, 0, &message)
-		if status == kcall.StatusNotFound {
-			var interests [kcall.WaitAnyMaxObjects]sys.Interest
-			interests[0] = sys.Interest{Handle: control, Events: kcall.WaitReadable | kcall.WaitPeerClosed}
-			interests[1] = sys.Interest{Handle: tcpChannel, Events: kcall.WaitReadable | kcall.WaitPeerClosed}
-			_, waitStatus := sys.WaitAny(&interests, 2, 1)
-			if waitStatus != kcall.StatusOK && waitStatus != kcall.StatusTimeout {
-				return false
-			}
-			continue
-		}
-		if status != kcall.StatusOK {
-			return false
-		}
-		if message.Kind == ipc.KindNotification {
-			notice(&message)
-			continue
-		}
-		if message.Correlation != corr {
-			remoteservice.CloseHandles(&message)
-			return false
-		}
-		reply, valid := remoteapi.DecodeKeyControlReply(&message, remoteapi.KeySync, corr)
-		remoteservice.CloseHandles(&message)
-		return valid && reply.Result == remoteapi.ResultOK
-	}
-	return false
-}
-
 func keyReloadHost(policy remotepolicy.Policy) (*remotepolicy.HostKey, error) {
 	if _, ok := identities.Current(); !ok {
 		return nil, errors.New("host identity unavailable; use remote reload first")
 	}
 	return state.RetainedHost(policy.HostKey)
-}
-func keyPreflight(rev uint64, path string) error {
-	deadline := remoteservice.Now() + budget
-	before, err := revision(deadline)
-	if err != nil || before != rev {
-		return errors.New("remote configuration ownership changed")
-	}
-	policy, err := remotepolicy.Load(func(key string) (config.Value, config.Status) {
-		var message ipc.Message
-		value, status, outcome := configClient.ExchangeGet(configTransport{}, []byte(key), deadline, &message)
-		if outcome != config.OutcomeOK {
-			return config.Value{}, config.StatusResourceExhausted
-		}
-		return value, status
-	})
-	if err != nil {
-		return err
-	}
-	if policy.AuthorizedKeys != path {
-		return errors.New("authorized key path changed")
-	}
-	host, err := keyReloadHost(policy)
-	if err != nil {
-		return err
-	}
-	clear(host.Private)
-	after, err := revision(remoteservice.Now() + budget)
-	if err != nil || after != rev {
-		return errors.New("remote configuration ownership changed")
-	}
-	return nil
 }
 
 func keyAdmin(op remoteapi.AdminOperation, argument []byte) (result remoteapi.AdminResult, text []byte) {
