@@ -77,15 +77,11 @@ const remoteGrantAllowlist = commands.GrantVFS | commands.GrantTerminal |
 	commands.GrantNetworkPing | commands.GrantResolve | commands.GrantUDP | commands.GrantTCP |
 	commands.GrantTCPBulk | commands.GrantTCPRing | commands.GrantUDPRing
 
-// remoteAccountSession reports whether the launching job belongs to an admitted
-// remote account, whose grants and VFS authority are separately bounded.
-func remoteAccountSession() bool {
-	return launchingJob != nil && launchingJob.session.principalBound
-}
-
 // launch, when not nil, is the record of a job whose only stage may be given a
-// launch channel (ADR 0130); a child launched through one gets none.
-func launchApplication(path, command, cwd []byte, arguments, environment execproto.List, streams supervisor.Streams, launch *launcher) (uint64, handle.ID, supervisor.LaunchStatus) {
+// launch channel (ADR 0130); a child launched through one gets none. session is
+// the trusted launch context: nil for a local-console/system launch, otherwise
+// the admitted account session whose principal and authority bound the child.
+func launchApplication(accountSession *terminalSession, path, command, cwd []byte, arguments, environment execproto.List, streams supervisor.Streams, launch *launcher) (uint64, handle.ID, supervisor.LaunchStatus) {
 	// A command that cannot be found or read is reported before a session or
 	// a stream is committed to it.
 	executable, processName, located := openExecutable(path)
@@ -96,10 +92,10 @@ func launchApplication(path, command, cwd []byte, arguments, environment execpro
 	// (ADR 0097, ADR 0175). A remote account session is capped at the remote
 	// allowlist before any handle or service session is opened.
 	granted, grantable := trustedGrants(path, executable.Image == systemImageHandle)
-	if remoteAccountSession() {
+	if accountSession != nil && accountSession.principalBound {
 		granted &= remoteGrantAllowlist
 	}
-	process, processHandle, launched := launchExecutable(executable, processName, located, grantable, granted, command, cwd, arguments, environment, streams, launch)
+	process, processHandle, launched := launchExecutable(accountSession, executable, processName, located, grantable, granted, command, cwd, arguments, environment, streams, launch)
 	closeExecutable(executable)
 	// The validation markers stay as few as they were before the system moved
 	// to the volume: one per program from outside it, and one the first time
@@ -116,7 +112,7 @@ func launchApplication(path, command, cwd []byte, arguments, environment execpro
 	return process, processHandle, launched
 }
 
-func launchExecutable(executable supervisor.Executable, processName string, located supervisor.LaunchStatus, grantable bool, granted commands.Grant, command, cwd []byte, arguments, environment execproto.List, streams supervisor.Streams, launch *launcher) (uint64, handle.ID, supervisor.LaunchStatus) {
+func launchExecutable(accountSession *terminalSession, executable supervisor.Executable, processName string, located supervisor.LaunchStatus, grantable bool, granted commands.Grant, command, cwd []byte, arguments, environment execproto.List, streams supervisor.Streams, launch *launcher) (uint64, handle.ID, supervisor.LaunchStatus) {
 	if located != supervisor.LaunchOK {
 		// The kernel used to record this when it did the lookup; the record
 		// moved with the lookup, so a failed command still leaves a trace.
@@ -203,7 +199,7 @@ func launchExecutable(executable supervisor.Executable, processName string, loca
 	// goprobe logwait parks goroutines on a log cursor and writes the record
 	// that wakes them. Only the validation build's system goprobe gets the log,
 	// by name, so the command index format stays as it is.
-	useLog := validation.Enabled && !linuxProcess && grantable && !remoteAccountSession() && equalBytes(command, "goprobe")
+	useLog := validation.Enabled && !linuxProcess && grantable && (accountSession == nil || !accountSession.principalBound) && equalBytes(command, "goprobe")
 	if useBlockCheck && boot.Mode() != supervisor.ModeRecovery {
 		// The running system starts its programs from the volume, so the
 		// volume is never taken from it for a check (ADR 0175).
@@ -238,8 +234,8 @@ func launchExecutable(executable supervisor.Executable, processName string, loca
 	if useVFS {
 		var session handle.ID
 		var reason string
-		if launchingJob != nil && launchingJob.session.principalBound {
-			principal := &launchingJob.session.principal
+		if accountSession != nil && accountSession.principalBound {
+			principal := &accountSession.principal
 			authority, valid := remoteShellAuthority(principal.Home[:principal.HomeLen])
 			if !valid {
 				// An account launch whose home cannot form a rooted authority
@@ -538,8 +534,8 @@ func launchExecutable(executable supervisor.Executable, processName string, loca
 	// A Linux command launched from an account shell carries the account
 	// credential snapshot, so its getuid/getgid/getgroups report the account,
 	// matching the SessionIdentity its VFS session already carries.
-	if linuxProcess && launchingJob != nil && launchingJob.session.principalBound {
-		principal := &launchingJob.session.principal
+	if linuxProcess && accountSession != nil && accountSession.principalBound {
+		principal := &accountSession.principal
 		credentials := startup.Credentials{UID: principal.UID, GID: principal.GID, AccountID: principal.AccountID, Epoch: principal.Epoch, GroupCount: principal.GroupCount}
 		copy(credentials.Groups[:], principal.Groups[:])
 		writer.Credentials(credentials)
