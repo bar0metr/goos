@@ -8,13 +8,11 @@ import (
 	"goos/kernel/ipc"
 	"goos/kernel/kcall"
 	"goos/userspace/config"
-	syslog "goos/userspace/log"
 	"goos/userspace/remoteapi"
 	"goos/userspace/remotepolicy"
 	"goos/userspace/remoteservice"
 	"goos/userspace/runtime/sys"
 	"goos/userspace/utility"
-	"strconv"
 )
 
 var remoteUpdateBusy bool
@@ -288,111 +286,9 @@ func keyPreflight(rev uint64, path string) error {
 }
 
 func keyAdmin(op remoteapi.AdminOperation, argument []byte) (result remoteapi.AdminResult, text []byte) {
-	result = remoteapi.AdminUnavailable
-	if remoteUpdateBusy {
-		return result, []byte("remote update busy\n")
-	}
-	remoteUpdateBusy = true
-	defer func() { remoteUpdateBusy = false }()
-	grant, channel, err := keyControlCall(remoteapi.KeyBegin, 0)
-	if err != nil {
-		return result, []byte(err.Error() + "\n")
-	}
-	defer func() {
-		sys.HandleClose(channel)
-		if _, _, endErr := keyControlCall(remoteapi.KeyEnd, grant.Token); endErr != nil {
-			result = remoteapi.AdminUnavailable
-			text = []byte(endErr.Error() + "\n")
-		}
-	}()
-	check := func() error { _, _, err := keyControlCall(remoteapi.KeyCheck, grant.Token); return err }
-	adapter := keyFiles{channel: channel}
-	path := string(grant.Path)
-	if op == remoteapi.AdminKeys {
-		data, err := adapter.Read(path, remotepolicy.MaxAuthorizedKeysBytes)
-		if errors.Is(err, remotepolicy.ErrNotFound) {
-			data = nil
-			err = nil
-		}
-		if err != nil {
-			return result, []byte(err.Error() + "\n")
-		}
-		entries, err := remotepolicy.ListAuthorizedKeys(data)
-		if err == nil {
-			err = check()
-		}
-		if err != nil {
-			return result, []byte(err.Error() + "\n")
-		}
-		output := make([]byte, 0, len(entries)*(51+remotepolicy.MaxKeyComment+1))
-		for _, entry := range entries {
-			output = append(output, entry.Fingerprint...)
-			if entry.Comment != "" {
-				output = append(output, ' ')
-				output = append(output, entry.Comment...)
-			}
-			output = append(output, '\n')
-		}
-		return remoteapi.AdminOK, output
-	}
-	if err := keyPreflight(grant.Revision, path); err != nil {
-		return result, []byte(err.Error() + "\n")
-	}
-	affected := string(argument)
-	var syncRemove bool
-	var syncValue [32]byte
-	if op == remoteapi.AdminKeyAdd {
-		added, err := remotepolicy.ParseAuthorizedKeys(argument)
-		if err != nil || added.Len() != 1 {
-			return remoteapi.AdminInvalid, []byte("expected one Ed25519 public key line\n")
-		}
-		public, _ := added.At(0)
-		affected, _ = remotepolicy.Fingerprint(public)
-		copy(syncValue[:], public)
-	} else if op == remoteapi.AdminKeyRemove {
-		if !remotepolicy.ValidFingerprint(argument) {
-			return remoteapi.AdminInvalid, []byte("expected full canonical SHA256 fingerprint\n")
-		}
-		data, err := adapter.Read(path, remotepolicy.MaxAuthorizedKeysBytes)
-		if errors.Is(err, remotepolicy.ErrNotFound) {
-			data = nil
-		}
-		if err != nil {
-			return result, []byte(err.Error() + "\n")
-		}
-		raw, ok := rawKeyForFingerprint(data, argument)
-		if !ok {
-			return remoteapi.AdminInvalid, []byte("authorized key fingerprint not found\n")
-		}
-		copy(syncValue[:], raw)
-		syncRemove = true
-	}
-	update := remotepolicy.KeyUpdate{Files: adapter, Check: check, Reload: func(candidate []byte) (uint64, error) {
-		if err := reloadCandidate(candidate, grant.Revision, path, adapter); err != nil {
-			return 0, err
-		}
-		return state.Current.Worker.Generation, nil
-	}}
-	generation, err := update.Apply(path, func(old []byte) ([]byte, error) {
-		if op == remoteapi.AdminKeyAdd {
-			return remotepolicy.AddAuthorizedKey(old, argument)
-		}
-		if op == remoteapi.AdminKeyRemove {
-			return remotepolicy.RemoveAuthorizedKey(old, argument)
-		}
-		return nil, errors.New("invalid authorized key operation")
-	})
-	if err != nil {
-		return result, []byte(err.Error() + "\n")
-	}
-	if op == remoteapi.AdminKeyAdd || op == remoteapi.AdminKeyRemove {
-		// The account database is the sole key authority: a key mutation is only
-		// reported as committed once identityd has durably recorded it. A failed
-		// mirror fails the command instead of leaving a stale file authoritative.
-		if !syncKeyToAccount(syncRemove, syncValue) {
-			syslog.Warn("remote key mirror into account database failed", syslog.Str("fingerprint", affected))
-			return remoteapi.AdminUnavailable, []byte("remote key mirror into the account database failed\n")
-		}
-	}
-	return remoteapi.AdminOK, []byte("authorized keys committed fingerprint=" + affected + " generation=" + strconv.FormatUint(generation, 10) + "\n")
+	// Legacy remote key management is retired (ADR 0234): the account database
+	// is the sole key authority. Keys change only through `user key add/remove`
+	// and are inspected through `user show`; the legacy authorized_keys file is
+	// neither read as live authorization state nor mutated here.
+	return remoteapi.AdminUnavailable, []byte("remote key management is retired; use `user key add/remove` and `user show`\n")
 }
