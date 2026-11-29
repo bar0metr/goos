@@ -95,11 +95,16 @@ closed. A worker-supplied username or account ID never chooses grants.
 
 Shell, exec, and SFTP share one account principal. SFTP roots at the validated
 account home. Shell and exec receive a root-confined VFS authority carrying the
-account's trusted `SessionIdentity`: the home is read-write, the
-additional-volume root is read-write as the shared writable storage grant, and
-the program tree is read-only so the shell can read the command index and
-resolve programs. One account therefore cannot name another account's files
-through the shell, its launched commands, or SFTP. Program execution is
+account's trusted `SessionIdentity`: the home is read-write and the program
+tree is read-only so the shell can read the command index and resolve programs.
+No other writable subtree is granted by default; additional storage is an
+explicit trusted grant, empty by default, never a worker or client request.
+One account therefore cannot name another account's files
+through the shell, its launched commands, or SFTP. A launched command's grants
+are capped at the remote allowlist — scoped VFS, the terminal, and ordinary
+networking roles — before any handle or service session opens, so an account
+shell can never obtain identity, remote, hostname, block-check, network-admin,
+resolver-admin, launch, or name-based grants. Program execution is
 delegated to PID 1 through the exec channel. Legacy `system.remote.user`,
 `authorized-keys`, and `sftp-root` import through the explicit local `user
 import-legacy` command: one identityd commit creates the account, its home,
@@ -107,8 +112,10 @@ every validated key and a persisted, versioned marker together, so no partial
 import is observable. An incoming connection never triggers the import, and a
 second import is an `ErrExists` no-op. After the marker commits, the account
 database is the sole account and key authority: listener startup and reload do
-not require the legacy key file, and a legacy key mutation that identityd does
-not durably record fails instead of reporting success.
+not require the legacy key file, and legacy `remote key add/remove/list` is
+retired with a non-success directing the administrator to `user key add/remove`
+and `user show`. The obsolete PID 1 `KeySync` mirror is unsupported and has no
+side effects.
 
 ### 5. Invariants
 
@@ -123,4 +130,5 @@ them through `stat`; FAT32 and RAMFS keep presenting synthesized metadata.
 Linux processes see credentials derived from their launch identity. Remote
 sessions admit only accounts the identity database currently authorizes, and
 their filesystem access stays scoped to the account home plus the bounded
-positive grants (shared writable storage read-write, program tree read-only).
+positive grants (program tree read-only; extra storage is an explicit trusted
+grant, empty by default).
