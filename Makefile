@@ -648,6 +648,7 @@ test-all:
 	$(MAKE) test-identity-persist
 	$(MAKE) test-identity-vm
 	$(MAKE) test-identity-crash
+	$(MAKE) test-identity-session-vm
 	$(MAKE) lint
 	$(MAKE) docs
 	$(MAKE) test-incremental
@@ -693,6 +694,7 @@ release-check:
 	$(MAKE) test-identity-persist
 	$(MAKE) test-identity-vm
 	$(MAKE) test-identity-crash
+	$(MAKE) test-identity-session-vm
 	$(MAKE) test-incremental
 	$(MAKE) test-crypto-frames
 	$(MAKE) test-storage-stress
