@@ -84,7 +84,9 @@ func (b *KeyRequestBuffer) Accept(in *ipc.Message) (AdminOperation, []byte, uint
 
 const KeyControlProtocolID = uint64(0x47524b4559435431) // GRKEYCT1
 // Version 1 carried only the key-file lease. Version 2 adds KeySync, which
-// mirrors a committed key add or remove into the migrated account database.
+// mirrors a committed key add or remove into the migrated account database;
+// it is now unsupported (answered PermissionDenied with no side effects) since
+// legacy remote key management is retired.
 const KeyControlVersion = uint16(2)
 
 type KeyControlOperation uint8
