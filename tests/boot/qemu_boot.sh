@@ -246,15 +246,15 @@ await_count() { # file pattern count
 	done
 }
 
-# await_growth waits until the count of pattern in file grows past its value
-# now, so a command is sent only after a restarted service (and its dependent
-# services) has settled. A fault that cascades through several services has no
-# single stable marker, so the caller names the last restart it must observe.
-await_growth() { # file pattern
-	before=$(log_count "$1" "$2")
+# wait_for_prompt waits until the shell prints a fresh prompt after a service
+# cascade, proving the guest is idle and its serial input FIFO is drained. A
+# marker alone can appear while the guest is still busy, and typing then loses
+# the next command to the 16-byte UART FIFO.
+wait_for_prompt() { # file
+	before=$(grep -c 'goos> ' "$1" 2>/dev/null || true)
 	waited=0
 	while [ "$waited" -lt 600 ]; do
-		[ "$(log_count "$1" "$2")" -gt "$before" ] && return 0
+		[ "$(grep -c 'goos> ' "$1" 2>/dev/null || true)" -gt "$before" ] && return 0
 		sleep 0.1
 		waited=$((waited + 1))
 	done
@@ -851,19 +851,23 @@ long_directory=$(awk 'BEGIN { for (i = 0; i < 200; i++) printf "d" }')
 	# log service are handed new configuration sessions.
 	printf 'fault config\n'
 	wait_for_count config.restarted 'CONFIG_RESTARTED_OK' 1 60 "$log"
-	# The config restart cascades to a remoted restart. Wait for that too so
-	# the next command is not lost to the still-busy guest.
-	await_growth "$log" 'SERVICE_FROM_DISK_OK remoted'
+	# The config restart cascades to a remoted restart, and the shell returns
+	# to its prompt only after the whole cascade settles. Wait for the fresh
+	# prompt, not the remoted marker alone, so the next command is not lost to
+	# the still-busy guest's UART FIFO.
+	wait_for_prompt "$log"
 	send_after_done 'config get user.name' 'CONFIG_GET_OK$'
 	send_after_done 'config set user.name boot-test' 'CONFIG_SET_OK$'
 	printf 'fault log\n'
 	wait_for_count log.restarted 'LOG_RESTARTED_OK' 1 60 "$log"
+	wait_for_prompt "$log"
 	send_after_done 'echo after-log-restart' '^after-log-restart$'
 	sleep 1
 	# The block service restarts too (ADR 0101): the driver and the FAT32
 	# service start again behind it, and the volume is read and written.
 	printf 'fault block\n'
 	wait_for_count block.restarted 'BLOCK_RESTARTED_OK' 1 60 "$log"
+	wait_for_prompt "$log"
 	send_after_done 'cat /home/demo/message.txt; echo after-block-restart' '^after-block-restart$'
 	send_after_done 'write /home/demo/after-block.txt block-restart-write; cat /home/demo/after-block.txt; echo after-block-write' '^after-block-write$'
 	sleep 1
