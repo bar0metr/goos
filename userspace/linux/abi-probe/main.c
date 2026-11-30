@@ -5023,8 +5023,36 @@ static int credentials(void)
 	printf("aux uid=%lu euid=%lu gid=%lu egid=%lu secure=%lu\n", (unsigned long)getauxval(AT_UID),
 	       (unsigned long)getauxval(AT_EUID), (unsigned long)getauxval(AT_GID),
 	       (unsigned long)getauxval(AT_EGID), (unsigned long)getauxval(AT_SECURE));
+	if (getauxval(AT_UID) != getuid() || getauxval(AT_EUID) != geteuid() ||
+	    getauxval(AT_GID) != getgid() || getauxval(AT_EGID) != getegid() || getauxval(AT_SECURE) != 0)
+		ok = 0, printf("aux=identity-mismatch\n");
+	else
+		printf("aux=ok\n");
 	printf("home=%s user=%s logname=%s\n", home ? home : "(unset)", user ? user : "(unset)", name ? name : "(unset)");
+	if (home && user && name && !strcmp(user, name))
+		printf("env=ok\n");
+	else
+		ok = 0, printf("env=fail\n");
 	printf("umask=%04o\n", (unsigned)mask);
+	/* A forked child inherits the credentials and the umask; it fails only
+	 * when one of them differs from the parent's. */
+	{
+		uid_t uid = getuid();
+		gid_t gid = getgid();
+		pid_t child = fork();
+		if (child == 0) {
+			mode_t child_mask = (mode_t)syscall(SYS_umask, 0);
+			syscall(SYS_umask, child_mask);
+			_exit(getuid() == uid && getgid() == gid && child_mask == mask ? 0 : 1);
+		} else if (child > 0) {
+			int status = 0;
+			if (waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0)
+				printf("fork-cred=ok\n");
+			else
+				ok = 0, printf("fork-cred=fail\n");
+		} else
+			ok = 0, printf("fork-cred=fail\n");
+	}
 	if (getuid() != geteuid() || getgid() != getegid())
 		ok = 0;
 	printf("self-setuid=%s\n", setuid(getuid()) == 0 ? "ok" : "fail");
@@ -5037,23 +5065,47 @@ static int credentials(void)
 	if (!fails(setgid((gid_t)((unsigned long)getgid() + 1)), EPERM))
 		ok = 0;
 	printf("other-setgid=eperm\n");
-	if (size >= 0 && size == count)
-		printf("getgroups-count=ok\n");
-	else
+	if (size < 0 || size != count)
 		ok = 0, printf("getgroups-count=fail size=%d count=%d\n", size, count);
-	if (count >= 0) {
-		gid_t one;
-		int short_count = getgroups(1, &one);
-		if (short_count == size)
+	else
+		printf("getgroups-count=ok\n");
+	if (count == 0) {
+		/* No supplementary groups: an undersized query returns the empty
+		 * set and never faults on a pointer (there is nothing to copy). */
+		gid_t none = (gid_t)-1;
+		errno = 0;
+		int empty = getgroups(1, &none);
+		if (empty == 0 && none == (gid_t)-1)
+			printf("getgroups-zero=ok\n");
+		else
+			ok = 0, printf("getgroups-zero=fail empty=%d errno=%d\n", empty, errno);
+	} else if (count == 1) {
+		/* One group: a size-1 buffer holds it; a bad pointer still faults. */
+		gid_t one = (gid_t)-1;
+		if (getgroups(1, &one) == 1 && one == groups[0])
+			printf("getgroups-one=ok\n");
+		else
+			ok = 0, printf("getgroups-one=fail\n");
+		errno = 0;
+		if (getgroups(1, (gid_t *)-1) == -1 && errno == EFAULT)
+			printf("getgroups-efault=ok\n");
+		else
+			ok = 0, printf("getgroups-efault=fail errno=%d\n", errno);
+	} else {
+		/* Multiple groups: an undersized nonzero buffer is refused EINVAL
+		 * and left unmodified; a bad pointer faults. */
+		gid_t one = (gid_t)-1;
+		errno = 0;
+		if (getgroups(1, &one) == -1 && errno == EINVAL && one == (gid_t)-1)
 			printf("getgroups-short=ok\n");
 		else
-			ok = 0, printf("getgroups-short=fail %d %d\n", short_count, size);
+			ok = 0, printf("getgroups-short=fail errno=%d one=%lu\n", errno, (unsigned long)one);
+		errno = 0;
+		if (getgroups(count, (gid_t *)-1) == -1 && errno == EFAULT)
+			printf("getgroups-efault=ok\n");
+		else
+			ok = 0, printf("getgroups-efault=fail errno=%d\n", errno);
 	}
-	errno = 0;
-	if (getgroups(8, (gid_t *)-1) == -1 && errno == EFAULT)
-		printf("getgroups-efault=ok\n");
-	else
-		ok = 0, printf("getgroups-efault=fail errno=%d\n", errno);
 	return ok ? 0 : 1;
 }
 
@@ -5096,21 +5148,38 @@ static int granted(const char *base)
 	     close(dir) == 0;
 	if (!ok && !failed_line)
 		failed_line = __LINE__;
-	/* An SGID parent propagates its bit to a child directory and its group to
-	 * files made inside it. */
-	ok = ok && syscall(SYS_mkdirat, AT_FDCWD, "sg", 02775) == 0 &&
-	     probe_stat("sg", &entry) == 0 && S_ISDIR(entry.st_mode) && entry.st_mode == (S_IFDIR | 02775);
-	if (!ok && !failed_line)
-		failed_line = __LINE__;
-	ok = ok && syscall(SYS_mkdirat, AT_FDCWD, "sg/sub", 0755) == 0 &&
-	     probe_stat("sg/sub", &sub) == 0 && S_ISDIR(sub.st_mode) && (sub.st_mode & S_ISGID) != 0 &&
-	     sub.st_gid == entry.st_gid;
-	if (!ok && !failed_line)
-		failed_line = __LINE__;
-	ok = ok && (fd = open("sg/f", O_CREAT | O_WRONLY, 0644)) >= 0 && close(fd) == 0 &&
-	     probe_stat("sg/f", &sub) == 0 && S_ISREG(sub.st_mode) && sub.st_gid == entry.st_gid;
-	if (!ok && !failed_line)
-		failed_line = __LINE__;
+	/* An SGID parent whose group differs from the account's primary GID: the
+	 * parent is created under a supplementary group, then a child directory
+	 * and a file are made inside it while the effective GID is back on the
+	 * primary. The child directory inherits the SGID bit, and both inherit
+	 * the parent's group, proving the inheritance is not the creator's own
+	 * primary GID. */
+	{
+		gid_t primary = getgid();
+		gid_t other = (gid_t)-1;
+		gid_t list[64];
+		int n = getgroups(64, list), k;
+		for (k = 0; k < n; k++)
+			if (list[k] != primary) { other = list[k]; break; }
+		if (other != (gid_t)-1) {
+			syscall(SYS_setresgid, (gid_t)-1, other, (gid_t)-1);
+			ok = ok && syscall(SYS_mkdirat, AT_FDCWD, "sg", 02775) == 0;
+			syscall(SYS_setresgid, (gid_t)-1, primary, (gid_t)-1);
+			ok = ok && probe_stat("sg", &entry) == 0 && S_ISDIR(entry.st_mode) &&
+			     entry.st_mode == (S_IFDIR | 02775) && entry.st_gid == other;
+			if (!ok && !failed_line)
+				failed_line = __LINE__;
+			ok = ok && syscall(SYS_mkdirat, AT_FDCWD, "sg/sub", 0755) == 0 &&
+			     probe_stat("sg/sub", &sub) == 0 && S_ISDIR(sub.st_mode) &&
+			     (sub.st_mode & S_ISGID) != 0 && sub.st_gid == other;
+			if (!ok && !failed_line)
+				failed_line = __LINE__;
+			ok = ok && (fd = open("sg/f", O_CREAT | O_WRONLY, 0644)) >= 0 && close(fd) == 0 &&
+			     probe_stat("sg/f", &sub) == 0 && S_ISREG(sub.st_mode) && sub.st_gid == other;
+			if (!ok && !failed_line)
+				failed_line = __LINE__;
+		}
+	}
 	if (failed_line)
 		printf("granted failed at line %d\n", failed_line);
 	return report("granted", ok);
