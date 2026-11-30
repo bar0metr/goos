@@ -610,9 +610,10 @@ try:
     result = ssh_exec(ports[0], "admin.hexdump", "hexdump /home/user/admin-bytes.bin")
     require("admin.hexdump-output", b"00 01 41 42 43 ff" in result.stdout and b"ABC" in result.stdout,
             "fixed binary hex and printable ASCII rows")
-    ssh_exec(ports[0], "admin.hostname-set", "hostname remote-test")
-    result = ssh_exec(ports[0], "admin.hostname-get", "hostname")
-    require("admin.hostname-output", result.stdout.strip() == b"remote-test", "typed hostname durable mutation")
+    ssh_exec(ports[0], "admin.hostname-denied", "hostname remote-test", expected=2)
+    console("hostname remote-test")
+    result = console("hostname")
+    require("admin.hostname-output", b"remote-test" in result, "typed hostname durable mutation via the local console")
     result = ssh_exec(ports[0], "admin.date", "date")
     require("admin.date-output", re.fullmatch(rb"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]+)?Z\n", result.stdout) is not None,
             "realtime UTC has an unambiguous format")
@@ -1187,8 +1188,8 @@ try:
     require("reboot.config-session-limit", re.search(rb"(?:^|\n)2\r?\n", stored) is not None,
             "configured session limit persisted in the configuration store")
     pin_identity(ports[1], identity)
-    result = ssh_exec(ports[1], "reboot.hostname", "hostname")
-    require("reboot.hostname-persisted", result.stdout.strip() == b"remote-test", "durable hostname survives disk reboot")
+    result = console("hostname")
+    require("reboot.hostname-persisted", b"remote-test" in result, "durable hostname survives disk reboot")
     result = ssh_exec(ports[1], "reboot.keys", "user show remote-admin")
     require("reboot.key-removal-persisted", b" yes 1" in result.stdout,
             "removed key remains absent after reboot")
