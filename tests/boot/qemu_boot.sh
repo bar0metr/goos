@@ -832,17 +832,17 @@ long_directory=$(awk 'BEGIN { for (i = 0; i < 200; i++) printf "d" }')
 	# each gets the sessions its first launch consumed, and the shell and the
 	# log service are handed new configuration sessions.
 	printf 'fault config\n'
-	sleep 3
+	wait_for_count config.restarted '^CONFIG_RESTARTED_OK$' 1 60 "$log"
 	send_after_done 'config get user.name' 'CONFIG_GET_OK$'
 	send_after_done 'config set user.name boot-test' 'CONFIG_SET_OK$'
 	printf 'fault log\n'
-	sleep 3
+	wait_for_count log.restarted '^LOG_RESTARTED_OK$' 1 60 "$log"
 	send_after_done 'echo after-log-restart' '^after-log-restart$'
 	sleep 1
 	# The block service restarts too (ADR 0101): the driver and the FAT32
 	# service start again behind it, and the volume is read and written.
 	printf 'fault block\n'
-	sleep 5
+	wait_for_count block.restarted '^BLOCK_RESTARTED_OK$' 1 60 "$log"
 	send_after_done 'cat /home/demo/message.txt; echo after-block-restart' '^after-block-restart$'
 	send_after_done 'write /home/demo/after-block.txt block-restart-write; cat /home/demo/after-block.txt; echo after-block-write' '^after-block-write$'
 	sleep 1
