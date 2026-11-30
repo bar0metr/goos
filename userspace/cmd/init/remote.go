@@ -543,15 +543,13 @@ func pollRemoteWorker(worker *remoteWorker) {
 			request.Token, request.Username[:request.UserSize], request.Key,
 		)
 		if !bound {
-			if admitResult == remoteapi.ResultInvalidArgument {
-				syslog.Warn("remote authenticate invalid", syslog.Uint("id", worker.id), syslog.Uint("owner", worker.owner), syslog.Uint("limit", uint64(worker.limit)), syslog.Uint("state", uint64(remoteRegistry.State(worker.id, worker.owner))))
-			}
 			result = admitResult
 			break
 		}
 		worker.principal = principal
 		worker.principalBound = true
 		notifyRemoteCounts()
+		result = remoteapi.ResultOK
 	case remoteapi.OperationOpen:
 		if !worker.principalBound {
 			result = remoteapi.ResultPermissionDenied

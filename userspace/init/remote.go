@@ -198,12 +198,3 @@ func (registry *RemoteRegistry) owned(id, owner uint64) (*RemoteRecord, remoteap
 	}
 	return record, remoteapi.ResultOK
 }
-
-// State returns the current state of a live worker slot for diagnostics.
-func (registry *RemoteRegistry) State(id, owner uint64) RemoteState {
-	record, result := registry.owned(id, owner)
-	if result != remoteapi.ResultOK {
-		return RemoteFree
-	}
-	return record.State
-}
