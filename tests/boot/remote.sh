@@ -531,10 +531,14 @@ def poweroff():
 
 try:
     boot()
-    # The legacy cutover is an explicit local command, never triggered by an
-    # incoming connection. It imports the one legacy account, its home, its
-    # validated keys and the persisted marker in a single identityd commit.
-    console("migrate remote-admin /home/user /home/user/remote-keys/authorized_keys", rb"MIGRATE_OK")
+    # The account database is the sole key authority. The account and its key
+    # are provisioned with the identity administration commands; the legacy
+    # import is exercised separately below, never as an admission prerequisite.
+    login_public = (work / "login.pub").read_text().strip()
+    console("user provision")
+    console("user add remote-admin")
+    console(f'user key add remote-admin "{login_public}"', rb"SHA256:")
+    console("user home remote-admin /home/user")
     invalid = status(listener="closed", settings="invalid")
     require("bootstrap.invalid-status", invalid.get("reason") is not None,
             "invalid startup retains running admin service and rejection reason")
@@ -548,8 +552,8 @@ try:
     require("bootstrap.corrupt-no-accepts", not scan(ports[0]), "corrupt identity keeps listener closed")
     config("host-key", RECOVERED_HOST_KEY_PATH)
     reload_ok()
-    initial = status(enabled="true", listener="listening", settings="configured", user=REMOTE_USER,
-                     sessions=0, source="system.remote", **{"key-count": 1, "authorized-keys": AUTHORIZED_KEYS_PATH})
+    initial = status(enabled="true", listener="listening", settings="configured",
+                     sessions=0, source="system.remote")
     counts()  # A prior key scan can reach the newly opened listener after reload.
     identity = initial.get("fingerprint", "")
     require("bootstrap.recovered-identity", identity.startswith("SHA256:"),
@@ -617,30 +621,22 @@ try:
     fingerprint_result = run(["ssh-keygen", "-l", "-E", "sha256", "-f", work / "second.pub"])
     require("keys.fixture-fingerprint", fingerprint_result.returncode == 0, "standard Ed25519 public fingerprint")
     second_fingerprint = fingerprint_result.stdout.split()[1].decode()
-    ssh_exec(ports[0], "keys.add", f'remote key add "{second_public}"')
-    result = ssh_exec(ports[0], "keys.list", "remote keys")
-    require("keys.list-added", second_fingerprint.encode() in result.stdout and b"goos-second-test" in result.stdout,
-            "stable fingerprint and preserved optional comment")
+    ssh_exec(ports[0], "keys.add", f'user key add remote-admin "{second_public}"')
+    result = ssh_exec(ports[0], "keys.list", "user show remote-admin")
+    require("keys.list-added", b" yes 2" in result.stdout,
+            "identity-backed key count reflects the added key")
     result = ssh_exec(ports[0], "keys.authenticate-added", "uname", key="second")
-    require("keys.add-effective", b"GoOS" in result.stdout, "successful add reloads policy without reboot")
-    ssh_exec(ports[0], "keys.duplicate", f'remote key add "{second_public}"', expected=2)
-    before_keys = status()
-    ssh_exec(ports[0], "keys.bad-add", 'remote key add "ssh-ed25519 invalid"', expected=2)
-    require("keys.bad-add-retains-policy", status().get("generation") == before_keys.get("generation"),
-            "bad key leaves previous effective generation active")
-    ssh_exec(ports[0], "keys.remove", f"remote key remove {second_fingerprint}")
+    require("keys.add-effective", b"GoOS" in result.stdout, "added identity key authenticates without a reload")
+    ssh_exec(ports[0], "keys.duplicate", f'user key add remote-admin "{second_public}"', expected=2)
+    ssh_exec(ports[0], "keys.bad-add", 'user key add remote-admin "ssh-ed25519 invalid"', expected=2)
+    result = ssh_exec(ports[0], "keys.still-listed", "user show remote-admin")
+    require("keys.bad-add-retains-policy", b" yes 2" in result.stdout,
+            "bad key leaves the committed key set unchanged")
+    ssh_exec(ports[0], "keys.remove", f"user key remove remote-admin {second_fingerprint}")
     rejected_login("keys.removed-authentication", ports[0], key="second")
-    config("port", "0")
-    before_keys = status()
-    ssh_exec(ports[0], "keys.failed-reload", f'remote key add "{second_public}"', expected=2)
-    require("keys.failed-reload-retains-policy", status().get("generation") == before_keys.get("generation"),
-            "rejected key reload preserves the previous active set")
-    config("port", "22")
-    reload_ok()
-    result = ssh_exec(ports[0], "keys.failed-reload-rollback", "remote keys")
-    require("keys.failed-reload-retains-file", second_fingerprint.encode() not in result.stdout,
-            "failed reload does not leave the candidate authorized on disk")
-    rejected_login("keys.failed-reload-authentication", ports[0], key="second")
+    result = ssh_exec(ports[0], "keys.removed-listed", "user show remote-admin")
+    require("keys.removed-not-listed", b" yes 1" in result.stdout,
+            "removed identity key is no longer committed")
 
     result = ssh_exec(ports[0], "log.newest", "log -n 5")
     require("log.newest-count", len(log_records(result.stdout)) == 5, "newest five retained records")
@@ -1193,8 +1189,8 @@ try:
     pin_identity(ports[1], identity)
     result = ssh_exec(ports[1], "reboot.hostname", "hostname")
     require("reboot.hostname-persisted", result.stdout.strip() == b"remote-test", "durable hostname survives disk reboot")
-    result = ssh_exec(ports[1], "reboot.keys", "remote keys")
-    require("reboot.key-removal-persisted", second_fingerprint.encode() not in result.stdout,
+    result = ssh_exec(ports[1], "reboot.keys", "user show remote-admin")
+    require("reboot.key-removal-persisted", b" yes 1" in result.stdout,
             "removed key remains absent after reboot")
     rejected_login("reboot.removed-key-refused", ports[1], key="second")
     persisted_back = work / "sftp-fetched" / "persisted-after-reboot.bin"
