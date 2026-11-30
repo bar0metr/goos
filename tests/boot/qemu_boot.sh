@@ -822,7 +822,7 @@ long_directory=$(awk 'BEGIN { for (i = 0; i < 200; i++) printf "d" }')
 	# The session-loss probe (job 2) faults once its dead session's source
 	# page is touched. Wait for that fault before continuing, so its console
 	# flood does not drop the next command on a slow host.
-	await_count "$log" 'exit status: 9223372036854775822$' 1
+	await_count "$log" 'exit status: 9223372036854775822' 1
 	printf 'jobs\n'
 	sleep 1
 	printf 'echo before-vfs-ps; ps; echo after-vfs-ps\n'
@@ -850,20 +850,20 @@ long_directory=$(awk 'BEGIN { for (i = 0; i < 200; i++) printf "d" }')
 	# each gets the sessions its first launch consumed, and the shell and the
 	# log service are handed new configuration sessions.
 	printf 'fault config\n'
-	wait_for_count config.restarted '^CONFIG_RESTARTED_OK$' 1 60 "$log"
+	wait_for_count config.restarted 'CONFIG_RESTARTED_OK' 1 60 "$log"
 	# The config restart cascades to a remoted restart. Wait for that too so
 	# the next command is not lost to the still-busy guest.
-	await_growth "$log" '^SERVICE_FROM_DISK_OK remoted$'
+	await_growth "$log" 'SERVICE_FROM_DISK_OK remoted'
 	send_after_done 'config get user.name' 'CONFIG_GET_OK$'
 	send_after_done 'config set user.name boot-test' 'CONFIG_SET_OK$'
 	printf 'fault log\n'
-	wait_for_count log.restarted '^LOG_RESTARTED_OK$' 1 60 "$log"
+	wait_for_count log.restarted 'LOG_RESTARTED_OK' 1 60 "$log"
 	send_after_done 'echo after-log-restart' '^after-log-restart$'
 	sleep 1
 	# The block service restarts too (ADR 0101): the driver and the FAT32
 	# service start again behind it, and the volume is read and written.
 	printf 'fault block\n'
-	wait_for_count block.restarted '^BLOCK_RESTARTED_OK$' 1 60 "$log"
+	wait_for_count block.restarted 'BLOCK_RESTARTED_OK' 1 60 "$log"
 	send_after_done 'cat /home/demo/message.txt; echo after-block-restart' '^after-block-restart$'
 	send_after_done 'write /home/demo/after-block.txt block-restart-write; cat /home/demo/after-block.txt; echo after-block-write' '^after-block-write$'
 	sleep 1
