@@ -68,15 +68,6 @@ func openVFSSession() (handle.ID, string) {
 // diskCommandSeen records that an installed command has been launched.
 var diskCommandSeen bool
 
-// remoteGrantAllowlist is the ceiling of grants an admitted remote account
-// session may receive, whatever its trusted manifest declares (ADR 0234).
-// Ordinary remote commands get scoped VFS, the terminal, and ordinary
-// networking roles; every administrative, identity, launch, block-check and
-// name-based grant is denied by default.
-const remoteGrantAllowlist = commands.GrantVFS | commands.GrantTerminal |
-	commands.GrantNetworkPing | commands.GrantResolve | commands.GrantUDP | commands.GrantTCP |
-	commands.GrantTCPBulk | commands.GrantTCPRing | commands.GrantUDPRing
-
 // launch, when not nil, is the record of a job whose only stage may be given a
 // launch channel (ADR 0130); a child launched through one gets none. session is
 // the trusted launch context: nil for a local-console/system launch, otherwise
@@ -93,7 +84,7 @@ func launchApplication(accountSession *terminalSession, path, command, cwd []byt
 	// allowlist before any handle or service session is opened.
 	granted, grantable := trustedGrants(path, executable.Image == systemImageHandle)
 	if accountSession != nil && accountSession.principalBound {
-		granted &= remoteGrantAllowlist
+		granted &= commands.RemoteGrantAllowlist
 	}
 	process, processHandle, launched := launchExecutable(accountSession, executable, processName, located, grantable, granted, command, cwd, arguments, environment, streams, launch)
 	closeExecutable(executable)
