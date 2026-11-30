@@ -920,7 +920,7 @@ long_directory=$(awk 'BEGIN { for (i = 0; i < 200; i++) printf "d" }')
 	# unread, so the last commands never run.
 	waited=0
 	while [ "$waited" -lt 5400 ]; do
-		grep -q '^arena-stress-complete$' "$log" 2>/dev/null && break
+		log_lines "$log" | grep -q '^arena-stress-complete$' && break
 		sleep 1
 		waited=$((waited + 1))
 	done
