@@ -76,6 +76,7 @@ func (registry *RemoteRegistry) Authenticate(id, owner uint64, limit int) remote
 		return result
 	}
 	if record.State != RemoteHandshake || limit < 1 || limit > remoteapi.MaxSessions {
+		println("remote authenticate state", record.State, "limit", limit)
 		return remoteapi.ResultInvalidArgument
 	}
 	if registry.Authenticated() >= limit {
