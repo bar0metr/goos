@@ -246,12 +246,13 @@ await_count() { # file pattern count
 	done
 }
 
-# wait_for_prompt waits until the shell prints a fresh prompt after a service
-# cascade, proving the guest is idle and its serial input FIFO is drained. A
-# marker alone can appear while the guest is still busy, and typing then loses
-# the next command to the 16-byte UART FIFO.
-wait_for_prompt() { # file
-	before=$(grep -c 'goos> ' "$1" 2>/dev/null || true)
+# wait_for_prompt waits until the prompt count grows past before, proving the
+# shell printed a fresh prompt after a service cascade and its serial input
+# FIFO is drained. before must be captured before the fault command is sent: a
+# marker alone can appear while the guest is still busy, and a prompt already
+# emitted by the time the wait starts would otherwise be missed.
+wait_for_prompt() { # file before
+	before=$2
 	waited=0
 	while [ "$waited" -lt 600 ]; do
 		[ "$(grep -c 'goos> ' "$1" 2>/dev/null || true)" -gt "$before" ] && return 0
@@ -849,25 +850,28 @@ long_directory=$(awk 'BEGIN { for (i = 0; i < 200; i++) printf "d" }')
 	# The configuration and log services restart on their own (ADR 0100):
 	# each gets the sessions its first launch consumed, and the shell and the
 	# log service are handed new configuration sessions.
+	prompt_before=$(grep -c 'goos> ' "$log" 2>/dev/null || true)
 	printf 'fault config\n'
 	wait_for_count config.restarted 'CONFIG_RESTARTED_OK' 1 60 "$log"
 	# The config restart cascades to a remoted restart, and the shell returns
 	# to its prompt only after the whole cascade settles. Wait for the fresh
 	# prompt, not the remoted marker alone, so the next command is not lost to
 	# the still-busy guest's UART FIFO.
-	wait_for_prompt "$log"
+	wait_for_prompt "$log" "$prompt_before"
 	send_after_done 'config get user.name' 'CONFIG_GET_OK$'
 	send_after_done 'config set user.name boot-test' 'CONFIG_SET_OK$'
+	prompt_before=$(grep -c 'goos> ' "$log" 2>/dev/null || true)
 	printf 'fault log\n'
 	wait_for_count log.restarted 'LOG_RESTARTED_OK' 1 60 "$log"
-	wait_for_prompt "$log"
+	wait_for_prompt "$log" "$prompt_before"
 	send_after_done 'echo after-log-restart' '^after-log-restart$'
 	sleep 1
 	# The block service restarts too (ADR 0101): the driver and the FAT32
 	# service start again behind it, and the volume is read and written.
+	prompt_before=$(grep -c 'goos> ' "$log" 2>/dev/null || true)
 	printf 'fault block\n'
 	wait_for_count block.restarted 'BLOCK_RESTARTED_OK' 1 60 "$log"
-	wait_for_prompt "$log"
+	wait_for_prompt "$log" "$prompt_before"
 	send_after_done 'cat /home/demo/message.txt; echo after-block-restart' '^after-block-restart$'
 	send_after_done 'write /home/demo/after-block.txt block-restart-write; cat /home/demo/after-block.txt; echo after-block-write' '^after-block-write$'
 	sleep 1
