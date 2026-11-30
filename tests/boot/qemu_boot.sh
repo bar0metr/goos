@@ -36,9 +36,11 @@ heap_symbol() {
 
 # heap_pointer reads that address through the QEMU monitor. The kernel leaks
 # every allocation (ADR 0065), so this must not move once the system is up.
+# The monitor keeps the connection open, so -w closes it once the reply has
+# been idle for a second instead of waiting for QEMU to shut down.
 heap_pointer() {
 	[ -n "${1:-}" ] || return 0
-	(printf 'x/1gx 0x%s\n' "$1"; sleep 0.4) | nc -U "$monitor" 2>/dev/null |
+	(printf 'x/1gx 0x%s\n' "$1"; sleep 0.4) | nc -w 1 -U "$monitor" 2>/dev/null |
 		tr -d '\r' | sed -n 's/^[0-9a-f][0-9a-f]*: \(0x[0-9a-f][0-9a-f]*\)$/\1/p' | tail -n 1
 }
 
