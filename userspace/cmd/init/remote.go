@@ -543,6 +543,9 @@ func pollRemoteWorker(worker *remoteWorker) {
 			request.Token, request.Username[:request.UserSize], request.Key,
 		)
 		if !bound {
+			if admitResult == remoteapi.ResultInvalidArgument {
+				syslog.Warn("remote authenticate invalid", syslog.Uint("id", worker.id), syslog.Uint("owner", worker.owner), syslog.Uint("limit", uint64(worker.limit)))
+			}
 			result = admitResult
 			break
 		}
