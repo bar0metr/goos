@@ -797,8 +797,11 @@ long_directory=$(awk 'BEGIN { for (i = 0; i < 200; i++) printf "d" }')
 	# checks below match the text anywhere in a line.
 	printf 'sleep 4 | /system/linux/abi-probe session-loss &\n'
 	sleep 1
-	printf '/system/linux/abi-probe open-vfs-loss\n'
-	sleep 5
+	# The fault kills the VFS and PID 1 restarts it before the shell's
+	# __boot_ready runs, so this acknowledgement also proves the shell is back
+	# after the restart. Sending the next command only then never races the
+	# restart.
+	send_after_done '/system/linux/abi-probe open-vfs-loss' '^open vfs loss: EIO, fd cleanup, session EIO$'
 	send_after_done 'ls /tmp; echo after-vfs-fault' '^after-vfs-fault$'
 	send_after_done 'cat /home/demo/message.txt; echo after-vfs-restart' '^after-vfs-restart$'
 	sleep 1
