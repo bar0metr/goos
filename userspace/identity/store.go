@@ -469,6 +469,18 @@ func (s *Store) SetHome(name, home string) error {
 	if !ok {
 		return errNotFound("account " + name)
 	}
+	// No two accounts may share or nest a home: an account whose home lies
+	// inside another's could name the other's files, and two homes rooted at
+	// the same path would not isolate the accounts (ADR 0234).
+	for j := range s.accounts {
+		if j == i {
+			continue
+		}
+		other := s.accounts[j].HomePath()
+		if other != "" && homeOverlaps(home, other) {
+			return errInvalid("home overlaps account " + s.accounts[j].NameString())
+		}
+	}
 	s.accounts[i].HomeLen = uint8(len(home))
 	copy(s.accounts[i].Home[:], home)
 	for j := len(home); j < MaxHome; j++ {
@@ -476,6 +488,18 @@ func (s *Store) SetHome(name, home string) error {
 	}
 	s.sequence++
 	return nil
+}
+
+// homeOverlaps reports whether a and b name the same directory or one lies
+// below the other, so accounts rooted there would not be isolated.
+func homeOverlaps(a, b string) bool {
+	if a == b {
+		return true
+	}
+	if len(a) < len(b) {
+		return bytes.HasPrefix([]byte(b), []byte(a)) && b[len(a)] == '/'
+	}
+	return bytes.HasPrefix([]byte(a), []byte(b)) && a[len(b)] == '/'
 }
 
 // SetGroups replaces the account's supplementary groups, resolving each GID to

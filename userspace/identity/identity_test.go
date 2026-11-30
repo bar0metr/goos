@@ -923,6 +923,31 @@ func TestNameAndHomeValidation(t *testing.T) {
 	}
 }
 
+func TestHomeOverlapRejected(t *testing.T) {
+	s := NewStore()
+	mustAccount(t, s, "alice")
+	mustAccount(t, s, "bob")
+	if err := s.SetHome("alice", "/home/alice"); err != nil {
+		t.Fatal(err)
+	}
+	// The exact same home is rejected.
+	if err := s.SetHome("bob", "/home/alice"); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("duplicate home = %v, want ErrInvalid", err)
+	}
+	// A home nested inside another account's home is rejected.
+	if err := s.SetHome("bob", "/home/alice/sub"); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("nested home = %v, want ErrInvalid", err)
+	}
+	// An outer home that contains another account's home is rejected.
+	if err := s.SetHome("bob", "/home"); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("containing home = %v, want ErrInvalid", err)
+	}
+	// A sibling home is accepted.
+	if err := s.SetHome("bob", "/home/bob"); err != nil {
+		t.Fatalf("sibling home = %v", err)
+	}
+}
+
 func TestDuplicateUIDAndKeyRejected(t *testing.T) {
 	s := NewStore()
 	a := mustAccount(t, s, "alice")
