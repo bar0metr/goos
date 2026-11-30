@@ -244,6 +244,21 @@ await_count() { # file pattern count
 	done
 }
 
+# await_growth waits until the count of pattern in file grows past its value
+# now, so a command is sent only after a restarted service (and its dependent
+# services) has settled. A fault that cascades through several services has no
+# single stable marker, so the caller names the last restart it must observe.
+await_growth() { # file pattern
+	before=$(log_count "$1" "$2")
+	waited=0
+	while [ "$waited" -lt 600 ]; do
+		[ "$(log_count "$1" "$2")" -gt "$before" ] && return 0
+		sleep 0.1
+		waited=$((waited + 1))
+	done
+	return 1
+}
+
 # send_after_done requires both the command's output and a fresh acknowledgement
 # from the shell after the entire foreground sequence completes. Child stdout
 # precedes exit/reaping, and a prompt can be redrawn while a job still owns stdin;
@@ -833,6 +848,9 @@ long_directory=$(awk 'BEGIN { for (i = 0; i < 200; i++) printf "d" }')
 	# log service are handed new configuration sessions.
 	printf 'fault config\n'
 	wait_for_count config.restarted '^CONFIG_RESTARTED_OK$' 1 60 "$log"
+	# The config restart cascades to a remoted restart. Wait for that too so
+	# the next command is not lost to the still-busy guest.
+	await_growth "$log" '^SERVICE_FROM_DISK_OK remoted$'
 	send_after_done 'config get user.name' 'CONFIG_GET_OK$'
 	send_after_done 'config set user.name boot-test' 'CONFIG_SET_OK$'
 	printf 'fault log\n'
