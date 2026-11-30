@@ -78,15 +78,28 @@ func panicRead64(address uintptr) uint64 { return *(*uint64)(unsafe.Pointer(addr
 //go:linkname nativeExit goos_runtime_exit
 func nativeExit(code int) { sys.Exit(uint64(code)) }
 
+// exitWith reports which runtime bridge refused to work and then ends the
+// process. The panic path cannot allocate, so the tag goes out byte by byte.
+func exitWith(tag string) {
+	for index := 0; index < len(tag); index++ {
+		nativePutchar(tag[index])
+	}
+	nativePutchar('\n')
+	sys.Exit(1)
+}
+
 //go:linkname nativeTicks goos_runtime_ticks
 func nativeTicks() int64 {
 	value, result := sys.ClockNow(timekeeping.Monotonic)
-	if result != kcall.StatusOK || value.Seconds < 0 || value.Seconds > (1<<63-1)/1000000000 || value.Nanoseconds >= 1000000000 {
-		sys.Exit(1)
+	if result != kcall.StatusOK {
+		exitWith("RUNTIME_TICKS_CLOCK_FAILED")
+	}
+	if value.Seconds < 0 || value.Seconds > (1<<63-1)/1000000000 || value.Nanoseconds >= 1000000000 {
+		exitWith("RUNTIME_TICKS_RANGE_FAILED")
 	}
 	seconds := value.Seconds * 1000000000
 	if seconds > (1<<63-1)-int64(value.Nanoseconds) {
-		sys.Exit(1)
+		exitWith("RUNTIME_TICKS_OVERFLOW_FAILED")
 	}
 	return seconds + int64(value.Nanoseconds)
 }
@@ -94,15 +107,18 @@ func nativeTicks() int64 {
 //go:linkname nativeRandom goos_runtime_random
 func nativeRandom(dst []byte) {
 	if sys.RandomRead(dst) != kcall.StatusOK {
-		sys.Exit(1)
+		exitWith("RUNTIME_RANDOM_FAILED")
 	}
 }
 
 //go:linkname nativeNow goos_runtime_now
 func nativeNow() (sec int64, nsec int32, mono int64) {
 	value, result := sys.ClockNow(timekeeping.Realtime)
-	if result != kcall.StatusOK || value.Seconds <= 0 || value.Nanoseconds >= 1000000000 {
-		sys.Exit(1)
+	if result != kcall.StatusOK {
+		exitWith("RUNTIME_NOW_CLOCK_FAILED")
+	}
+	if value.Seconds <= 0 || value.Nanoseconds >= 1000000000 {
+		exitWith("RUNTIME_NOW_RANGE_FAILED")
 	}
 	return value.Seconds, int32(value.Nanoseconds), nativeTicks()
 }

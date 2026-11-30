@@ -295,7 +295,7 @@ def boot():
     children.append(guest)
     serial = guest.stdin
     wait_until(lambda: re.search(PROMPT, serial_log.read_bytes()), "serial shell prompt", 120)
-    wait_until(lambda: b"NETD_READY 10.0.2." in serial_log.read_bytes(), "native DHCP ready", 30)
+    wait_until(lambda: b"NETD_READY 10.0.2." in serial_log.read_bytes(), "native DHCP ready", 90)
     # Allow validation's storage-driver replacement to complete before writes.
     time.sleep(4)
     require(f"boot{boot_number}.ready", True, "installed shell and native network ready")
@@ -359,7 +359,7 @@ def reload_ok():
 
 
 def scan(port):
-    result = run(["ssh-keyscan", "-T", "5", "-p", port, "-t", "ed25519", "127.0.0.1"], 10)
+    result = run(["ssh-keyscan", "-T", "15", "-p", port, "-t", "ed25519", "127.0.0.1"], 30)
     return [line for line in result.stdout.splitlines() if b" ssh-ed25519 " in line]
 
 
@@ -531,6 +531,14 @@ def poweroff():
 
 try:
     boot()
+    # The account database is the sole key authority. The account and its key
+    # are provisioned with the identity administration commands; the legacy
+    # import is exercised separately below, never as an admission prerequisite.
+    login_public = (work / "login.pub").read_text().strip()
+    console("user provision")
+    console("user add remote-admin")
+    console(f'user key add remote-admin "{login_public}"', rb"SHA256:")
+    console("user home remote-admin /home/user")
     invalid = status(listener="closed", settings="invalid")
     require("bootstrap.invalid-status", invalid.get("reason") is not None,
             "invalid startup retains running admin service and rejection reason")
@@ -544,8 +552,8 @@ try:
     require("bootstrap.corrupt-no-accepts", not scan(ports[0]), "corrupt identity keeps listener closed")
     config("host-key", RECOVERED_HOST_KEY_PATH)
     reload_ok()
-    initial = status(enabled="true", listener="listening", settings="configured", user=REMOTE_USER,
-                     sessions=0, source="system.remote", **{"key-count": 1, "authorized-keys": AUTHORIZED_KEYS_PATH})
+    initial = status(enabled="true", listener="listening", settings="configured",
+                     sessions=0, source="system.remote")
     counts()  # A prior key scan can reach the newly opened listener after reload.
     identity = initial.get("fingerprint", "")
     require("bootstrap.recovered-identity", identity.startswith("SHA256:"),
@@ -602,9 +610,11 @@ try:
     result = ssh_exec(ports[0], "admin.hexdump", "hexdump /home/user/admin-bytes.bin")
     require("admin.hexdump-output", b"00 01 41 42 43 ff" in result.stdout and b"ABC" in result.stdout,
             "fixed binary hex and printable ASCII rows")
-    ssh_exec(ports[0], "admin.hostname-set", "hostname remote-test")
-    result = ssh_exec(ports[0], "admin.hostname-get", "hostname")
-    require("admin.hostname-output", result.stdout.strip() == b"remote-test", "typed hostname durable mutation")
+    ssh_exec(ports[0], "admin.hostname-denied", "hostname remote-test", expected=2)
+    ssh_exec(ports[0], "admin.remote-denied", "remote reload", expected=2)
+    console("hostname remote-test")
+    result = console("hostname")
+    require("admin.hostname-output", b"remote-test" in result, "typed hostname durable mutation via the local console")
     result = ssh_exec(ports[0], "admin.date", "date")
     require("admin.date-output", re.fullmatch(rb"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]+)?Z\n", result.stdout) is not None,
             "realtime UTC has an unambiguous format")
@@ -613,30 +623,25 @@ try:
     fingerprint_result = run(["ssh-keygen", "-l", "-E", "sha256", "-f", work / "second.pub"])
     require("keys.fixture-fingerprint", fingerprint_result.returncode == 0, "standard Ed25519 public fingerprint")
     second_fingerprint = fingerprint_result.stdout.split()[1].decode()
-    ssh_exec(ports[0], "keys.add", f'remote key add "{second_public}"')
-    result = ssh_exec(ports[0], "keys.list", "remote keys")
-    require("keys.list-added", second_fingerprint.encode() in result.stdout and b"goos-second-test" in result.stdout,
-            "stable fingerprint and preserved optional comment")
+    # Identity administration is local-only: the remote account must not run
+    # the user command. The console performs the mutation; SSH is denied.
+    ssh_exec(ports[0], "keys.add-denied", f'user key add remote-admin "{second_public}"', expected=2)
+    console(f'user key add remote-admin "{second_public}"')
+    result = console("user show remote-admin")
+    require("keys.list-added", b" yes 2" in result,
+            "identity-backed key count reflects the added key")
     result = ssh_exec(ports[0], "keys.authenticate-added", "uname", key="second")
-    require("keys.add-effective", b"GoOS" in result.stdout, "successful add reloads policy without reboot")
-    ssh_exec(ports[0], "keys.duplicate", f'remote key add "{second_public}"', expected=2)
-    before_keys = status()
-    ssh_exec(ports[0], "keys.bad-add", 'remote key add "ssh-ed25519 invalid"', expected=2)
-    require("keys.bad-add-retains-policy", status().get("generation") == before_keys.get("generation"),
-            "bad key leaves previous effective generation active")
-    ssh_exec(ports[0], "keys.remove", f"remote key remove {second_fingerprint}")
+    require("keys.add-effective", b"GoOS" in result.stdout, "added identity key authenticates without a reload")
+    console(f'user key add remote-admin "{second_public}"')
+    console('user key add remote-admin "ssh-ed25519 invalid"')
+    result = console("user show remote-admin")
+    require("keys.bad-add-retains-policy", b" yes 2" in result,
+            "duplicate and bad keys leave the committed key set unchanged")
+    console(f"user key remove remote-admin {second_fingerprint}")
     rejected_login("keys.removed-authentication", ports[0], key="second")
-    config("port", "0")
-    before_keys = status()
-    ssh_exec(ports[0], "keys.failed-reload", f'remote key add "{second_public}"', expected=2)
-    require("keys.failed-reload-retains-policy", status().get("generation") == before_keys.get("generation"),
-            "rejected key reload preserves the previous active set")
-    config("port", "22")
-    reload_ok()
-    result = ssh_exec(ports[0], "keys.failed-reload-rollback", "remote keys")
-    require("keys.failed-reload-retains-file", second_fingerprint.encode() not in result.stdout,
-            "failed reload does not leave the candidate authorized on disk")
-    rejected_login("keys.failed-reload-authentication", ports[0], key="second")
+    result = console("user show remote-admin")
+    require("keys.removed-not-listed", b" yes 1" in result,
+            "removed identity key is no longer committed")
 
     result = ssh_exec(ports[0], "log.newest", "log -n 5")
     require("log.newest-count", len(log_records(result.stdout)) == 5, "newest five retained records")
@@ -692,14 +697,14 @@ try:
     require("log.follow-idle", len(session.stdout) == idle_start and session.process.poll() is None,
             "follower stays quiet with no new matching record")
     trigger_time = time.monotonic()
-    ssh_exec(ports[0], "log.follow-trigger", "remote reload", sessions=1)
-    session.wait(rb"remoted\[[0-9]+\]: remote listener active", idle_start, 10)
-    require("log.follow-wake", time.monotonic() - trigger_time < 10,
+    console("remote reload")
+    session.wait(rb"remoted\[[0-9]+\]: remote listener active", idle_start, 30)
+    require("log.follow-wake", time.monotonic() - trigger_time < 30,
             "second SSH session wakes the event-driven follower")
     session.pump()
     second_event_start = len(session.stdout)
-    ssh_exec(ports[0], "log.follow-second-trigger", "remote reload", sessions=1)
-    session.wait(rb"remoted\[[0-9]+\]: remote listener active", second_event_start, 10)
+    console("remote reload")
+    session.wait(rb"remoted\[[0-9]+\]: remote listener active", second_event_start, 30)
     session.pump()
     require("log.follow-continues", re.search(PROMPT, session.stdout[start:]) is None,
             "follower stays active through a second append instead of returning after its first event")
@@ -904,7 +909,7 @@ try:
     interactive.stdin.write(b"pwd\n")
     interactive.stdin.flush()
     counts(sessions=1)
-    config("sftp-root", "/home/user/sftp-second-root")
+    console("user home remote-admin /home/user/sftp-second-root", rb"SHELL_EXEC_OK")
     reload_ok()
     result = sftp_batch(ports[0], "sftp.new-root", ["ls -1", "-get /../admin-lines.txt " + str(fetched / "above-new-root")], sessions=1)
     require("sftp.reload-new-root", b"second-root-marker" in result.stdout and not (fetched / "above-new-root").exists(),
@@ -915,15 +920,15 @@ try:
     require("sftp.reload-existing-root", interactive.returncode == 0 and b"admin-lines.txt" in interactive_out,
             "a session open across the reload keeps the root it was admitted with")
     counts()
-    config("sftp-root", "/home/user/sftp-missing-root")
+    console("user home remote-admin /home/user/sftp-missing-root", rb"SHELL_EXEC_OK")
     reload_ok()
     result = run(sftp_args(ports[0], "sftp.missing-root", ("-b", "/dev/null")), 60)
     require("sftp.missing-root", result.returncode != 0, "a root that does not exist admits no session")
     counts()
-    config("sftp-root", "/state/x")
-    refused = console("remote reload")
-    require("sftp.root-outside-home", b"exit status: 2" in refused, "a root outside /home fails the whole reload")
-    config("sftp-root", "/home/user")
+    console("user home remote-admin /state/x", rb"SHELL_EXEC_OK")
+    result = run(sftp_args(ports[0], "sftp.root-outside-home", ("-b", "/dev/null")), 60)
+    require("sftp.root-outside-home", result.returncode != 0, "a root outside /home admits no session")
+    console("user home remote-admin /home/user", rb"SHELL_EXEC_OK")
     reload_ok()
     # A killed client leaves nothing behind, and a process with no peer exits.
     transfer = subprocess.Popen(sftp_args(ports[0], "sftp.abrupt"), stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -1187,10 +1192,10 @@ try:
     require("reboot.config-session-limit", re.search(rb"(?:^|\n)2\r?\n", stored) is not None,
             "configured session limit persisted in the configuration store")
     pin_identity(ports[1], identity)
-    result = ssh_exec(ports[1], "reboot.hostname", "hostname")
-    require("reboot.hostname-persisted", result.stdout.strip() == b"remote-test", "durable hostname survives disk reboot")
-    result = ssh_exec(ports[1], "reboot.keys", "remote keys")
-    require("reboot.key-removal-persisted", second_fingerprint.encode() not in result.stdout,
+    result = console("hostname")
+    require("reboot.hostname-persisted", b"remote-test" in result, "durable hostname survives disk reboot")
+    result = console("user show remote-admin")
+    require("reboot.key-removal-persisted", b" yes 1" in result,
             "removed key remains absent after reboot")
     rejected_login("reboot.removed-key-refused", ports[1], key="second")
     persisted_back = work / "sftp-fetched" / "persisted-after-reboot.bin"

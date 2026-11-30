@@ -94,6 +94,16 @@ func openRemoteKeyAuthority(keys string) (handle.ID, string) {
 }
 
 func remoteKeyControl(message *ipc.Message) bool {
+	// KeySync was the dual-write mirror from the retired legacy key management.
+	// It is now explicitly unsupported: no account mutation and no side effects.
+	// The account database changes only through `user key add/remove`.
+	if _, _, corr, ok := remoteapi.DecodeKeySyncRequest(message); ok {
+		var out ipc.Message
+		if !remoteapi.EncodeKeyControlReply(remoteapi.KeyControlReply{Operation: remoteapi.KeySync, Result: remoteapi.ResultPermissionDenied}, 0, corr, &out) || !sendMessage(uint64(remoteControl), out) {
+			return false
+		}
+		return true
+	}
 	op, token, ok := remoteapi.DecodeKeyControlRequest(message)
 	if !ok {
 		return false

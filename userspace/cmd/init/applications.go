@@ -69,8 +69,10 @@ func openVFSSession() (handle.ID, string) {
 var diskCommandSeen bool
 
 // launch, when not nil, is the record of a job whose only stage may be given a
-// launch channel (ADR 0130); a child launched through one gets none.
-func launchApplication(path, command, cwd []byte, arguments, environment execproto.List, streams supervisor.Streams, launch *launcher) (uint64, handle.ID, supervisor.LaunchStatus) {
+// launch channel (ADR 0130); a child launched through one gets none. session is
+// the trusted launch context: nil for a local-console/system launch, otherwise
+// the admitted account session whose principal and authority bound the child.
+func launchApplication(accountSession *terminalSession, path, command, cwd []byte, arguments, environment execproto.List, streams supervisor.Streams, launch *launcher) (uint64, handle.ID, supervisor.LaunchStatus) {
 	// A command that cannot be found or read is reported before a session or
 	// a stream is committed to it.
 	executable, processName, located := openExecutable(path)
@@ -78,9 +80,13 @@ func launchApplication(path, command, cwd []byte, arguments, environment execpro
 	// the origin that index belongs to: the archive's from the archive, the
 	// installed system's from the protected volume. Any other program gets
 	// its standard streams and nothing more, whatever it is called
-	// (ADR 0097, ADR 0175).
+	// (ADR 0097, ADR 0175). A remote account session is capped at the remote
+	// allowlist before any handle or service session is opened.
 	granted, grantable := trustedGrants(path, executable.Image == systemImageHandle)
-	process, processHandle, launched := launchExecutable(executable, processName, located, grantable, granted, command, cwd, arguments, environment, streams, launch)
+	if accountSession != nil && accountSession.principalBound {
+		granted &= commands.RemoteGrantAllowlist
+	}
+	process, processHandle, launched := launchExecutable(accountSession, executable, processName, located, grantable, granted, command, cwd, arguments, environment, streams, launch)
 	closeExecutable(executable)
 	// The validation markers stay as few as they were before the system moved
 	// to the volume: one per program from outside it, and one the first time
@@ -97,7 +103,7 @@ func launchApplication(path, command, cwd []byte, arguments, environment execpro
 	return process, processHandle, launched
 }
 
-func launchExecutable(executable supervisor.Executable, processName string, located supervisor.LaunchStatus, grantable bool, granted commands.Grant, command, cwd []byte, arguments, environment execproto.List, streams supervisor.Streams, launch *launcher) (uint64, handle.ID, supervisor.LaunchStatus) {
+func launchExecutable(accountSession *terminalSession, executable supervisor.Executable, processName string, located supervisor.LaunchStatus, grantable bool, granted commands.Grant, command, cwd []byte, arguments, environment execproto.List, streams supervisor.Streams, launch *launcher) (uint64, handle.ID, supervisor.LaunchStatus) {
 	if located != supervisor.LaunchOK {
 		// The kernel used to record this when it did the lookup; the record
 		// moved with the lookup, so a failed command still leaves a trace.
@@ -184,7 +190,7 @@ func launchExecutable(executable supervisor.Executable, processName string, loca
 	// goprobe logwait parks goroutines on a log cursor and writes the record
 	// that wakes them. Only the validation build's system goprobe gets the log,
 	// by name, so the command index format stays as it is.
-	useLog := validation.Enabled && !linuxProcess && grantable && equalBytes(command, "goprobe")
+	useLog := validation.Enabled && !linuxProcess && grantable && (accountSession == nil || !accountSession.principalBound) && equalBytes(command, "goprobe")
 	if useBlockCheck && boot.Mode() != supervisor.ModeRecovery {
 		// The running system starts its programs from the volume, so the
 		// volume is never taken from it for a check (ADR 0175).
@@ -217,7 +223,33 @@ func launchExecutable(executable supervisor.Executable, processName string, loca
 		}
 	}
 	if useVFS {
-		session, reason := openVFSSession()
+		var session handle.ID
+		var reason string
+		if accountSession != nil && accountSession.principalBound {
+			principal := &accountSession.principal
+			authority, valid := remoteShellAuthority(principal.Home[:principal.HomeLen], remoteAccountGrant(principal))
+			if !valid {
+				// An account launch whose home cannot form a rooted authority
+				// is denied, never widened to an unrestricted session.
+				syslog.Error("APP_VFS_AUTHORITY_INVALID")
+				closeOpen(hostnameConfig)
+				closeOpen(remoteAdmin)
+				closeOpen(identityAdmin)
+				closeOpen(identityLookup)
+				closeOpen(netSession)
+				closeOpen(resolveSession)
+				closeUDP(udpSession)
+				closeUDP(tcpSession)
+				sys.HandleClose(checkBlock)
+				if useBlockCheck {
+					manager.CancelStop(filesystemName)
+				}
+				return 0, 0, supervisor.LaunchCapabilityInstallFailed
+			}
+			session, reason = openAccountSession(authority, principalSessionIdentity(principal))
+		} else {
+			session, reason = openVFSSession()
+		}
 		if reason != "" {
 			syslog.Error("APP_VFS_SESSION_FAILED")
 			syslog.Error(reason)
@@ -489,6 +521,15 @@ func launchExecutable(executable supervisor.Executable, processName string, loca
 	if useLinuxNet {
 		writer.Handle([]byte("linux-net"), 0)
 		writer.Handle([]byte("linux-net-pool"), 0)
+	}
+	// A Linux command launched from an account shell carries the account
+	// credential snapshot, so its getuid/getgid/getgroups report the account,
+	// matching the SessionIdentity its VFS session already carries.
+	if linuxProcess && accountSession != nil && accountSession.principalBound {
+		principal := &accountSession.principal
+		credentials := startup.Credentials{UID: principal.UID, GID: principal.GID, AccountID: principal.AccountID, Epoch: principal.Epoch, GroupCount: principal.GroupCount}
+		copy(credentials.Groups[:], principal.Groups[:])
+		writer.Credentials(credentials)
 	}
 	// The request was validated when it arrived, so what does not fit is its
 	// size: its strings need more room in the startup object's tables.

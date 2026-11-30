@@ -74,6 +74,15 @@ const (
 		GrantUDPRing | GrantIdentityAdmin | GrantIdentityLookup
 )
 
+// RemoteGrantAllowlist is the ceiling of grants an admitted remote account
+// session may receive, whatever its trusted manifest declares (ADR 0234).
+// Ordinary remote commands get scoped VFS, the terminal, and ordinary
+// networking roles; every administrative, identity, launch, block-check and
+// name-based grant is denied by default.
+const RemoteGrantAllowlist = GrantVFS | GrantTerminal |
+	GrantNetworkPing | GrantResolve | GrantUDP | GrantTCP |
+	GrantTCPBulk | GrantTCPRing | GrantUDPRing
+
 // Unbounded is the MaxArgs of a command that takes any number of arguments.
 const Unbounded = -1
 

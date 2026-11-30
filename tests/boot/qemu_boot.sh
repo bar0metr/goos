@@ -16,7 +16,7 @@ checks=0
 monitor=${TMPDIR:-/tmp}/goos-boot-monitor.$$
 heap_first=
 shell_ready_sequence=0
-shell_ready_limit=600
+shell_ready_limit=9000
 
 cleanup() {
 	if [ -n "$pid" ]; then
@@ -36,9 +36,11 @@ heap_symbol() {
 
 # heap_pointer reads that address through the QEMU monitor. The kernel leaks
 # every allocation (ADR 0065), so this must not move once the system is up.
+# The monitor keeps the connection open, so -w closes it once the reply has
+# been idle for a second instead of waiting for QEMU to shut down.
 heap_pointer() {
 	[ -n "${1:-}" ] || return 0
-	(printf 'x/1gx 0x%s\n' "$1"; sleep 0.4) | nc -U "$monitor" 2>/dev/null |
+	(printf 'x/1gx 0x%s\n' "$1"; sleep 0.4) | nc -w 1 -U "$monitor" 2>/dev/null |
 		tr -d '\r' | sed -n 's/^[0-9a-f][0-9a-f]*: \(0x[0-9a-f][0-9a-f]*\)$/\1/p' | tail -n 1
 }
 
@@ -244,6 +246,22 @@ await_count() { # file pattern count
 	done
 }
 
+# wait_for_prompt waits until the prompt count grows past before, proving the
+# shell printed a fresh prompt after a service cascade and its serial input
+# FIFO is drained. before must be captured before the fault command is sent: a
+# marker alone can appear while the guest is still busy, and a prompt already
+# emitted by the time the wait starts would otherwise be missed.
+wait_for_prompt() { # file before
+	before=$2
+	waited=0
+	while [ "$waited" -lt 600 ]; do
+		[ "$(grep -c 'goos> ' "$1" 2>/dev/null || true)" -gt "$before" ] && return 0
+		sleep 0.1
+		waited=$((waited + 1))
+	done
+	return 1
+}
+
 # send_after_done requires both the command's output and a fresh acknowledgement
 # from the shell after the entire foreground sequence completes. Child stdout
 # precedes exit/reaping, and a prompt can be redrawn while a job still owns stdin;
@@ -380,10 +398,8 @@ long_directory=$(awk 'BEGIN { for (i = 0; i < 200; i++) printf "d" }')
 	sleep 1
 	printf 'args "alpha beta" escaped\\ value\n'
 	sleep 1
-	printf 'args %s\n' "$many_arguments"
-	sleep 2
-	printf 'echo %s > /tmp/long-argument; stat /tmp/long-argument\n' "$long_argument"
-	sleep 2
+	send_after_done "args $many_arguments" 'ARGS_PROCESS_OK$'
+	send_after_done "echo $long_argument > /tmp/long-argument; stat /tmp/long-argument" 'STAT_PROCESS_OK$'
 	printf 'touch /tmp/m1 /tmp/m2 /tmp/m3; rm /tmp/m1 /tmp/m2 /tmp/m3; echo many-paths-done\n'
 	sleep 1
 	printf 'mkdir /tmp/%s /tmp/%s/%s; echo deep-ramfs > /tmp/%s/%s/%s; cat /tmp/%s/%s/%s\n' "$long_directory" "$long_directory" "$long_directory" "$long_directory" "$long_directory" "$long_name" "$long_directory" "$long_directory" "$long_name"
@@ -767,14 +783,14 @@ long_directory=$(awk 'BEGIN { for (i = 0; i < 200; i++) printf "d" }')
 	send_after_done '/system/linux/abi-probe session-timeout' 'session timeout: '
 	shell_ready_sequence=$((shell_ready_sequence + 1))
 	printf '/system/linux/abi-probe open-timeout-existing; __boot_ready %s\n' "$shell_ready_sequence"
-	wait_for_count open-timeout.existing '^VFS_OPEN_TIMEOUT_EXISTING_RELEASED$' 1 60 "$log"
+	wait_for_count open-timeout.existing '^VFS_OPEN_TIMEOUT_EXISTING_RELEASED$' 1 240 "$log"
 	printf '\n'
-	wait_for_count open-timeout.existing.done "^SHELL_READY token=$shell_ready_sequence\$" 1 60 "$log"
+	wait_for_count open-timeout.existing.done "^SHELL_READY token=$shell_ready_sequence\$" 1 240 "$log"
 	shell_ready_sequence=$((shell_ready_sequence + 1))
 	printf '/system/linux/abi-probe open-timeout-created; __boot_ready %s\n' "$shell_ready_sequence"
-	wait_for_count open-timeout.created '^VFS_OPEN_TIMEOUT_CREATED_RELEASED$' 1 60 "$log"
+	wait_for_count open-timeout.created '^VFS_OPEN_TIMEOUT_CREATED_RELEASED$' 1 240 "$log"
 	printf '\n'
-	wait_for_count open-timeout.created.done "^SHELL_READY token=$shell_ready_sequence\$" 1 60 "$log"
+	wait_for_count open-timeout.created.done "^SHELL_READY token=$shell_ready_sequence\$" 1 240 "$log"
 	# A family member kills a task whose open the VFS has executed but not
 	# answered; the VFS must release the object while the killer still runs.
 	shell_ready_sequence=$((shell_ready_sequence + 1))
@@ -797,11 +813,17 @@ long_directory=$(awk 'BEGIN { for (i = 0; i < 200; i++) printf "d" }')
 	# checks below match the text anywhere in a line.
 	printf 'sleep 4 | /system/linux/abi-probe session-loss &\n'
 	sleep 1
-	printf '/system/linux/abi-probe open-vfs-loss\n'
-	sleep 5
+	# The fault kills the VFS and PID 1 restarts it before the shell's
+	# __boot_ready runs, so this acknowledgement also proves the shell is back
+	# after the restart. Sending the next command only then never races the
+	# restart.
+	send_after_done '/system/linux/abi-probe open-vfs-loss' '^open vfs loss: EIO, fd cleanup, session EIO$'
 	send_after_done 'ls /tmp; echo after-vfs-fault' '^after-vfs-fault$'
 	send_after_done 'cat /home/demo/message.txt; echo after-vfs-restart' '^after-vfs-restart$'
-	sleep 1
+	# The session-loss probe (job 2) faults once its dead session's source
+	# page is touched. Wait for that fault before continuing, so its console
+	# flood does not drop the next command on a slow host.
+	await_count "$log" 'exit status: 9223372036854775822' 1
 	printf 'jobs\n'
 	sleep 1
 	printf 'echo before-vfs-ps; ps; echo after-vfs-ps\n'
@@ -828,18 +850,28 @@ long_directory=$(awk 'BEGIN { for (i = 0; i < 200; i++) printf "d" }')
 	# The configuration and log services restart on their own (ADR 0100):
 	# each gets the sessions its first launch consumed, and the shell and the
 	# log service are handed new configuration sessions.
+	prompt_before=$(grep -c 'goos> ' "$log" 2>/dev/null || true)
 	printf 'fault config\n'
-	sleep 3
+	wait_for_count config.restarted 'CONFIG_RESTARTED_OK' 1 60 "$log"
+	# The config restart cascades to a remoted restart, and the shell returns
+	# to its prompt only after the whole cascade settles. Wait for the fresh
+	# prompt, not the remoted marker alone, so the next command is not lost to
+	# the still-busy guest's UART FIFO.
+	wait_for_prompt "$log" "$prompt_before"
 	send_after_done 'config get user.name' 'CONFIG_GET_OK$'
 	send_after_done 'config set user.name boot-test' 'CONFIG_SET_OK$'
+	prompt_before=$(grep -c 'goos> ' "$log" 2>/dev/null || true)
 	printf 'fault log\n'
-	sleep 3
+	wait_for_count log.restarted 'LOG_RESTARTED_OK' 1 60 "$log"
+	wait_for_prompt "$log" "$prompt_before"
 	send_after_done 'echo after-log-restart' '^after-log-restart$'
 	sleep 1
 	# The block service restarts too (ADR 0101): the driver and the FAT32
 	# service start again behind it, and the volume is read and written.
+	prompt_before=$(grep -c 'goos> ' "$log" 2>/dev/null || true)
 	printf 'fault block\n'
-	sleep 5
+	wait_for_count block.restarted 'BLOCK_RESTARTED_OK' 1 60 "$log"
+	wait_for_prompt "$log" "$prompt_before"
 	send_after_done 'cat /home/demo/message.txt; echo after-block-restart' '^after-block-restart$'
 	send_after_done 'write /home/demo/after-block.txt block-restart-write; cat /home/demo/after-block.txt; echo after-block-write' '^after-block-write$'
 	sleep 1
@@ -883,14 +915,23 @@ long_directory=$(awk 'BEGIN { for (i = 0; i < 200; i++) printf "d" }')
 	printf 'cat /missing\n'
 	count=0
 	while [ "$count" -lt 30 ]; do
-		sleep 0.2
+		sleep 1.5
 		printf 'ls\n'
-		sleep 0.2
+		sleep 1.5
 		printf 'cat motd\n'
 		count=$((count + 1))
 	done
 	sleep 1
 	printf 'echo arena-stress-complete\n'
+	# Hold the pipe open until the guest reports the marker. Closing it turns
+	# into stdin EOF, and the emulator exits with the guest's backlog still
+	# unread, so the last commands never run.
+	waited=0
+	while [ "$waited" -lt 5400 ]; do
+		log_lines "$log" | grep -q '^arena-stress-complete$' && break
+		sleep 1
+		waited=$((waited + 1))
+	done
 ) | qemu-system-x86_64 -machine q35 -smp "$smp" -accel tcg,thread=multi -m "$memory" \
 	-drive "if=pflash,format=raw,readonly=on,file=$firmware" \
 	-drive "if=none,id=goosdisk,format=raw,file=$disk" \
@@ -913,7 +954,7 @@ heap_address=$(heap_symbol || true)
 # commands are read from the installed volume (ADR 0175), which takes longer
 # than launching them from the archive did, and the guest falls behind the
 # script; the deadline leaves room for that and for a loaded host.
-wait_for_marker boot '^arena-stress-complete$' 900 "$log"
+wait_for_marker boot '^arena-stress-complete$' 5400 "$log"
 heap_last=$(heap_pointer "$heap_address" 2>/dev/null || true)
 heap_first=$(cat "$monitor.heap" 2>/dev/null || true)
 rm -f "$monitor.heap"

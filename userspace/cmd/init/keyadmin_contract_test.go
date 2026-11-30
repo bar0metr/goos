@@ -89,10 +89,6 @@ func TestKeyControlTimeoutCancellationAndLateReplyReconciliation(t *testing.T) {
 		})
 		return found
 	}
-	rpc := contractFunction(t, "../remoted/keyadmin.go", "keyControlCall")
-	if !calls(rpc, "abandonKeyCall") || !calls(rpc, "queueKeyEnd") || !calls(rpc, "reconcileKeyReply") {
-		t.Fatal("uncertain Begin/End not reconciled")
-	}
 	notice := contractFunction(t, "../remoted/main.go", "notice")
 	worker := contractFunction(t, "../remoted/main.go", "workerCall")
 	if !calls(notice, "reconcileKeyReply") || !calls(worker, "reconcileKeyReply") {

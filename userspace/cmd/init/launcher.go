@@ -164,7 +164,7 @@ func startChild(job *execJob, request execproto.Request, command []byte) supervi
 		closeResize(&job.resize)
 		launchingResize, launchingResizeSession = &launch.resize, job.session
 	}
-	_, launch.child, launched = launchApplication(stage.Path, command, request.CWD, stage.Arguments, request.Environment, streams, nil)
+	_, launch.child, launched = launchApplication(job.session, stage.Path, command, request.CWD, stage.Arguments, request.Environment, streams, nil)
 	launchingResize, launchingResizeSession = nil, nil
 	if launched != supervisor.LaunchOK {
 		restoreParentResize(job)
