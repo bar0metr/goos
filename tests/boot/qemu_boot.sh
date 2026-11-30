@@ -397,10 +397,8 @@ long_directory=$(awk 'BEGIN { for (i = 0; i < 200; i++) printf "d" }')
 	sleep 1
 	printf 'args "alpha beta" escaped\\ value\n'
 	sleep 1
-	printf 'args %s\n' "$many_arguments"
-	sleep 2
-	printf 'echo %s > /tmp/long-argument; stat /tmp/long-argument\n' "$long_argument"
-	sleep 2
+	send_after_done "args $many_arguments" 'ARGS_PROCESS_OK$'
+	send_after_done "echo $long_argument > /tmp/long-argument; stat /tmp/long-argument" 'STAT_PROCESS_OK$'
 	printf 'touch /tmp/m1 /tmp/m2 /tmp/m3; rm /tmp/m1 /tmp/m2 /tmp/m3; echo many-paths-done\n'
 	sleep 1
 	printf 'mkdir /tmp/%s /tmp/%s/%s; echo deep-ramfs > /tmp/%s/%s/%s; cat /tmp/%s/%s/%s\n' "$long_directory" "$long_directory" "$long_directory" "$long_directory" "$long_directory" "$long_name" "$long_directory" "$long_directory" "$long_name"
