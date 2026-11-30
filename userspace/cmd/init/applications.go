@@ -353,8 +353,25 @@ func launchExecutable(accountSession *terminalSession, executable supervisor.Exe
 	if linuxProcess {
 		linuxNet, useLinuxNet = openLinuxFamily(true)
 	}
-	addHome := linuxTerminal && !environmentHas(environment, "HOME=")
+	addHome := linuxProcess && !environmentHas(environment, "HOME=")
+	addUser := linuxProcess && !environmentHas(environment, "USER=")
+	addLogname := linuxProcess && !environmentHas(environment, "LOGNAME=")
 	addTermInfo := linuxTerminal && !environmentHas(environment, "TERMINFO=")
+	homeEntry := []byte("HOME=/home/user")
+	userEntry := []byte("USER=user")
+	lognameEntry := []byte("LOGNAME=user")
+	if linuxProcess && accountSession != nil && accountSession.principalBound {
+		principal := &accountSession.principal
+		homeEntry = make([]byte, 0, 5+int(principal.HomeLen))
+		homeEntry = append(homeEntry, "HOME="...)
+		homeEntry = append(homeEntry, principal.Home[:principal.HomeLen]...)
+		userEntry = make([]byte, 0, 5+int(principal.NameLen))
+		userEntry = append(userEntry, "USER="...)
+		userEntry = append(userEntry, principal.Name[:principal.NameLen]...)
+		lognameEntry = make([]byte, 0, 8+int(principal.NameLen))
+		lognameEntry = append(lognameEntry, "LOGNAME="...)
+		lognameEntry = append(lognameEntry, principal.Name[:principal.NameLen]...)
+	}
 	slot, staging := stagingSlot()
 	handles := 3
 	if useHostname {
@@ -432,6 +449,12 @@ func launchExecutable(accountSession *terminalSession, executable supervisor.Exe
 	if addHome {
 		entries++
 	}
+	if addUser {
+		entries++
+	}
+	if addLogname {
+		entries++
+	}
 	if addTermInfo {
 		entries++
 	}
@@ -464,7 +487,13 @@ func launchExecutable(accountSession *terminalSession, executable supervisor.Exe
 		writer.Entry(variable)
 	}
 	if addHome {
-		writer.Entry([]byte("HOME=/home/user"))
+		writer.Entry(homeEntry)
+	}
+	if addUser {
+		writer.Entry(userEntry)
+	}
+	if addLogname {
+		writer.Entry(lognameEntry)
 	}
 	if addTermInfo {
 		writer.Entry([]byte(linuxTerminalInfo))
