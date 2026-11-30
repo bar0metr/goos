@@ -6,19 +6,20 @@ uses native terminal sessions, configuration, and capability grants.
 
 ## Setup
 
-From the trusted local console, add your Ed25519 public key:
+From the trusted local console, add your Ed25519 public key to an account:
 
 ```text
-remote key add "ssh-ed25519 AAAA... laptop"
-remote keys
+user add alice
+user key add alice "ssh-ed25519 AAAA... laptop"
+user show alice
 ```
 
-Use the complete public-key line, not private-key material. The default
-configured file is `/home/user/.ssh/authorized_keys`; key add supports a missing
-file. Images may also supply public keys there before boot. The file accepts
-Ed25519 lines, blank lines and `#` comments. GoOS rejects options, certificates,
-unsupported key types and malformed files. After scope installation, ordinary
-filesystem sessions cannot write the authorized-key file; use `remote key`.
+Use the complete public-key line, not private-key material. Keys live in the
+identity database, which is the sole key authority after cutover (ADR 0234).
+The legacy `remote key add/remove/keys` commands are retired: they return a
+non-success directing the administrator to `user key add/remove` and
+`user show`. The legacy `authorized_keys` file is read only by the explicit
+local `user import-legacy` command, never as live authorization state.
 
 The default listener is disabled. After adding the key:
 
@@ -117,32 +118,30 @@ status; pipelines retain GoOS's first-nonzero-stage status. One-shot startup has
 no terminal handle, prompt, banner, echo or terminal newline conversion. It
 receives the same command authorities as an interactive shell.
 
-## Authorized keys
+## Account keys
 
-Use the native administration command after configuring the authorized-key path:
+Keys are account records in the identity database, managed by the local
+administrator:
 
 ```text
-remote keys
-remote key add "ssh-ed25519 AAAA... laptop"
-remote key remove SHA256:...
+user key add NAME "ssh-ed25519 AAAA... laptop"
+user key remove NAME SHA256:...
+user show NAME
 ```
 
-`remote keys` lists canonical public-key fingerprints and optional comments in
-file order. Add accepts one Ed25519 public-key line and rejects duplicate keys.
-Remove requires the full fingerprint and exactly one match; unknown or ambiguous
-fingerprints fail. Removing the final key leaves a deny-all list. Existing
+`user show` lists canonical public-key fingerprints and optional comments. Add
+accepts one Ed25519 public-key line and rejects duplicate keys. Remove requires
+the full fingerprint and exactly one match; unknown or ambiguous fingerprints
+fail. Removing the final key leaves the account with no key. Existing
 connections remain open; new authentication uses the committed set.
 
-Successful mutations replace the configured authorized-key file and reload the
-policy without reboot. The editor preserves valid entries and comments within
-the existing file, key-count and line bounds. Parse, write and reload failures
-keep the previous effective policy; rollback must not overwrite an unrelated
-concurrent file change. Atomic file replacement does not promise a journal or
-filesystem-plus-runtime crash atomicity.
+The identity database is the sole key authority after cutover (ADR 0234). The
+legacy `remote key add/remove/keys` commands and the mutable authorized_keys
+file are retired: the file is read only by the explicit local
+`user import-legacy` command, and a legacy key mutation is no longer accepted.
+Mutations commit through identityd and reload the policy without reboot.
 
-PID 1 confines key administration to the configured public-key file and its
-transactional staging siblings. The command receives no host private-key
-access. Host identity protection and worker signing grants remain unchanged.
+Host identity protection and worker signing grants remain unchanged.
 
 M4 adds an account-aware authorization seam without changing admission.
 `sshserver.Config` now carries `AuthorizeKey func(username string, key
