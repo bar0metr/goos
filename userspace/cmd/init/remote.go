@@ -434,11 +434,12 @@ func principalSessionIdentity(principal *remotePrincipal) vfs.SessionIdentity {
 }
 
 // remoteShellAuthority is the restricted VFS authority of a shell or exec
-// session: the validated account home read-write (its root) and the program
-// tree read-only so the shell can read the command index and resolve programs
-// (ADR 0234). No other writable subtree is granted; additional storage is an
-// explicit trusted grant applied separately, never a default.
-func remoteShellAuthority(home []byte) (vfs.Authority, bool) {
+// session: the validated account home read-write (its root), the program tree
+// read-only so the shell can read the command index and resolve programs, and
+// an explicitly granted additional storage path read-write when extra is
+// non-empty (ADR 0234). No other writable subtree is granted; the extra grant
+// is assigned by local administration and is empty by default.
+func remoteShellAuthority(home, extra []byte) (vfs.Authority, bool) {
 	authority, ok := vfs.RootedAuthority(home)
 	if !ok {
 		return authority, false
@@ -446,7 +447,30 @@ func remoteShellAuthority(home []byte) (vfs.Authority, bool) {
 	authority.Positives[0].Rights = vfs.Read
 	authority.Positives[0].Size = uint8(copy(authority.Positives[0].Path[:], []byte("/system")))
 	authority.PositiveCount = 1
+	if len(extra) != 0 {
+		if len(extra) > vfs.MaxRootPath || !vfs.ValidRootPath(extra) {
+			return vfs.Authority{}, false
+		}
+		authority.Positives[1].Rights = vfs.Read | vfs.Write
+		authority.Positives[1].Size = uint8(copy(authority.Positives[1].Path[:], extra))
+		authority.PositiveCount = 2
+	}
 	return authority, true
+}
+
+// remoteAccountGrant returns the additional storage grant for an admitted
+// account. Production grants nothing: the default is empty. The validation
+// build assigns each account the bounded per-account path /mnt/w/<name> so the
+// identity-session gate can exercise ext4 ownership without a production-wide
+// writable default.
+func remoteAccountGrant(principal *remotePrincipal) []byte {
+	if !validation.Enabled || principal == nil || principal.NameLen == 0 {
+		return nil
+	}
+	path := make([]byte, 0, len("/mnt/w/")+int(principal.NameLen))
+	path = append(path, "/mnt/w/"...)
+	path = append(path, principal.Name[:principal.NameLen]...)
+	return path
 }
 
 // openAccountSession asks the VFS for a session with a scoped authority and a
@@ -706,7 +730,7 @@ func launchRemoteShell(worker *remoteWorker, executable supervisor.Executable) {
 	// delegated to PID 1 through the exec channel. The trusted SessionIdentity
 	// makes the shell's own creations use the account's UID and GID.
 	home := worker.principal.Home[:worker.principal.HomeLen]
-	authority, valid := remoteShellAuthority(home)
+	authority, valid := remoteShellAuthority(home, remoteAccountGrant(&worker.principal))
 	if !valid {
 		syslog.Warn("remote shell home root invalid", syslog.Uint("session", worker.id))
 		closeOpen(handle.ID(tty[0]))

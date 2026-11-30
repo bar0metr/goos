@@ -173,9 +173,14 @@ refuse 'rejected' 'remote reload accepted the account listener without the legac
 run 'mount'
 expect '/mnt/w.*ext4.*rw' 'configured ext4 volume mounted read-write'
 
+# Each account's additional storage grant is its own /mnt/w/<name> directory,
+# created by local administration. No shared writable default is granted.
+run 'mkdir /mnt/w/alice'
+run 'mkdir /mnt/w/bob'
+
 # Create as the account over SSH, then verify the stored ownership in the
 # guest with the native stat command (mode, uid, gid).
-result=$(ssh_ok "$work/client" alice 'mkdir /mnt/w/alice-made; touch /mnt/w/alice-made/f.txt; stat /mnt/w/alice-made/f.txt') || fail "SSH exec as alice: $result"
+result=$(ssh_ok "$work/client" alice 'mkdir /mnt/w/alice/made; touch /mnt/w/alice/made/f.txt; stat /mnt/w/alice/made/f.txt') || fail "SSH exec as alice: $result"
 printf 'guest stat: %s\n' "$result"
 printf '%s' "$result" | grep -q 'uid=70000 gid=80000' || fail "guest stat does not report the account ownership: $result"
 
@@ -183,14 +188,20 @@ printf '%s' "$result" | grep -q 'uid=70000 gid=80000' || fail "guest stat does n
 # admit the same account again while the legacy key file stays absent.
 run 'remote reload'
 refuse 'rejected' 'remote reload without the legacy key file'
-result=$(ssh_ok "$work/client" alice 'stat /mnt/w/alice-made') || fail "SSH exec without the legacy key file: $result"
+result=$(ssh_ok "$work/client" alice 'stat /mnt/w/alice/made') || fail "SSH exec without the legacy key file: $result"
 printf 'fileless stat: %s\n' "$result"
 printf '%s' "$result" | grep -q 'uid=70000' || fail "fileless admission did not run: $result"
 
 # The second account admits with its own identity and creates its own files.
-result=$(ssh_ok "$work/bob" bob 'mkdir /mnt/w/bob-made; stat /mnt/w/bob-made') || fail "SSH exec as bob: $result"
+result=$(ssh_ok "$work/bob" bob 'mkdir /mnt/w/bob/made; stat /mnt/w/bob/made') || fail "SSH exec as bob: $result"
 printf 'bob stat: %s\n' "$result"
 printf '%s' "$result" | grep -q 'uid=70001 gid=80001' || fail "bob stat does not report bob's ownership: $result"
+
+# Cross-account grant isolation: alice cannot write bob's granted directory.
+if result=$(ssh_as "$work/client" alice 'touch /mnt/w/bob/intruder' 2>&1); then
+	fail "alice wrote another account's grant: $result"
+fi
+printf 'cross-account grant denial: %s\n' "$result"
 
 # Cross-account home isolation: alice's rooted session cannot name bob's home.
 if result=$(ssh_as "$work/client" alice 'cat /home/bob/secret' 2>&1); then
@@ -213,7 +224,7 @@ if result=$(ssh_as "$work/bob" bob 'true' 2>&1); then
 fi
 printf 'disabled denial: %s\n' "$result"
 run 'user enable bob'
-result=$(ssh_ok "$work/bob" bob 'stat /mnt/w/bob-made') || fail "re-enabled account admission: $result"
+result=$(ssh_ok "$work/bob" bob 'stat /mnt/w/bob/made') || fail "re-enabled account admission: $result"
 printf '%s' "$result" | grep -q 'uid=70001' || fail "re-enabled admission did not run: $result"
 
 # Cut the guest off and extract the written volume for the host debugfs check.

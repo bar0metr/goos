@@ -236,7 +236,7 @@ func launchExecutable(accountSession *terminalSession, executable supervisor.Exe
 		var reason string
 		if accountSession != nil && accountSession.principalBound {
 			principal := &accountSession.principal
-			authority, valid := remoteShellAuthority(principal.Home[:principal.HomeLen])
+			authority, valid := remoteShellAuthority(principal.Home[:principal.HomeLen], remoteAccountGrant(principal))
 			if !valid {
 				// An account launch whose home cannot form a rooted authority
 				// is denied, never widened to an unrestricted session.
