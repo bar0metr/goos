@@ -819,7 +819,10 @@ long_directory=$(awk 'BEGIN { for (i = 0; i < 200; i++) printf "d" }')
 	send_after_done '/system/linux/abi-probe open-vfs-loss' '^open vfs loss: EIO, fd cleanup, session EIO$'
 	send_after_done 'ls /tmp; echo after-vfs-fault' '^after-vfs-fault$'
 	send_after_done 'cat /home/demo/message.txt; echo after-vfs-restart' '^after-vfs-restart$'
-	sleep 1
+	# The session-loss probe (job 2) faults once its dead session's source
+	# page is touched. Wait for that fault before continuing, so its console
+	# flood does not drop the next command on a slow host.
+	await_count "$log" 'exit status: 9223372036854775822$' 1
 	printf 'jobs\n'
 	sleep 1
 	printf 'echo before-vfs-ps; ps; echo after-vfs-ps\n'
