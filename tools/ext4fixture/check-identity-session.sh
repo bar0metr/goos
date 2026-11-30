@@ -24,5 +24,23 @@ printf "%s\n" "$file" | grep -qE "Group: +80000" || { echo "file GID is not 8000
 dir=$(debugfs -R "stat /alice/made" alice.img 2>&1)
 printf "%s\n" "$dir" | grep -qE "User: +70000" || { echo "directory UID is not 70000:" >&2; printf "%s\n" "$dir" >&2; exit 1; }
 printf "%s\n" "$dir" | grep -qE "Group: +80000" || { echo "directory GID is not 80000:" >&2; printf "%s\n" "$dir" >&2; exit 1; }
-printf "identity-session debugfs: UID 70000 GID 80000 mode 0644 on file and directory\n"
+# The Linux creation probe stored its directory, file and SGID parent under the
+# same grant; debugfs must see the account owner and the exact modes.
+made_linux=$(debugfs -R "stat /alice/made-linux" alice.img 2>&1)
+printf "%s\n" "$made_linux" | grep -qE "Mode: +0755" || { echo "made-linux mode is not 0755:" >&2; printf "%s\n" "$made_linux" >&2; exit 1; }
+printf "%s\n" "$made_linux" | grep -qE "User: +70000" || { echo "made-linux UID is not 70000:" >&2; printf "%s\n" "$made_linux" >&2; exit 1; }
+printf "%s\n" "$made_linux" | grep -qE "Group: +80000" || { echo "made-linux GID is not 80000:" >&2; printf "%s\n" "$made_linux" >&2; exit 1; }
+renamed=$(debugfs -R "stat /alice/made-linux/renamed" alice.img 2>&1)
+printf "%s\n" "$renamed" | grep -qE "Mode: +0644" || { echo "renamed mode is not 0644:" >&2; printf "%s\n" "$renamed" >&2; exit 1; }
+printf "%s\n" "$renamed" | grep -qE "User: +70000" || { echo "renamed UID is not 70000:" >&2; printf "%s\n" "$renamed" >&2; exit 1; }
+printf "%s\n" "$renamed" | grep -qE "Group: +80000" || { echo "renamed GID is not 80000:" >&2; printf "%s\n" "$renamed" >&2; exit 1; }
+sg=$(debugfs -R "stat /alice/sg" alice.img 2>&1)
+printf "%s\n" "$sg" | grep -qE "Mode: +02775" || { echo "sg mode is not 02775:" >&2; printf "%s\n" "$sg" >&2; exit 1; }
+printf "%s\n" "$sg" | grep -qE "Group: +80000" || { echo "sg GID is not 80000:" >&2; printf "%s\n" "$sg" >&2; exit 1; }
+sgsub=$(debugfs -R "stat /alice/sg/sub" alice.img 2>&1)
+printf "%s\n" "$sgsub" | grep -qE "Mode: +02755" || { echo "sg/sub mode is not 02755 (SGID not propagated):" >&2; printf "%s\n" "$sgsub" >&2; exit 1; }
+printf "%s\n" "$sgsub" | grep -qE "Group: +80000" || { echo "sg/sub GID is not 80000:" >&2; printf "%s\n" "$sgsub" >&2; exit 1; }
+sgf=$(debugfs -R "stat /alice/sg/f" alice.img 2>&1)
+printf "%s\n" "$sgf" | grep -qE "Group: +80000" || { echo "sg/f GID is not 80000 (SGID group not inherited):" >&2; printf "%s\n" "$sgf" >&2; exit 1; }
+printf "identity-session debugfs: UID 70000 GID 80000 mode 0644 on file and directory; Linux open/mkdir and SGID verified\n"
 '

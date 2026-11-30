@@ -103,6 +103,10 @@ run 'user uid alice 70000'
 run 'group add staff'
 run 'group gid staff 80000'
 run 'user gid alice 80000'
+# A distinct supplementary group the Linux credential probe must report.
+run 'group add devel'
+run 'group gid devel 80002'
+run 'user groups alice 80002'
 run 'user home alice /home/alice'
 run 'user show alice'
 expect 'alice 70000 80000 /home/alice' 'account alice with high UID 70000 GID 80000'
@@ -184,6 +188,22 @@ result=$(ssh_ok "$work/client" alice 'mkdir /mnt/w/alice/made; touch /mnt/w/alic
 printf 'guest stat: %s\n' "$result"
 printf '%s' "$result" | grep -q 'uid=70000 gid=80000' || fail "guest stat does not report the account ownership: $result"
 
+# The Linux credential probe must report the admitted identity: uid/euid and
+# gid/egid equal the account, the supplementary group is present, and the
+# setuid/setgid rules hold (self succeeds, another ID fails EPERM).
+result=$(ssh_ok "$work/client" alice '/system/linux/abi-probe credentials') || fail "credentials probe as alice: $result"
+printf 'alice credentials: %s\n' "$result"
+printf '%s' "$result" | grep -q 'uid=70000 euid=70000 gid=80000 egid=80000' || fail "alice credentials mismatch: $result"
+printf '%s' "$result" | grep -q 'groups=[0-9].* 80002' || fail "alice supplementary group missing: $result"
+printf '%s' "$result" | grep -q 'self-setuid=ok' || fail "alice self setuid failed: $result"
+printf '%s' "$result" | grep -q 'self-setgid=ok' || fail "alice self setgid failed: $result"
+
+# The Linux creation calls on the granted ext4 directory must store the
+# account's owner and mode, which the host debugfs check verifies again.
+result=$(ssh_ok "$work/client" alice '/system/linux/abi-probe granted /mnt/w/alice') || fail "granted ext4 probe as alice: $result"
+printf 'granted probe: %s\n' "$result"
+printf '%s' "$result" | grep -q 'granted ok' || fail "granted ext4 probe failed: $result"
+
 # The account database is the sole key authority after cutover: reload and
 # admit the same account again while the legacy key file stays absent.
 run 'remote reload'
@@ -196,6 +216,11 @@ printf '%s' "$result" | grep -q 'uid=70000' || fail "fileless admission did not 
 result=$(ssh_ok "$work/bob" bob 'mkdir /mnt/w/bob/made; stat /mnt/w/bob/made') || fail "SSH exec as bob: $result"
 printf 'bob stat: %s\n' "$result"
 printf '%s' "$result" | grep -q 'uid=70001 gid=80001' || fail "bob stat does not report bob's ownership: $result"
+
+# The second admitted identity carries its own Linux credentials.
+result=$(ssh_ok "$work/bob" bob '/system/linux/abi-probe credentials') || fail "credentials probe as bob: $result"
+printf 'bob credentials: %s\n' "$result"
+printf '%s' "$result" | grep -q 'uid=70001 euid=70001 gid=80001 egid=80001' || fail "bob credentials mismatch: $result"
 
 # Cross-account grant isolation: alice cannot write bob's granted directory.
 if result=$(ssh_as "$work/client" alice 'touch /mnt/w/bob/intruder' 2>&1); then
