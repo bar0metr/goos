@@ -139,7 +139,7 @@ func userspaceMain() {
 	authenticated, _, ok := call(remoteapi.Request{Operation: remoteapi.OperationAuthenticate,
 		Username: verifiedUsername, UserSize: authenticatedKeySize, Key: admittedKey, Token: authenticatedToken})
 	if !ok {
-		syslog.Warn("remote session admission refused")
+		syslog.Warn("remote session admission refused", syslog.Uint("result", uint64(authenticated.Result)))
 		finish(1)
 	}
 	token = authenticated.Session
