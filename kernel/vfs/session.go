@@ -42,6 +42,10 @@ type ownerIdentity struct {
 
 // SetIdentity records the trusted principal of a session. It fails closed on a
 // malformed identity or an exhausted identity table; it does not close files.
+// A live owner cannot be rebound to a different principal: replacing one
+// account's identity with another on the same live session would let the new
+// identity keep the old session's open handles and authority. Setting the same
+// identity again is idempotent (ADR 0234).
 func (namespace *Namespace) SetIdentity(owner Owner, identity SessionIdentity) Status {
 	if owner == 0 || !identity.Valid() {
 		return StatusInvalidArgument
@@ -49,7 +53,9 @@ func (namespace *Namespace) SetIdentity(owner Owner, identity SessionIdentity) S
 	for index := range namespace.identities {
 		entry := &namespace.identities[index]
 		if entry.owner == owner {
-			entry.identity = identity
+			if entry.identity != identity {
+				return StatusPermissionDenied
+			}
 			return StatusOK
 		}
 	}

@@ -67,6 +67,36 @@ func TestIdentitySessionControlRoundTrip(t *testing.T) {
 	}
 }
 
+func TestSetIdentityRejectsRebind(t *testing.T) {
+	namespace := &Namespace{}
+	identity := SessionIdentity{AccountID: 7, UID: 1000, PrimaryGID: 1000}
+	copy(identity.Epoch[:], []byte("epoch0123456789"))
+	if status := namespace.SetIdentity(Owner(1), identity); status != StatusOK {
+		t.Fatalf("first set = %v, want OK", status)
+	}
+	// Setting the same identity again is idempotent.
+	if status := namespace.SetIdentity(Owner(1), identity); status != StatusOK {
+		t.Fatalf("idempotent set = %v, want OK", status)
+	}
+	// A different principal on the same live owner is refused, and the
+	// original identity is unchanged.
+	other := identity
+	other.UID = 1001
+	if status := namespace.SetIdentity(Owner(1), other); status != StatusPermissionDenied {
+		t.Fatalf("rebind = %v, want PermissionDenied", status)
+	}
+	if got := namespace.Identity(Owner(1)); got != identity {
+		t.Fatalf("identity after refusal = %+v, want %+v", got, identity)
+	}
+	// A fresh owner gets a fresh identity.
+	if status := namespace.SetIdentity(Owner(2), other); status != StatusOK {
+		t.Fatalf("second owner = %v, want OK", status)
+	}
+	if got := namespace.Identity(Owner(2)); got != other {
+		t.Fatalf("second identity = %+v, want %+v", got, other)
+	}
+}
+
 func TestScopeControlRoundTripAndValidation(t *testing.T) {
 	paths := []string{"/state/security/ssh", "/" + strings.Repeat("x", 300)}
 	for _, path := range paths {
