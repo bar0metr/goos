@@ -13,12 +13,11 @@ import (
 	"goos/kernel/vfs"
 	configproto "goos/userspace/config"
 	execproto "goos/userspace/exec"
-	"goos/userspace/identity"
 	"goos/userspace/identityproto"
 	supervisor "goos/userspace/init"
 	syslog "goos/userspace/log"
+	"goos/userspace/remoteadmission"
 	"goos/userspace/remoteapi"
-	"goos/userspace/remotepolicy"
 	"goos/userspace/runtime/sys"
 	"goos/userspace/startup"
 	userwait "goos/userspace/wait"
@@ -29,21 +28,8 @@ const remoteServiceName = "remoted"
 // remotePrincipal is the bounded account principal a worker is bound to at
 // admission. Identity is data, never authority: it selects the scoped grants
 // and launch credentials, but a worker- or client-supplied name, key, or
-// AccountID never widens them. It carries exactly what the launch and VFS
-// session need; the database revision is retained for the admission record.
-type remotePrincipal struct {
-	AccountID  uint64
-	Epoch      [16]byte
-	Revision   uint64
-	UID        uint32
-	GID        uint32
-	Groups     [identity.MaxSupplementaryGroups]uint32
-	GroupCount uint8
-	Home       [identity.MaxHome]byte
-	HomeLen    uint8
-	Name       [identity.MaxName]byte
-	NameLen    uint8
-}
+// AccountID never widens them. The state machine lives in remoteadmission.
+type remotePrincipal = remoteadmission.Principal
 
 // Worker slots are not supervisor services. A slot is reused only after its
 // shell, jobs, processes, mappings, streams, and endpoints have been released.
@@ -77,16 +63,9 @@ type remoteWorker struct {
 
 // remoteAdmission is PID 1's outstanding handshake authorization record. It is
 // bound to this worker, the probed identity, and the one-use token, and it is
-// cleared on teardown and on the first matching signed authentication.
-type remoteAdmission struct {
-	valid    bool
-	token    uint64
-	username [remoteapi.MaxUsername]byte
-	userSize uint8
-	key      [32]byte
-	epoch    [16]byte
-	account  uint64
-}
+// cleared on teardown and on the first matching signed authentication. The
+// record type lives in remoteadmission.
+type remoteAdmission = remoteadmission.Record
 
 // remoteAdmissionTokens is PID 1's monotone one-use token counter. A token is
 // never reused, so a replayed or stale token cannot match an outstanding
@@ -362,32 +341,11 @@ func launchRemoteWorker(worker *remoteWorker, executable supervisor.Executable) 
 	notifyRemoteCounts()
 }
 
-// consumeAdmission accepts exactly the outstanding record for this worker and
-// clears it, so a second Authenticate with the same token fails. A mismatched
-// token, name or key also clears the record: an uncertain admission never
-// leaves a reusable authorization behind.
-func (worker *remoteWorker) consumeAdmission(token uint64, username []byte, key [32]byte) (remoteAdmission, bool) {
-	pending := worker.pending
-	worker.pending = remoteAdmission{}
-	if !pending.valid || token == 0 || token != pending.token || key != pending.key ||
-		int(pending.userSize) != len(username) {
-		return remoteAdmission{}, false
-	}
-	for index := 0; index < len(username); index++ {
-		if username[index] != pending.username[index] {
-			return remoteAdmission{}, false
-		}
-	}
-	return pending, true
-}
-
 // resolveRemotePrincipal revalidates the username+key against the current
 // committed identity snapshot and returns the full principal candidate. It
 // never mutates the worker: the caller installs the candidate only after the
-// registry Authenticate commits. A disabled, missing, removed-key, recreated,
-// corrupt or unavailable account fails closed, and a worker-supplied name or
-// AccountID never chooses the grant: the whole decision is re-derived from the
-// identity database at admission.
+// registry Authenticate commits. The record validation lives in
+// remoteadmission.
 func resolveRemotePrincipal(username []byte, key [32]byte, pendingEpoch [16]byte, pendingAccount uint64) (remotePrincipal, remoteapi.Result) {
 	// One coherent authorize-and-resolve: the key authorization and the
 	// principal record come from the same committed snapshot, so a concurrent
@@ -399,31 +357,7 @@ func resolveRemotePrincipal(username []byte, key [32]byte, pendingEpoch [16]byte
 		}
 		return remotePrincipal{}, remoteapi.ResultPermissionDenied
 	}
-	// The probed record must still be the same identity in the same database
-	// epoch; a changed epoch or AccountID means deletion and recreation, which
-	// fails the outstanding admission even if the same key was re-added.
-	if record.Epoch != pendingEpoch || record.AccountID != pendingAccount {
-		return remotePrincipal{}, remoteapi.ResultPermissionDenied
-	}
-	if record.Kind != identityproto.RecordAccount || !record.Enabled || record.AccountID == 0 ||
-		record.UID == 0 || record.GID == 0 || len(record.Name) == 0 || len(record.Home) == 0 ||
-		len(record.Name) > identity.MaxName || len(record.Home) > identity.MaxHome ||
-		len(record.Groups) > identity.MaxSupplementaryGroups ||
-		!remotepolicy.ValidSFTPRoot(string(record.Home)) {
-		return remotePrincipal{}, remoteapi.ResultPermissionDenied
-	}
-	principal := remotePrincipal{
-		AccountID:  record.AccountID,
-		Epoch:      record.Epoch,
-		Revision:   record.Revision,
-		UID:        record.UID,
-		GID:        record.GID,
-		GroupCount: uint8(len(record.Groups)),
-	}
-	copy(principal.Groups[:], record.Groups)
-	principal.HomeLen = uint8(copy(principal.Home[:], record.Home))
-	principal.NameLen = uint8(copy(principal.Name[:], record.Name))
-	return principal, remoteapi.ResultOK
+	return remoteadmission.Resolve(record, pendingEpoch, pendingAccount)
 }
 
 // principalSessionIdentity is the trusted immutable VFS principal a session
@@ -583,9 +517,9 @@ func pollRemoteWorker(worker *remoteWorker) {
 		// local command, never triggered by an incoming connection.
 		if record, resolved := identityAuthorizeAndResolve(request.Username[:request.UserSize], request.Key); resolved == identityproto.ResultOK {
 			remoteAdmissionTokens++
-			worker.pending = remoteAdmission{valid: true, token: remoteAdmissionTokens, userSize: request.UserSize,
-				key: request.Key, epoch: record.Epoch, account: record.AccountID}
-			copy(worker.pending.username[:], request.Username[:request.UserSize])
+			worker.pending = remoteAdmission{Valid: true, Token: remoteAdmissionTokens, UserSize: request.UserSize,
+				Key: request.Key, Epoch: record.Epoch, Account: record.AccountID}
+			copy(worker.pending.Username[:], request.Username[:request.UserSize])
 			result = remoteapi.ResultOK
 		} else {
 			worker.pending = remoteAdmission{}
@@ -598,18 +532,18 @@ func pollRemoteWorker(worker *remoteWorker) {
 		// principal is installed exactly once, only after the registry
 		// Authenticate commits, so a rejected transition never leaves a
 		// partially admitted worker.
-		pending, ok := worker.consumeAdmission(request.Token, request.Username[:request.UserSize], request.Key)
-		if !ok {
-			result = remoteapi.ResultPermissionDenied
-			break
-		}
-		principal, resolve := resolveRemotePrincipal(request.Username[:request.UserSize], request.Key, pending.epoch, pending.account)
-		if resolve != remoteapi.ResultOK {
-			result = resolve
-			break
-		}
-		result = remoteRegistry.Authenticate(worker.id, worker.owner, int(worker.limit))
-		if result != remoteapi.ResultOK {
+		principal, admitResult, bound := remoteadmission.Admit(
+			&worker.pending,
+			func(epoch [16]byte, account uint64) (remotePrincipal, remoteapi.Result) {
+				return resolveRemotePrincipal(request.Username[:request.UserSize], request.Key, epoch, account)
+			},
+			func() remoteapi.Result {
+				return remoteRegistry.Authenticate(worker.id, worker.owner, int(worker.limit))
+			},
+			request.Token, request.Username[:request.UserSize], request.Key,
+		)
+		if !bound {
+			result = admitResult
 			break
 		}
 		worker.principal = principal
@@ -685,7 +619,7 @@ func replyRemote(worker *remoteWorker, operation remoteapi.Operation, result rem
 	if operation == remoteapi.OperationAuthorizeKey {
 		session = 0
 		if result == remoteapi.ResultOK {
-			token = worker.pending.token
+			token = worker.pending.Token
 		}
 	}
 	return remoteapi.EncodeReply(&remoteapi.Reply{Operation: operation, Result: result, Session: session, Mode: mode, Token: token}, attachments, requestCorrelation, &reply) && sendMessage(uint64(worker.control), reply)

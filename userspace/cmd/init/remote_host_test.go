@@ -280,8 +280,10 @@ func TestAdmissionUsesOneUseToken(t *testing.T) {
 			}
 		case *ast.CallExpr:
 			selector, ok := typed.Fun.(*ast.SelectorExpr)
-			if ok && selector.Sel.Name == "consumeAdmission" {
-				consumes++
+			if ok && selector.Sel.Name == "Admit" {
+				if identifier, ok := selector.X.(*ast.Ident); ok && identifier.Name == "remoteadmission" {
+					consumes++
+				}
 			}
 		}
 		return true
