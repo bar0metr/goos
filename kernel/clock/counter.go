@@ -22,15 +22,50 @@ type Counter struct {
 	last   uint64
 }
 
+// CalibrationFailure identifies the precise reason a counter measurement was
+// rejected. It is intentionally numeric so kernel diagnostics do not allocate
+// strings on the boot path.
+type CalibrationFailure uint8
+
+const (
+	CalibrationOK CalibrationFailure = iota
+	CalibrationNoTicks
+	CalibrationCounterDidNotAdvance
+	CalibrationDeltaOverflow
+	CalibrationRateZero
+	CalibrationRateTooHigh
+)
+
+// CalibrationRate validates a PIT/TSC sample and returns the derived counter
+// frequency together with the rejection reason. A zero frequency means that
+// no usable rate could be derived.
+func CalibrationRate(start, end, ticks uint64) (uint64, CalibrationFailure) {
+	if ticks == 0 {
+		return 0, CalibrationNoTicks
+	}
+	if end <= start {
+		return 0, CalibrationCounterDidNotAdvance
+	}
+	delta := end - start
+	if delta > ^uint64(0)/PITInputHz {
+		return 0, CalibrationDeltaOverflow
+	}
+	hz := delta * PITInputHz / (ticks * PITDivisor)
+	if hz == 0 {
+		return 0, CalibrationRateZero
+	}
+	if hz > maxCounterHz {
+		return hz, CalibrationRateTooHigh
+	}
+	return hz, CalibrationOK
+}
+
 // Calibrate derives the counter rate from readings start and end taken a
 // whole number of PIT ticks apart, the first at tick startTick. It rejects a
 // measurement that cannot describe a real counter.
 func (counter *Counter) Calibrate(startTick, start, end, ticks uint64) bool {
-	if ticks == 0 || end <= start || end-start > ^uint64(0)/PITInputHz {
-		return false
-	}
-	hz := (end - start) * PITInputHz / (ticks * PITDivisor)
-	if hz == 0 || hz > maxCounterHz {
+	hz, failure := CalibrationRate(start, end, ticks)
+	if failure != CalibrationOK {
 		return false
 	}
 	origin := TicksToNanos(startTick)

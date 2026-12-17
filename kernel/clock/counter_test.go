@@ -52,6 +52,34 @@ func TestCounterRejectsImpossibleMeasurements(t *testing.T) {
 	}
 }
 
+func TestCalibrationRateReportsRejectionReason(t *testing.T) {
+	cases := []struct {
+		name        string
+		start, end  uint64
+		ticks       uint64
+		minHz       uint64
+		wantFailure CalibrationFailure
+	}{
+		{"no ticks", 100, 200, 0, 0, CalibrationNoTicks},
+		{"counter did not advance", 200, 200, 10, 0, CalibrationCounterDidNotAdvance},
+		{"counter went backwards", 300, 200, 10, 0, CalibrationCounterDidNotAdvance},
+		{"delta overflow", 0, ^uint64(0), 10, 0, CalibrationDeltaOverflow},
+		{"rate zero", 0, 1, 1_000_000, 0, CalibrationRateZero},
+		{"rate too high", 0, 2_000_000_000, 1, maxCounterHz + 1, CalibrationRateTooHigh},
+	}
+	for _, test := range cases {
+		t.Run(test.name, func(t *testing.T) {
+			hz, failure := CalibrationRate(test.start, test.end, test.ticks)
+			if failure != test.wantFailure {
+				t.Fatalf("failure = %d, want %d", failure, test.wantFailure)
+			}
+			if test.minHz != 0 && hz < test.minHz {
+				t.Fatalf("hz = %d, want at least %d", hz, test.minHz)
+			}
+		})
+	}
+}
+
 func TestCounterIsMonotonicAndDoesNotOverflow(t *testing.T) {
 	var counter Counter
 	start, end := readings(5_000_000_000, 100)

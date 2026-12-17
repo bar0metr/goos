@@ -42,9 +42,53 @@ func calibrateClock() {
 	endTick := amd64.TimerTicks()
 	end := amd64.ReadTSC()
 	localTimerTicks = endTick - startTick
-	if !monotonicClock.Calibrate(startTick, start, end, endTick-startTick) {
+	hz, failure := clock.CalibrationRate(start, end, localTimerTicks)
+	if failure != clock.CalibrationOK {
+		logCalibrationSample(startTick, endTick, start, end, localTimerTicks, hz, failure)
+	} else if !monotonicClock.Calibrate(startTick, start, end, localTimerTicks) {
+		// Keep the existing failure event as a guard if validation and the
+		// mutation ever diverge.
 		kernelLog(logfmt.Error, "CLOCK_CALIBRATION_FAILED", nil)
 	}
+}
+
+// logCalibrationSample emits bounded, allocation-free diagnostics for a
+// rejected PIT/TSC calibration. Keep the samples split across records because
+// the kernel log field area is deliberately capped.
+func logCalibrationSample(startTick, endTick, start, end, ticks, hz uint64, failure clock.CalibrationFailure) {
+	local := thisCPU()
+	pitDelta := uint64(0)
+	if endTick >= startTick {
+		pitDelta = endTick - startTick
+	}
+	tscDelta := uint64(0)
+	if end >= start {
+		tscDelta = end - start
+	}
+	fields := local.logFields[:0]
+	fields = appendUintField(fields, "start", startTick)
+	fields = appendUintField(fields, "end", endTick)
+	fields = appendUintField(fields, "delta", pitDelta)
+	kernelLog(logfmt.Error, "CLOCK_CALIBRATION_PIT", fields)
+	fields = local.logFields[:0]
+	fields = appendUintField(fields, "start", start)
+	fields = appendUintField(fields, "end", end)
+	fields = appendUintField(fields, "delta", tscDelta)
+	kernelLog(logfmt.Error, "CLOCK_CALIBRATION_TSC", fields)
+	fields = local.logFields[:0]
+	fields = appendUintField(fields, "ticks", ticks)
+	fields = appendUintField(fields, "hz", hz)
+	fields = appendUintField(fields, "reason", uint64(failure))
+	kernelLog(logfmt.Error, "CLOCK_CALIBRATION_FAILED", fields)
+}
+
+func appendUintField(fields []byte, key string, value uint64) []byte {
+	if len(fields) != 0 {
+		fields = append(fields, ' ')
+	}
+	fields = append(fields, key...)
+	fields = append(fields, '=')
+	return logfmt.AppendUint(fields, value)
 }
 
 // The local APIC timer runs through the same PIT periods as the TSC.
