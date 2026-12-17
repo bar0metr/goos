@@ -132,9 +132,10 @@ func runOwner(pool *readPool, completionRead handle.ID) {
 				commitDue = now + commitInterval
 			}
 			if now >= commitDue {
+				traceTimedCommit(commitDue, now)
 				commitDue = 0
 				pool.drainAndReply()
-				volume.Flush()
+				traceTimedCommitResult(volume.Flush())
 				exitIfFailed()
 				continue
 			}

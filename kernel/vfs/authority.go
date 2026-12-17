@@ -173,6 +173,58 @@ func (namespace *Namespace) setRoot(entry int, authority *Authority) {
 	authority.Positives, authority.PositiveCount = [MaxPositivePaths]PositivePath{}, 0
 }
 
+// carriesAccountRoot detects moves through both the published path and aliases
+// of its ancestors. FAT directory-entry IDs can be reused after a move, so
+// the guard runs before the mutation, while the entry still names the root.
+func (namespace *Namespace) carriesAccountRoot(mountIndex uint8, node ramfs.NodeID) bool {
+	if namespace.rooted == nil {
+		return false
+	}
+	backend := namespace.mounts[mountIndex].backend
+	checkedKind := false
+	for index, entry := range namespace.authorities {
+		if entry.owner == 0 || namespace.rooted.sizes[index] == 0 || namespace.Identity(entry.owner).AccountID == 0 {
+			continue
+		}
+		if !checkedKind {
+			stat, result := backend.Stat(node)
+			if result == ramfs.StatusOK && stat.Kind != ramfs.KindDirectory {
+				return false
+			}
+			checkedKind = true
+		}
+		root := namespace.rooted.roots[index][:namespace.rooted.sizes[index]]
+		for end := 1; end <= len(root); end++ {
+			if end != len(root) && root[end] != '/' {
+				continue
+			}
+			mount, ancestor, status := namespace.Resolve(root[:end])
+			if status != StatusOK || namespace.mounts[mount].backend == backend && ancestor == node {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// accountRootOverlapsMount prevents a mount change from replacing any part
+// of a live account's home tree.
+func (namespace *Namespace) accountRootOverlapsMount(path []byte) bool {
+	if namespace.rooted == nil {
+		return false
+	}
+	for index, entry := range namespace.authorities {
+		if entry.owner == 0 || namespace.rooted.sizes[index] == 0 || namespace.Identity(entry.owner).AccountID == 0 {
+			continue
+		}
+		root := namespace.rooted.roots[index][:namespace.rooted.sizes[index]]
+		if mountMatches(root, path) || mountMatches(path, root) {
+			return true
+		}
+	}
+	return false
+}
+
 // InstallScope binds an unused slot to an existing directory or an exact name
 // in an existing parent. Slots cannot be replaced while the namespace lives.
 // Installing protection revokes matching old handles, including readers.

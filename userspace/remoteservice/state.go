@@ -167,8 +167,11 @@ func (s *State) Status(pending, authenticated int) []byte {
 	text += " bind=" + strconv.Itoa(int(p.ListenAddress[0])) + "." + strconv.Itoa(int(p.ListenAddress[1])) + "." + strconv.Itoa(int(p.ListenAddress[2])) + "." + strconv.Itoa(int(p.ListenAddress[3])) + ":" + strconv.Itoa(int(p.Port))
 	text += " sessions=" + strconv.Itoa(authenticated) + " pending=" + strconv.Itoa(pending) + " fingerprint=" + current.Fingerprint
 	text += " max-sessions=" + strconv.Itoa(int(p.MaxSessions)) + " settings=configured"
-	text += " user=" + p.User + " authorized-keys=" + p.AuthorizedKeys + " key-count=" + strconv.Itoa(int(current.Worker.KeyCount))
-	text += " sftp=" + strconv.FormatBool(p.SFTPEnabled) + " sftp-root=" + p.SFTPRoot
+	// The legacy authorized_keys path is not live authorization state after
+	// cutover (ADR 0234), so it is not reported; key-count is the worker
+	// policy key set, which is empty.
+	text += " key-count=" + strconv.Itoa(int(current.Worker.KeyCount))
+	text += " sftp=" + strconv.FormatBool(p.SFTPEnabled) + " sftp-root=account-home"
 	text += " kex=" + remotepolicy.KEXAlgorithm + " cipher=" + remotepolicy.CipherAlgorithm + " host-key=" + remotepolicy.KeyAlgorithm + " user-key=" + remotepolicy.KeyAlgorithm + " source=system.remote generation=" + strconv.FormatUint(current.Worker.Generation, 10) + "\n"
 	return []byte(text)
 }

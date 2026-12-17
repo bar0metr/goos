@@ -6,3 +6,5 @@ import "goos/userspace/fsproto"
 
 func restartGateRead(request fsproto.Request) bool { return false }
 func holdRestartRead() bool                        { return false }
+func traceTimedCommit(deadline, now uint64)        {}
+func traceTimedCommitResult(ok bool)               {}

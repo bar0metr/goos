@@ -942,9 +942,16 @@ func TestHomeOverlapRejected(t *testing.T) {
 	if err := s.SetHome("bob", "/home"); !errors.Is(err, ErrInvalid) {
 		t.Fatalf("containing home = %v, want ErrInvalid", err)
 	}
-	// A sibling home is accepted.
+	if err := s.SetHome("bob", "/home/ALICE/sub"); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("case-folded nested home = %v, want ErrInvalid", err)
+	}
 	if err := s.SetHome("bob", "/home/bob"); err != nil {
 		t.Fatalf("sibling home = %v", err)
+	}
+	bob, _ := s.findAccount("bob")
+	s.accounts[bob].HomeLen = uint8(copy(s.accounts[bob].Home[:], "/home/ALICE"))
+	if err := s.validate(); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("snapshot validation accepted overlapping homes: %v", err)
 	}
 }
 

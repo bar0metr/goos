@@ -4,8 +4,6 @@
 package main
 
 import (
-	"bytes"
-	"crypto/ed25519"
 	"errors"
 	"goos/internal/capability"
 	"goos/kernel/clock"
@@ -239,20 +237,21 @@ func reload() error {
 	}
 	remoteUpdateBusy = true
 	defer func() { remoteUpdateBusy = false }()
-	return reloadCandidate(nil, 0, "", &files)
+	return reloadCandidate()
 }
-func reloadCandidate(expected []byte, expectedRevision uint64, expectedPath string, keyReader interface {
-	Read(string, int) ([]byte, error)
-}) error {
+
+// reloadCandidate loads and commits one listener generation. The account
+// database is the sole key authority after cutover (ADR 0234): the legacy
+// authorized_keys file is neither read nor parsed here, so an absent,
+// malformed, unreadable or stale legacy file can never block or alter a valid
+// listener. Admission is decided by PID 1 against the identity database.
+func reloadCandidate() error {
 	deadline := remoteservice.Now() + budget
 	before, err := revision(deadline)
 	if err != nil {
 		return err
 	}
-	if expectedRevision != 0 && before != expectedRevision {
-		return errors.New("remote configuration ownership changed")
-	}
-	policy, err := remotepolicy.Load(func(key string) (config.Value, config.Status) {
+	policy, err := remotepolicy.LoadListener(func(key string) (config.Value, config.Status) {
 		var message ipc.Message
 		value, status, outcome := configClient.ExchangeGet(configTransport{}, []byte(key), deadline, &message)
 		if outcome != config.OutcomeOK {
@@ -272,18 +271,15 @@ func reloadCandidate(expected []byte, expectedRevision uint64, expectedPath stri
 	}
 	oldVFS, oldConfig := vfsChannel, configChannel
 	var newVFS, newConfig handle.ID
-	authorityChanged := false
-	if expectedRevision == 0 {
-		var authority ipc.Message
-		request := remoteapi.WorkerRequest{Operation: remoteapi.WorkerAuthority, HostPath: []byte(policy.HostKey), AuthorizedKeys: []byte(policy.AuthorizedKeys)}
-		if !workerCall(&request, nil, &authority) {
-			return errors.New("remote file authority unavailable")
-		}
-		newVFS, newConfig = authority.Handles[0], authority.Handles[1]
-		vfsChannel, configChannel = newVFS, newConfig
-		utility.BindVFS(newVFS)
-		authorityChanged = true
+	var authority ipc.Message
+	request := remoteapi.WorkerRequest{Operation: remoteapi.WorkerAuthority, HostPath: []byte(policy.HostKey)}
+	if !workerCall(&request, nil, &authority) {
+		return errors.New("remote file authority unavailable")
 	}
+	newVFS, newConfig = authority.Handles[0], authority.Handles[1]
+	vfsChannel, configChannel = newVFS, newConfig
+	utility.BindVFS(newVFS)
+	authorityChanged := true
 	committed := false
 	defer func() {
 		if !authorityChanged {
@@ -299,45 +295,18 @@ func reloadCandidate(expected []byte, expectedRevision uint64, expectedPath stri
 			sys.HandleClose(newConfig)
 		}
 	}()
-	var host *remotepolicy.HostKey
-	if expectedRevision != 0 {
-		host, err = keyReloadHost(policy)
-	} else {
-		host, err = (&remotepolicy.HostStore{Files: &hostAdapter}).Load(policy.HostKey)
-	}
+	host, err := (&remotepolicy.HostStore{Files: &hostAdapter}).Load(policy.HostKey)
 	if err != nil {
 		return err
 	}
 	defer clear(host.Private)
-	keyData, err := keyReader.Read(policy.AuthorizedKeys, remotepolicy.MaxAuthorizedKeysBytes)
-	if errors.Is(err, remotepolicy.ErrNotFound) {
-		// The account database is the sole key authority after cutover; a
-		// missing legacy authorized_keys file is empty, not an error (ADR 0234).
-		keyData = nil
-		err = nil
-	}
+	// The worker policy carries the canonical empty key set: no account key
+	// database and no legacy key data ever enter a worker policy.
+	next, err := state.Prepare(policy, host, nil)
 	if err != nil {
 		return err
 	}
-	if expectedRevision != 0 && (policy.AuthorizedKeys != expectedPath || !bytes.Equal(keyData, expected)) {
-		return errors.New("authorized key candidate ownership changed")
-	}
-	parsed, err := remotepolicy.ParseAuthorizedKeys(keyData)
-	if err != nil {
-		return err
-	}
-	keys := make([]ed25519.PublicKey, parsed.Len())
-	for i := range keys {
-		keys[i], _ = parsed.At(i)
-	}
-	next, err := state.Prepare(policy, host, keys)
-	if err != nil {
-		return err
-	}
-	identity, ok := identities.Current()
-	if expectedRevision == 0 {
-		identity, ok = identities.Reserve(host.Private)
-	}
+	identity, ok := identities.Reserve(host.Private)
 	if !ok {
 		return errors.New("remote identity capacity exhausted")
 	}
@@ -371,16 +340,6 @@ func reloadCandidate(expected []byte, expectedRevision uint64, expectedPath stri
 			closeEndpoint(replacement)
 		}
 		return errors.New("remote configuration changed before commit")
-	}
-	if expectedRevision != 0 {
-		persisted, check := keyReader.Read(expectedPath, remotepolicy.MaxAuthorizedKeysBytes)
-		checkedRevision, revisionErr := revision(remoteservice.Now() + budget)
-		if check != nil || revisionErr != nil || checkedRevision != before || !bytes.Equal(persisted, expected) {
-			if replacement != 0 {
-				closeEndpoint(replacement)
-			}
-			return errors.New("authorized key candidate changed before commit")
-		}
 	}
 	if !state.Commit(next) {
 		if replacement != 0 {

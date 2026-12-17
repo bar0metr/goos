@@ -20,6 +20,7 @@ import (
 	"goos/userspace/remoteapi"
 	"goos/userspace/runtime/sys"
 	"goos/userspace/startup"
+	"goos/userspace/volume"
 	userwait "goos/userspace/wait"
 )
 
@@ -34,7 +35,7 @@ type remotePrincipal = remoteadmission.Principal
 // Worker slots are not supervisor services. A slot is reused only after its
 // shell, jobs, processes, mappings, streams, and endpoints have been released.
 type remoteWorker struct {
-	id, owner             uint64
+	id, owner, generation uint64
 	process               handle.ID
 	pid                   uint64
 	control               handle.ID
@@ -71,6 +72,21 @@ type remoteAdmission = remoteadmission.Record
 // never reused, so a replayed or stale token cannot match an outstanding
 // record.
 var remoteAdmissionTokens uint64
+
+// clearRemoteAdmissions drops every outstanding, not yet consumed admission
+// record when the identity lifetime is replaced (identityd relaunch or
+// recovery). A token issued against a previous identityd instance is never
+// honoured by its successor. Already bound workers keep their issued principal
+// (§6.4: no retroactive revocation in M5), and the token counter is never
+// reset, so an old token cannot be reissued.
+func clearRemoteAdmissions() {
+	for index := range remoteWorkers {
+		worker := &remoteWorkers[index]
+		if worker.id != 0 && !worker.principalBound {
+			worker.pending = remoteAdmission{}
+		}
+	}
+}
 
 var (
 	remoteRegistry       supervisor.RemoteRegistry
@@ -116,7 +132,6 @@ func startRemote(ticks uint64) {
 // Each listener launch receives new brokers and a control endpoint. Only the
 // listener has this endpoint; workers get independently created channels.
 func prepareRemoteGrants(spec *supervisor.LaunchSpec) bool {
-	resetRemoteKeyGuard()
 	closeRemoteWorkers()
 	closeOpen(remoteControl)
 	remoteControl = 0
@@ -207,7 +222,7 @@ func pollRemoteListener() {
 		return
 	}
 	var sftpRoot [remoteapi.MaxSFTPRoot]byte
-	policy, limit, sftpRootSize, valid := copyRemotePolicy(message.Handles[0], &sftpRoot)
+	policy, generation, limit, sftpRootSize, valid := copyRemotePolicy(message.Handles[0], &sftpRoot)
 	closeOpen(message.Handles[0])
 	message.Handles[0] = 0
 	if !valid {
@@ -222,14 +237,14 @@ func pollRemoteListener() {
 		return
 	}
 	remoteOwner++
-	id, result := remoteRegistry.Admit(remoteOwner, uint64(policy))
+	id, result := remoteRegistry.Admit(remoteOwner, generation)
 	if result != remoteapi.ResultOK {
 		closeOpen(policy)
 		closeMessageHandles(&message)
 		replyWorker(request.Operation, 0, result, message.Correlation)
 		return
 	}
-	*worker = remoteWorker{id: id, owner: remoteOwner, policy: policy, limit: limit, requestCorrelation: message.Correlation, sftpRoot: sftpRoot, sftpRootSize: sftpRootSize}
+	*worker = remoteWorker{id: id, owner: remoteOwner, generation: generation, policy: policy, limit: limit, requestCorrelation: message.Correlation, sftpRoot: sftpRoot, sftpRootSize: sftpRootSize}
 	notifyRemoteCounts()
 	if !beginRemoteImage(worker, []byte(supervisor.ServicePath("remoted-worker", boot.Mode()))) {
 		failRemoteOpen(worker, remoteapi.ResultUnavailable)
@@ -357,7 +372,31 @@ func resolveRemotePrincipal(username []byte, key [32]byte, pendingEpoch [16]byte
 		}
 		return remotePrincipal{}, remoteapi.ResultPermissionDenied
 	}
-	return remoteadmission.Resolve(record, pendingEpoch, pendingAccount)
+	principal, admission := remoteadmission.Resolve(record, pendingEpoch, pendingAccount)
+	if admission != remoteapi.ResultOK {
+		return remotePrincipal{}, admission
+	}
+	for index := range remoteWorkers {
+		worker := &remoteWorkers[index]
+		if worker.principalBound && remoteadmission.ConflictingHome(principal, worker.principal) {
+			return remotePrincipal{}, remoteapi.ResultPermissionDenied
+		}
+	}
+	if !remoteHomeDirectory(principal.Home[:principal.HomeLen]) {
+		return remotePrincipal{}, remoteapi.ResultPermissionDenied
+	}
+	return principal, remoteapi.ResultOK
+}
+
+func remoteHomeDirectory(home []byte) bool {
+	files, reason := openVFSSession()
+	if reason != "" {
+		return false
+	}
+	defer closeOpen(files)
+	return remoteadmission.CanonicalHome(home, func(request vfs.Request) (vfs.Reply, bool) {
+		return callSession(files, request)
+	})
 }
 
 // principalSessionIdentity is the trusted immutable VFS principal a session
@@ -392,17 +431,31 @@ func remoteShellAuthority(home, extra []byte) (vfs.Authority, bool) {
 	return authority, true
 }
 
-// remoteAccountGrant returns the additional storage grant for an admitted
-// account. Production grants nothing: the default is empty. The validation
-// build assigns each account the bounded per-account path /mnt/w/<name> so the
-// identity-session gate can exercise ext4 ownership without a production-wide
-// writable default.
+const remoteValidationVolume = "/mnt/w"
+
+func closeRemoteValidationVolumeUsers(path []byte) {
+	if validation.Enabled && equalBytes(path, remoteValidationVolume) {
+		closeRemoteWorkers()
+	}
+}
+
+// remoteAccountGrant gives validation accounts a directory on the mounted
+// writable ext4 fixture. Production accounts receive no additional grant.
 func remoteAccountGrant(principal *remotePrincipal) []byte {
 	if !validation.Enabled || principal == nil || principal.NameLen == 0 {
 		return nil
 	}
-	path := make([]byte, 0, len("/mnt/w/")+int(principal.NameLen))
-	path = append(path, "/mnt/w/"...)
+	slot, found := volumes.Find([]byte(remoteValidationVolume))
+	if !found {
+		return nil
+	}
+	state := volumes.Slot(slot)
+	if state.State != volume.Mounted || !state.Request.Writable || state.Driver.Type != ramfs.FilesystemExt4 {
+		return nil
+	}
+	path := make([]byte, 0, len(remoteValidationVolume)+1+int(principal.NameLen))
+	path = append(path, remoteValidationVolume...)
+	path = append(path, '/')
 	path = append(path, principal.Name[:principal.NameLen]...)
 	return path
 }
@@ -508,54 +561,24 @@ func pollRemoteWorker(worker *remoteWorker) {
 	result := remoteapi.ResultInvalidArgument
 	switch request.Operation {
 	case remoteapi.OperationAuthorizeKey:
-		// Key authorization during the SSH handshake. The reply is only a
-		// decision, never a session or a grant; admission revalidates against
-		// the same committed snapshot at OperationAuthenticate. The reply
-		// codec carries only OK or PermissionDenied, so an unavailable store
-		// denies (fail closed) here and is reported at admission. The account
-		// database is the sole authority: the legacy import is an explicit
-		// local command, never triggered by an incoming connection.
-		if record, resolved := identityAuthorizeAndResolve(request.Username[:request.UserSize], request.Key); resolved == identityproto.ResultOK {
-			remoteAdmissionTokens++
-			worker.pending = remoteAdmission{Valid: true, Token: remoteAdmissionTokens, UserSize: request.UserSize,
-				Key: request.Key, Epoch: record.Epoch, Account: record.AccountID}
-			copy(worker.pending.Username[:], request.Username[:request.UserSize])
-			result = remoteapi.ResultOK
-		} else {
-			worker.pending = remoteAdmission{}
-			result = remoteapi.ResultPermissionDenied
-		}
+		result = remoteadmission.Probe(&remoteRegistry, worker.id, worker.owner, worker.generation,
+			worker.principalBound, &worker.pending, &remoteAdmissionTokens, &request, identityAuthorizeAndResolve)
 	case remoteapi.OperationAuthenticate:
-		// Accept only the matching outstanding record, consume it once, then
-		// revalidate the same identity against the current committed snapshot.
-		// The probe's allowed reply is never sufficient for admission. The
-		// principal is installed exactly once, only after the registry
-		// Authenticate commits, so a rejected transition never leaves a
-		// partially admitted worker.
-		principal, admitResult, bound := remoteadmission.Admit(
-			&worker.pending,
+		var reply ipc.Message
+		wasBound := worker.principalBound
+		encoded := remoteadmission.Authenticate(&remoteRegistry, worker.id, worker.owner, worker.generation, int(worker.limit),
+			&worker.pending, &worker.principal, &worker.principalBound, &request,
 			func(epoch [16]byte, account uint64) (remotePrincipal, remoteapi.Result) {
 				return resolveRemotePrincipal(request.Username[:request.UserSize], request.Key, epoch, account)
-			},
-			func() remoteapi.Result {
-				return remoteRegistry.Authenticate(worker.id, worker.owner, int(worker.limit))
-			},
-			request.Token, request.Username[:request.UserSize], request.Key,
-		)
-		if !bound {
-			result = admitResult
-			break
+			}, message.Correlation, &reply)
+		if !encoded || !sendMessage(uint64(worker.control), reply) {
+			closeRemoteWorker(worker)
+		} else if !wasBound && worker.principalBound {
+			notifyRemoteCounts()
 		}
-		worker.principal = principal
-		worker.principalBound = true
-		notifyRemoteCounts()
-		result = remoteapi.ResultOK
+		return
 	case remoteapi.OperationOpen:
-		if !worker.principalBound {
-			result = remoteapi.ResultPermissionDenied
-			break
-		}
-		result = remoteRegistry.CheckOpen(worker.id, worker.owner, request.Mode, request.Geometry)
+		result = remoteadmission.CheckOpen(&remoteRegistry, worker.id, worker.owner, worker.principalBound, request.Mode, request.Geometry)
 		if result != remoteapi.ResultOK {
 			break
 		}
@@ -679,7 +702,10 @@ func launchRemoteShell(worker *remoteWorker, executable supervisor.Executable) {
 		failRemoteOpen(worker, remoteapi.ResultUnavailable)
 		return
 	}
-	settings, _ := openConfigSession("", configproto.Read|configproto.HostsRead)
+	var settings handle.ID
+	if scope, ok := configproto.MakeExactScope("system.shell.prompt"); ok {
+		settings, _ = openScopedConfigSession(scope, configproto.Read|configproto.HostsRead)
+	}
 	grants := []supervisor.Capability{
 		{Name: "stdout", Handle: handle.ID(session.output[1]), Type: handle.TypeStream, Rights: capability.Write | capability.Wait},
 		{Name: "log", Handle: logDeviceHandle, Type: handle.TypeDevice, Rights: capability.Read},

@@ -6,8 +6,21 @@ import (
 	"goos/kernel/clock"
 	"goos/kernel/kcall"
 	"goos/userspace/fsproto"
+	syslog "goos/userspace/log"
 	userwait "goos/userspace/wait"
 )
+
+func traceTimedCommit(deadline, now uint64) {
+	syslog.Info("ext4 timed commit due", syslog.Uint("deadline", deadline), syslog.Uint("now", now))
+}
+
+func traceTimedCommitResult(ok bool) {
+	if ok {
+		syslog.Info("ext4 timed commit finished")
+	} else {
+		syslog.Warn("ext4 timed commit failed")
+	}
+}
 
 // The probe reserves the cold page at 1 MiB for the fault barrier.
 func restartGateRead(request fsproto.Request) bool {

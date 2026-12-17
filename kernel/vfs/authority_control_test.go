@@ -65,6 +65,16 @@ func TestIdentitySessionControlRoundTrip(t *testing.T) {
 	if _, _, _, ok := DecodeAddSessionAuthority(corrupt); ok {
 		t.Fatal("accepted truncated identity")
 	}
+	for _, field := range []int{8, 12} {
+		corrupt = message
+		offset := int(message.PayloadSize) - sessionIdentitySize + field
+		for i := 0; i < 4; i++ {
+			corrupt.Payload[offset+i] = 0xff
+		}
+		if _, _, _, ok := DecodeAddSessionAuthority(corrupt); ok {
+			t.Fatalf("accepted reserved Unix ID at offset %d", field)
+		}
+	}
 }
 
 func TestSetIdentityRejectsRebind(t *testing.T) {

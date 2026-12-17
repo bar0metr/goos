@@ -77,15 +77,20 @@ func (credentials Credentials) Valid() bool {
 	if credentials.GroupCount > limits.SupplementaryGroupsMax {
 		return false
 	}
-	for index := 1; index < int(credentials.GroupCount); index++ {
-		if credentials.Groups[index-1] >= credentials.Groups[index] {
+	for index, group := range credentials.Groups {
+		if index >= int(credentials.GroupCount) {
+			if group != 0 {
+				return false
+			}
+		} else if group == 0 || group == ^uint32(0) || index > 0 && credentials.Groups[index-1] >= group {
 			return false
 		}
 	}
 	if credentials.AccountID == 0 {
-		return credentials.UID == 0 && credentials.GID == 0 && credentials.Epoch == [16]byte{}
+		return credentials == (Credentials{})
 	}
-	return credentials.UID != 0 && credentials.GID != 0 && credentials.Epoch != [16]byte{}
+	return credentials.UID != 0 && credentials.UID != ^uint32(0) &&
+		credentials.GID != 0 && credentials.GID != ^uint32(0) && credentials.Epoch != [16]byte{}
 }
 
 func encodeCredentials(target []byte, credentials Credentials) {

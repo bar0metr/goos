@@ -282,7 +282,6 @@ CA-0280	goos/userspace/cmd/init	remoteCommands	process	owned	none
 CA-0281	goos/userspace/cmd/init	remoteControl	process	owned	none
 CA-0282	goos/userspace/cmd/init	remoteCountsDeadline	process	owned	none
 CA-0283	goos/userspace/cmd/init	remoteCountsPending	process	owned	none
-CA-0284	goos/userspace/cmd/init	remoteKeyGuard	process	owned	none
 CA-0285	goos/userspace/cmd/init	remoteOwner	process	owned	none
 CA-0286	goos/userspace/cmd/init	remotePolicyScratch	process	owned	none
 CA-0287	goos/userspace/cmd/init	remoteProcess	process	owned	none

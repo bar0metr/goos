@@ -34,6 +34,9 @@ type Principal struct {
 type Record struct {
 	Valid    bool
 	Token    uint64
+	Worker   uint64
+	Owner    uint64
+	Policy   uint64
 	Username [remoteapi.MaxUsername]byte
 	UserSize uint8
 	Key      [32]byte

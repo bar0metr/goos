@@ -3,12 +3,10 @@
 package main
 
 import (
-	"errors"
 	"goos/kernel/handle"
 	"goos/kernel/ipc"
 	"goos/kernel/kcall"
 	"goos/userspace/remoteapi"
-	"goos/userspace/remotepolicy"
 	"goos/userspace/remoteservice"
 	"goos/userspace/runtime/sys"
 )
@@ -65,13 +63,6 @@ func reconcileKeyReply(message *ipc.Message) bool {
 		return true
 	}
 	return false
-}
-
-func keyReloadHost(policy remotepolicy.Policy) (*remotepolicy.HostKey, error) {
-	if _, ok := identities.Current(); !ok {
-		return nil, errors.New("host identity unavailable; use remote reload first")
-	}
-	return state.RetainedHost(policy.HostKey)
 }
 
 func keyAdmin(op remoteapi.AdminOperation, argument []byte) (result remoteapi.AdminResult, text []byte) {

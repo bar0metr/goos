@@ -99,20 +99,32 @@ account's trusted `SessionIdentity`: the home is read-write and the program
 tree is read-only so the shell can read the command index and resolve programs.
 No other writable subtree is granted by default; additional storage is an
 explicit trusted grant, empty by default, never a worker or client request.
+Admission requires canonical directory entries below `/home` on one mount.
+While an account VFS session is open, VFS refuses to move or remove its root
+or an ancestor, including through another name for the same object. It also
+refuses mount changes that overlap the root. PID 1 checks proposed homes
+against homes retained by other admitted accounts, even after an account edit.
 One account therefore cannot name another account's files
 through the shell, its launched commands, or SFTP. A launched command's grants
 are capped at the remote allowlist — scoped VFS, the terminal, and ordinary
 networking roles — before any handle or service session opens, so an account
 shell can never obtain identity, remote, hostname, block-check, network-admin,
 resolver-admin, launch, or name-based grants. Program execution is
-delegated to PID 1 through the exec channel. Legacy `system.remote.user`,
-`authorized-keys`, and `sftp-root` import through the explicit local `user
-import-legacy` command: one identityd commit creates the account, its home,
-every validated key and a persisted, versioned marker together, so no partial
-import is observable. An incoming connection never triggers the import, and a
-second import is an `ErrExists` no-op. After the marker commits, the account
-database is the sole account and key authority: listener startup and reload do
-not require the legacy key file, and legacy `remote key add/remove/list` is
+delegated to PID 1 through the exec channel. The remote shell can read
+`system.shell.prompt` and the hosts table. It cannot change either or read
+other configuration keys. Mount and unmount requests are local-only. Validation builds may grant `/mnt/w/<account>` while `/mnt/w` is
+mounted as writable ext4. PID 1 closes the remote connections when that volume
+is lost or before attaching or detaching it.
+
+For legacy cutover, the local administrator passes the intended account name,
+home and key file to `migrate NAME HOME AUTHORIZED_KEYS_PATH`. One identityd
+commit records the account, home, validated keys and import marker. A connection
+never triggers import. A repeat import reports `MIGRATE_EXISTS_OK` and leaves
+the committed account unchanged. After the marker commits, the account
+database is the sole account and key authority: listener startup and reload
+neither read nor parse the legacy key file, the worker policy carries the
+empty key set, GWORKER1 version 4 carries no legacy key path, and the
+retired `KeyBegin`/`KeyCheck`/`KeyEnd` lease is denied without side effects, and legacy `remote key add/remove/list` is
 retired with a non-success directing the administrator to `user key add/remove`
 and `user show`. The obsolete PID 1 `KeySync` mirror is unsupported and has no
 side effects.

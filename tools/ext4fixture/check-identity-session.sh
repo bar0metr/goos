@@ -17,30 +17,46 @@ for try in 1 2 3; do
 done
 mke2fs -V 2>&1 | grep -q "^mke2fs 1.47.2 " || { echo "unexpected e2fsprogs: $(mke2fs -V 2>&1 | head -1)" >&2; exit 1; }
 mkdir /w && cd /w && tar xf -
-file=$(debugfs -R "stat /alice/made/f.txt" alice.img 2>&1)
-printf "%s\n" "$file" | grep -qE "Mode: +0644" || { echo "file mode is not 0644:" >&2; printf "%s\n" "$file" >&2; exit 1; }
-printf "%s\n" "$file" | grep -qE "User: +70000" || { echo "file UID is not 70000:" >&2; printf "%s\n" "$file" >&2; exit 1; }
-printf "%s\n" "$file" | grep -qE "Group: +80000" || { echo "file GID is not 80000:" >&2; printf "%s\n" "$file" >&2; exit 1; }
-dir=$(debugfs -R "stat /alice/made" alice.img 2>&1)
-printf "%s\n" "$dir" | grep -qE "User: +70000" || { echo "directory UID is not 70000:" >&2; printf "%s\n" "$dir" >&2; exit 1; }
-printf "%s\n" "$dir" | grep -qE "Group: +80000" || { echo "directory GID is not 80000:" >&2; printf "%s\n" "$dir" >&2; exit 1; }
-# The Linux creation probe stored its directory, file and SGID parent under the
-# same grant; debugfs must see the account owner and the exact modes.
-made_linux=$(debugfs -R "stat /alice/made-linux" alice.img 2>&1)
-printf "%s\n" "$made_linux" | grep -qE "Mode: +0755" || { echo "made-linux mode is not 0755:" >&2; printf "%s\n" "$made_linux" >&2; exit 1; }
-printf "%s\n" "$made_linux" | grep -qE "User: +70000" || { echo "made-linux UID is not 70000:" >&2; printf "%s\n" "$made_linux" >&2; exit 1; }
-printf "%s\n" "$made_linux" | grep -qE "Group: +80000" || { echo "made-linux GID is not 80000:" >&2; printf "%s\n" "$made_linux" >&2; exit 1; }
-renamed=$(debugfs -R "stat /alice/made-linux/renamed" alice.img 2>&1)
-printf "%s\n" "$renamed" | grep -qE "Mode: +0644" || { echo "renamed mode is not 0644:" >&2; printf "%s\n" "$renamed" >&2; exit 1; }
-printf "%s\n" "$renamed" | grep -qE "User: +70000" || { echo "renamed UID is not 70000:" >&2; printf "%s\n" "$renamed" >&2; exit 1; }
-printf "%s\n" "$renamed" | grep -qE "Group: +80000" || { echo "renamed GID is not 80000:" >&2; printf "%s\n" "$renamed" >&2; exit 1; }
-sg=$(debugfs -R "stat /alice/sg" alice.img 2>&1)
-printf "%s\n" "$sg" | grep -qE "Mode: +02775" || { echo "sg mode is not 02775:" >&2; printf "%s\n" "$sg" >&2; exit 1; }
-printf "%s\n" "$sg" | grep -qE "Group: +80002" || { echo "sg GID is not 80002:" >&2; printf "%s\n" "$sg" >&2; exit 1; }
-sgsub=$(debugfs -R "stat /alice/sg/sub" alice.img 2>&1)
-printf "%s\n" "$sgsub" | grep -qE "Mode: +02755" || { echo "sg/sub mode is not 02755 (SGID not propagated):" >&2; printf "%s\n" "$sgsub" >&2; exit 1; }
-printf "%s\n" "$sgsub" | grep -qE "Group: +80002" || { echo "sg/sub GID is not 80002:" >&2; printf "%s\n" "$sgsub" >&2; exit 1; }
-sgf=$(debugfs -R "stat /alice/sg/f" alice.img 2>&1)
-printf "%s\n" "$sgf" | grep -qE "Group: +80002" || { echo "sg/f GID is not 80002 (SGID group not inherited):" >&2; printf "%s\n" "$sgf" >&2; exit 1; }
-printf "identity-session debugfs: UID 70000 GID 80000 mode 0644 on file and directory; Linux open/mkdir and SGID inheritance from GID 80002 verified\n"
+check() {
+	meta=$(debugfs -R "stat $1" alice.img 2>&1)
+	if ! printf "%s\n" "$meta" | grep -Eq "Type: +$2 +Mode: +$3([[:space:]]|$)" ||
+	   ! printf "%s\n" "$meta" | grep -Eq "User: +$4 +Group: +$5([[:space:]]|$)"; then
+		echo "unexpected metadata for $1 (want $2 $3 uid $4 gid $5):" >&2
+		printf "%s\n" "$meta" >&2
+		exit 1
+	fi
+}
+check /alice/made/f.txt regular 0644 70000 80000
+check /alice/made directory 0755 70000 80000
+check /bob/made directory 0755 70001 80001
+check /bob/made/f.txt regular 0644 70001 80001
+check /alice/made-linux directory 0750 70000 80000
+check /alice/made-linux/zero-dir directory 0000 70000 80000
+check /alice/made-linux/zero-file regular 0000 70000 80000
+check /alice/made-linux/link symlink 0777 70000 80000
+check /alice/made-linux/renamed regular 0640 70000 80000
+printf "%s\n" "$meta" | grep -Eq "Links: +2([[:space:]]|$)"
+renamed=$(printf "%s\n" "$meta" | awk "/^Inode:/ {print \$2}")
+check /alice/made-linux/hard regular 0640 70000 80000
+[ -n "$renamed" ] && [ "$renamed" = "$(printf "%s\n" "$meta" | awk "/^Inode:/ {print \$2}")" ] || exit 1
+check /alice/sg directory "0?2775" 0 80002
+check /alice/sg/sub directory "0?2755" 70000 80002
+check /alice/sg/f regular 0644 70000 80002
+check /alice/sg/link symlink 0777 70000 80002
+for path in /alice/intruder /bob/intruder; do
+	absent=$(debugfs -R "stat $path" alice.img 2>&1)
+	if ! printf "%s\n" "$absent" | grep -q "File not found by ext2_lookup"; then
+		echo "could not confirm absence of $path:" >&2
+		printf "%s\n" "$absent" >&2
+		exit 1
+	fi
+done
+# The extracted image must be clean without repair; a repair-required status fails.
+if ! e2fsck -fn alice.img >/tmp/fsck.log 2>&1; then
+	echo "e2fsck -fn failed on the extracted image:" >&2; cat /tmp/fsck.log >&2; exit 1
+fi
+if grep -qv -e "^e2fsck " -e "^Pass [1-5]" -e ": [0-9]*/[0-9]* files" /tmp/fsck.log; then
+	echo "e2fsck -fn reported problems on the extracted image:" >&2; cat /tmp/fsck.log >&2; exit 1
+fi
+printf "identity-session debugfs: native and Linux creation metadata, hard links and denied write checked; e2fsck -fn clean\n"
 '

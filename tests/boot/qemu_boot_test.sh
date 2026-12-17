@@ -91,6 +91,15 @@ echo 'PASS boot recovery assertion'
 	send_after_done 'echo after-command' '^after-command$' >"$work/sent"
 	[ "$ready_step" -eq 2 ] || exit 1
 	[ "$(cat "$work/sent")" = 'echo after-command; __boot_ready 3' ] || exit 1
+	# The serial reader can see both completion records before the first poll.
+	# Simulate that by writing them when the helper sends the command.
+	printf() {
+		command printf "$@"
+		command printf 'goos> \r\nCONFIG_RESTARTED_OK\r\nSHELL_READY token=4\r\n' >>"$log"
+	}
+	sleep() { exit 1; }
+	send_after_done 'fault config' 'CONFIG_RESTARTED_OK$' 3 >"$work/sent"
+	[ "$(cat "$work/sent")" = 'fault config; __boot_ready 4' ] || exit 1
 ) || { echo 'FAIL boot shell-ready acknowledgement' >&2; exit 1; }
 
 # A missing completion, missing expected output, stale output, or a redraw

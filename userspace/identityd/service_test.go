@@ -8,6 +8,8 @@ import (
 	"goos/kernel/ipc"
 	"goos/userspace/identity"
 	"goos/userspace/identityproto"
+	"goos/userspace/remoteadmission"
+	"goos/userspace/remoteapi"
 )
 
 func request(op identityproto.Opcode) *identityproto.Request {
@@ -433,6 +435,10 @@ func TestAvailabilityEnforcement(t *testing.T) {
 	if authorized, result := unavailable.AuthorizeKey("alice", key(1)); authorized || result != identityproto.ResultUnavailable {
 		t.Fatalf("Unavailable AuthorizeKey = %v,%v want false,ResultUnavailable", authorized, result)
 	}
+	lookup := &identityproto.Request{Opcode: identityproto.LookupAuthorizeAndResolve, Name: []byte("alice"), Key: key(1)}
+	if reply := unavailable.HandleRequest(lookup); reply.Result != identityproto.ResultUnavailable || len(reply.Records) != 0 {
+		t.Fatalf("coherent SSH lookup against corrupt store = %+v, want unavailable with no account", reply)
+	}
 }
 
 func TestErrorMapping(t *testing.T) {
@@ -611,12 +617,97 @@ func TestDispatchImportLegacy(t *testing.T) {
 	}
 }
 
+func TestImportLegacyPersistenceFailureDoesNotPublish(t *testing.T) {
+	s := newTestService()
+	mustProvision(t, s)
+	public := key(7)
+	request := &identityproto.Request{Opcode: identityproto.AdminImportLegacy, Name: []byte("alice"), Home: []byte("/home/alice"), Key: identityproto.EncodeImportKeys([][]byte{public})}
+	s.persist.Faults.BeforeReplace = func() error { return errors.New("replacement refused") }
+	if reply := s.HandleRequest(request); reply.Result != identityproto.ResultUnavailable {
+		t.Fatalf("failed import: %+v", reply)
+	}
+	if accounts, groups, keys := s.Counts(); accounts != 0 || groups != 0 || keys != 0 {
+		t.Fatalf("partial import: accounts=%d groups=%d keys=%d", accounts, groups, keys)
+	}
+	if allowed, _ := s.AuthorizeKey("alice", public); allowed {
+		t.Fatal("key authorized before import committed")
+	}
+	s.persist.Faults.BeforeReplace = nil
+	if reply := s.HandleRequest(request); reply.Result != identityproto.ResultOK {
+		t.Fatalf("import after storage recovered: %+v", reply)
+	}
+	if allowed, result := s.AuthorizeKey("alice", public); !allowed || result != identityproto.ResultOK {
+		t.Fatalf("committed key not authorized: %v %v", allowed, result)
+	}
+}
+
 func TestDispatchImportLegacyRejectsBadKeys(t *testing.T) {
 	service := newTestService()
 	mustProvision(t, service)
 	r := service.HandleRequest(&identityproto.Request{Opcode: identityproto.AdminImportLegacy, Name: []byte("remote-admin"), Home: []byte("/home/user"), Key: []byte{3, 0}})
 	if r.Result != identityproto.ResultInvalid {
 		t.Fatalf("malformed keys = %v, want ResultInvalid", r.Result)
+	}
+}
+
+func TestAdmissionRevalidatesCommittedAccount(t *testing.T) {
+	for _, mutation := range []string{"none", "revoked", "disabled", "deleted", "recreated"} {
+		t.Run(mutation, func(t *testing.T) {
+			s := newTestService()
+			mustProvision(t, s)
+			name := []byte("alice")
+			public := key(7)
+			apply := func(req *identityproto.Request) {
+				t.Helper()
+				if result := s.HandleRequest(req).Result; result != identityproto.ResultOK {
+					t.Fatalf("mutation %v: %v", req.Opcode, result)
+				}
+			}
+			add := func() {
+				apply(named(identityproto.AdminAddAccount, "alice"))
+				apply(&identityproto.Request{Opcode: identityproto.AdminSetHome, Name: name, Home: []byte("/home/alice")})
+				apply(&identityproto.Request{Opcode: identityproto.AdminAddKey, Name: name, Key: public})
+			}
+			add()
+			lookup := &identityproto.Request{Opcode: identityproto.LookupAuthorizeAndResolve, Name: name, Key: public}
+			first := s.HandleRequest(lookup)
+			if first.Result != identityproto.ResultOK || len(first.Records) != 1 {
+				t.Fatalf("positive precondition: %+v", first)
+			}
+			original := first.Records[0]
+			switch mutation {
+			case "revoked":
+				fingerprint := identity.Fingerprint(identity.Key(public))
+				apply(&identityproto.Request{Opcode: identityproto.AdminRemoveKey, Name: name, Fingerprint: fingerprint[:]})
+			case "disabled":
+				apply(named(identityproto.AdminSetEnabled, "alice"))
+			case "deleted", "recreated":
+				apply(named(identityproto.AdminDeleteAccount, "alice"))
+				if mutation == "recreated" {
+					add()
+				}
+			}
+			pending := remoteadmission.Record{Valid: true, Token: 1, UserSize: uint8(len(name)), Key: [32]byte(public), Epoch: original.Epoch, Account: original.AccountID}
+			copy(pending.Username[:], name)
+			committed := false
+			_, result, bound := remoteadmission.Admit(&pending, func(epoch [16]byte, account uint64) (remoteadmission.Principal, remoteapi.Result) {
+				current := s.HandleRequest(lookup)
+				if current.Result != identityproto.ResultOK || len(current.Records) != 1 {
+					if mutation == "none" || mutation == "recreated" {
+						t.Fatalf("current account should authorize the key: %+v", current)
+					}
+					return remoteadmission.Principal{}, remoteapi.ResultPermissionDenied
+				}
+				return remoteadmission.Resolve(current.Records[0], epoch, account)
+			}, func() remoteapi.Result {
+				committed = true
+				return remoteapi.ResultOK
+			}, 1, name, [32]byte(public))
+			want := mutation == "none"
+			if bound != want || committed != want || (result == remoteapi.ResultOK) != want || pending != (remoteadmission.Record{}) {
+				t.Fatalf("admission: bound=%v committed=%v result=%v pending=%+v", bound, committed, result, pending)
+			}
+		})
 	}
 }
 

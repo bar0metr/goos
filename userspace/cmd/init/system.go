@@ -414,6 +414,7 @@ func enterRecovery(stage supervisor.Stage, path, reason string) {
 		sys.HandleClose(identityLookup)
 		identityLookup = 0
 	}
+	clearRemoteAdmissions()
 	// Recovery runs no network either: both services run from the volume.
 	stopLinuxSockets()
 	stopNetwork()

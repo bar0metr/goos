@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/subtle"
 	"sort"
+	"strings"
 )
 
 const maxUint64 = ^uint64(0)
@@ -493,13 +494,10 @@ func (s *Store) SetHome(name, home string) error {
 // homeOverlaps reports whether a and b name the same directory or one lies
 // below the other, so accounts rooted there would not be isolated.
 func homeOverlaps(a, b string) bool {
-	if a == b {
-		return true
+	if len(a) > len(b) {
+		a, b = b, a
 	}
-	if len(a) < len(b) {
-		return bytes.HasPrefix([]byte(b), []byte(a)) && b[len(a)] == '/'
-	}
-	return bytes.HasPrefix([]byte(a), []byte(b)) && a[len(b)] == '/'
+	return strings.EqualFold(a, b[:len(a)]) && (len(a) == len(b) || b[len(a)] == '/')
 }
 
 // SetGroups replaces the account's supplementary groups, resolving each GID to

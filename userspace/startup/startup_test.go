@@ -31,6 +31,30 @@ func build(t *testing.T, target []byte, arguments []string, environment []variab
 	return writer.Finish()
 }
 
+func TestCredentialWireRejectsReservedIDsAndUnusedGroups(t *testing.T) {
+	valid := Credentials{AccountID: 1, UID: 70000, GID: 80000, Epoch: [16]byte{1}, GroupCount: 1}
+	valid.Groups[0] = 80002
+	var wire [CredentialsSize]byte
+	for _, cred := range []Credentials{{}, valid} {
+		encodeCredentials(wire[:], cred)
+		if decoded, ok := decodeCredentials(wire[:]); !ok || decoded != cred {
+			t.Fatalf("valid credential rejected: %+v", cred)
+		}
+	}
+	invalid := []Credentials{valid, valid, valid, valid, valid, {GroupCount: 1}}
+	invalid[0].UID = ^uint32(0)
+	invalid[1].GID = ^uint32(0)
+	invalid[2].Groups[0] = ^uint32(0)
+	invalid[3].Groups[0] = 0
+	invalid[4].Groups[1] = 80003
+	for _, cred := range invalid {
+		encodeCredentials(wire[:], cred)
+		if _, ok := decodeCredentials(wire[:]); ok {
+			t.Fatalf("accepted malformed credential: %+v", cred)
+		}
+	}
+}
+
 func TestRoundTrip(t *testing.T) {
 	var wire [MaxSize]byte
 	ids := []handle.ID{0x100000001, 0x100000002, 0x100000003, 0x100000004}

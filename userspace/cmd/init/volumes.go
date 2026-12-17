@@ -289,7 +289,9 @@ func volumeLaunched(slot uint8, process handle.ID, pid uint64) {
 	generation := volumes.Launching(slot)
 	var attach vfs.VolumeAttach
 	attach.Slot, attach.Client, attach.Cache, attach.Generation = slot, runtime.vfsClient, runtime.cache, generation
-	attach.SetPath(volumes.Slot(slot).Request.PathBytes())
+	path := volumes.Slot(slot).Request.PathBytes()
+	closeRemoteValidationVolumeUsers(path)
+	attach.SetPath(path)
 	runtime.vfsClient, runtime.cache = 0, 0
 	attachStatus := vfs.StatusBackendError
 	correlation++
@@ -419,6 +421,7 @@ func unmountVolume(path []byte) volume.Status {
 		return volume.NotMounted
 	}
 	state := volumes.Slot(slot)
+	closeRemoteValidationVolumeUsers(state.Request.PathBytes())
 	if state.State == volume.Mounted || state.State == volume.Offline || state.State == volume.Lost {
 		correlation++
 		request, ok := vfs.DetachVolumeRequest(slot, state.Generation, correlation)
@@ -455,6 +458,7 @@ func volumeExited(pid uint64) (uint8, bool) {
 		runtime.pid = 0
 		closeHandle(&runtime.process)
 		state := volumes.Slot(slot)
+		closeRemoteValidationVolumeUsers(state.Request.PathBytes())
 		if state.State == volume.Stopping {
 			releaseVolumeSlot(slot)
 			return 0, false
@@ -538,7 +542,9 @@ func pollVolumeNotices() {
 func handleVolumeCommand(command execproto.VolumeCommand, correlationID uint64) {
 	var status volume.Status
 	detail := vfs.StatusOK
-	if command.Mount {
+	if replying.principalBound || remoteSession(replying) != nil {
+		status, detail = volume.Refused, vfs.StatusPermissionDenied
+	} else if command.Mount {
 		request, made := volume.MakeRequest(command.Type, command.Source, command.Path)
 		request.Writable = command.Writable
 		status = made

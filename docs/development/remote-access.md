@@ -19,7 +19,9 @@ identity database, which is the sole key authority after cutover (ADR 0234).
 The legacy `remote key add/remove/keys` commands are retired: they return a
 non-success directing the administrator to `user key add/remove` and
 `user show`. The legacy `authorized_keys` file is read only by the explicit
-local `user import-legacy` command, never as live authorization state.
+local `migrate NAME HOME AUTHORIZED_KEYS_PATH` command, never as live
+authorization state. Listener start and reload never read it, so an absent,
+malformed or stale legacy file cannot block or change a valid listener.
 
 The default listener is disabled. After adding the key:
 
@@ -33,24 +35,23 @@ remote status
 Connect with a contemporary OpenSSH client:
 
 ```sh
-ssh -i ~/.ssh/id_ed25519 user@GOOS_ADDRESS
+ssh -i ~/.ssh/id_ed25519 alice@GOOS_ADDRESS
 ```
 
 Check the host fingerprint against `remote status` before trusting a new host.
-The default login name is `user`; `system.remote.user` selects the SSH login
-label. It does not select an account or home directory. Password and
-keyboard-interactive authentication are
+Use the name of the account provisioned in the identity database. The listener
+ignores `system.remote.user`, `system.remote.authorized-keys` and
+`system.remote.sftp-root`. Password and keyboard-interactive authentication are
 unavailable. GoOS accepts one interactive PTY shell or one non-PTY command
 execution or one SFTP session per connection. SCP, forwarding, agent, and X11
 requests remain unavailable.
 
 ## File transfer
 
-Enable SFTP and choose the directory clients see as `/`:
+Enable SFTP. Clients see their account home as `/`:
 
 ```sh
 config set system.remote.sftp-enabled true
-config set system.remote.sftp-root /home/user
 remote reload
 ```
 
@@ -61,14 +62,17 @@ sftp -i ~/.ssh/id_ed25519 user@GOOS_ADDRESS
 ```
 
 `pwd`, `ls`, `ls -l`, `cd`, `mkdir`, `put`, `get`, `rename`, `rm` and `rmdir` work.
-SFTP is off by default. The root must exist, be canonical and lie strictly below
-`/home`. A bad value fails `remote reload`, and a missing directory closes each new
-SFTP connection. A reload changes new sessions; an open session keeps its root.
+SFTP is off by default. The account home must exist, use canonical names and
+lie strictly below `/home`. PID 1 refuses admission if it cannot validate the
+home. Changes to an account apply to future admissions; an open session keeps
+its root.
 
 Clients cannot name a path outside the root, and the VFS enforces that limit. It limits
 paths, so a mount below the root stays reachable, and a file already open stays usable
 if another session moves it elsewhere. If the session's worker or the VFS dies, the
-session ends and PID 1 reclaims it; after a VFS restart, reconnect. The configured `authorized_keys` stays read only when it lies inside the root. `symlink`,
+session ends and PID 1 reclaims it; after a VFS restart, reconnect. A legacy
+`authorized_keys` file inside the account home is ordinary account data and
+cannot authorize a connection. `symlink`,
 `chmod`, `chown` and `put -p` report an unsupported operation. Listed modes are
 fixed at 0644 and 0755 and grant nothing. A session holds at most 32 open handles,
 and a transfer block is at most 32 KiB. `sftpd` logs byte and request counts when a
@@ -97,11 +101,10 @@ pin that exact key in a dedicated `UserKnownHostsFile`. Use
 Run native GoOS commands without allocating a PTY:
 
 ```sh
-ssh -T -i ~/.ssh/id_ed25519 user@GOOS_ADDRESS uname
-ssh -T -i ~/.ssh/id_ed25519 user@GOOS_ADDRESS 'net status'
-ssh -T -i ~/.ssh/id_ed25519 user@GOOS_ADDRESS 'config get system.net.mode'
-ssh -T -i ~/.ssh/id_ed25519 user@GOOS_ADDRESS 'echo one; echo two'
-printf 'needle\nother\n' | ssh -T -i ~/.ssh/id_ed25519 user@GOOS_ADDRESS 'grep needle'
+ssh -T -i ~/.ssh/id_ed25519 alice@GOOS_ADDRESS uname
+ssh -T -i ~/.ssh/id_ed25519 alice@GOOS_ADDRESS 'config get system.shell.prompt'
+ssh -T -i ~/.ssh/id_ed25519 alice@GOOS_ADDRESS 'echo one; echo two'
+printf 'needle\nother\n' | ssh -T -i ~/.ssh/id_ed25519 alice@GOOS_ADDRESS 'grep needle'
 ```
 
 The one-shot shell uses the native parser: a command line has a 4096-byte bound,
@@ -138,20 +141,17 @@ connections remain open; new authentication uses the committed set.
 The identity database is the sole key authority after cutover (ADR 0234). The
 legacy `remote key add/remove/keys` commands and the mutable authorized_keys
 file are retired: the file is read only by the explicit local
-`user import-legacy` command, and a legacy key mutation is no longer accepted.
-Mutations commit through identityd and reload the policy without reboot.
+`migrate NAME HOME AUTHORIZED_KEYS_PATH` command, and a legacy key mutation
+is no longer accepted.
+New admissions use the committed keys without a listener reload.
 
-Host identity protection and worker signing grants remain unchanged.
-
-M4 adds an account-aware authorization seam without changing admission.
-`sshserver.Config` now carries `AuthorizeKey func(username string, key
-ed25519.PublicKey) (bool, error)`. A non-nil hook receives the requested
-username and the presented Ed25519 public key and returns an authorization
-decision. A nil hook selects the legacy constant-time
-`Username`/`AuthorizedKeys` comparison, which remains the production admission
-path. Proof of possession stays in the pinned SSH library, which verifies the
-signature after the callback. Production multi-account admission is deferred to
-M5 (ADR 0233).
+The production worker uses the account-aware `AuthorizeKey` callback. The
+pinned SSH library verifies the signature and exposes the signed username and
+public key. PID 1 consumes the worker's one-use admission token, revalidates the
+account and key against one committed identity snapshot, and binds the principal
+before opening a shell, exec, or SFTP session. The legacy callback remains for
+compatibility tests. The worker receives a host-signing endpoint, not the host
+private key.
 
 ## Configuration
 
@@ -163,8 +163,7 @@ following keys through the normal typed `config` service, then use `remote reloa
 | `enabled` | bool | `false` | bool |
 | `listen-address` | text | `0.0.0.0` | canonical IPv4 |
 | `port` | uint | `22` | 1..65535 |
-| `user` | text | `user` | 1..32 ASCII letters, digits, `_`, `-` |
-| `authorized-keys` | text | `/home/user/.ssh/authorized_keys` | canonical absolute path, at most 64 bytes |
+| `sftp-enabled` | bool | `false` | bool |
 | `host-key` | text | `/state/security/ssh/ssh_host_ed25519_key` | canonical path beneath `/state/`, at most 64 bytes |
 | `max-sessions` | uint | `4` | 1..4 |
 | `max-auth-attempts` | uint | `3` | 1..10 |
@@ -180,12 +179,10 @@ comma-separated canonical names. Unknown, duplicate, malformed, and unsupported
 names reject the candidate. This implementation compiles the minimum set above;
 legacy SHA-1, CBC, RSA/SHA-1, DSA, and RC4 paths remain unavailable.
 
-Reload validates the complete candidate, loads its keys, and prepares any
+Reload validates the transport settings, loads the host key and prepares any
 replacement listener before commit. A failed reload keeps the running policy.
 Changing only policy reuses the listener. Established connections retain their
 admission policy and host identity. Disabling the listener stops new admissions.
-The authorized-key path is independent of the login label; changing `user` does
-not rewrite `authorized-keys` or change shell/VFS authority.
 
 If startup cannot commit a valid candidate, PID 1 keeps `remoted` running with a
 confined bootstrap VFS session and no listener. `remote status` reports

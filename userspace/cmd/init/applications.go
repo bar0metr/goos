@@ -75,7 +75,21 @@ var diskCommandSeen bool
 func launchApplication(accountSession *terminalSession, path, command, cwd []byte, arguments, environment execproto.List, streams supervisor.Streams, launch *launcher) (uint64, handle.ID, supervisor.LaunchStatus) {
 	// A command that cannot be found or read is reported before a session or
 	// a stream is committed to it.
-	executable, processName, located := openExecutable(path)
+	var executable supervisor.Executable
+	var name string
+	var located supervisor.LaunchStatus
+	if accountSession != nil && accountSession.principalBound {
+		var prepared bool
+		if launchingJob != nil && launchingJob.session == accountSession {
+			executable, located, prepared = takePrepared(path)
+		}
+		if !prepared {
+			return 0, 0, supervisor.LaunchCapabilityDenied
+		}
+		name = processName(path)
+	} else {
+		executable, name, located = openExecutable(path)
+	}
 	// Grants are for the commands a trusted index describes, launched from
 	// the origin that index belongs to: the archive's from the archive, the
 	// installed system's from the protected volume. Any other program gets
@@ -86,7 +100,7 @@ func launchApplication(accountSession *terminalSession, path, command, cwd []byt
 	if accountSession != nil && accountSession.principalBound {
 		granted &= commands.RemoteGrantAllowlist
 	}
-	process, processHandle, launched := launchExecutable(accountSession, executable, processName, located, grantable, granted, command, cwd, arguments, environment, streams, launch)
+	process, processHandle, launched := launchExecutable(accountSession, executable, name, located, grantable, granted, command, cwd, arguments, environment, streams, launch)
 	closeExecutable(executable)
 	// The validation markers stay as few as they were before the system moved
 	// to the volume: one per program from outside it, and one the first time

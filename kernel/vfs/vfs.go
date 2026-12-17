@@ -436,6 +436,9 @@ func (namespace *Namespace) Mount(path []byte, backend Backend, root ramfs.NodeI
 	if !ok || backend == nil || root == 0 {
 		return StatusInvalidArgument
 	}
+	if namespace.accountRootOverlapsMount(canonical[:size]) {
+		return StatusBusy
+	}
 	for index := range namespace.mounts {
 		entry := &namespace.mounts[index]
 		if entry.used && equal(entry.path[:entry.size], canonical[:size]) {
@@ -476,8 +479,11 @@ func (namespace *Namespace) Mount(path []byte, backend Backend, root ramfs.NodeI
 func (namespace *Namespace) BackendInUse(backend Backend) Status {
 	found := false
 	for index := range namespace.mounts {
-		if namespace.mounts[index].used && namespace.mounts[index].backend == backend {
+		if entry := &namespace.mounts[index]; entry.used && entry.backend == backend {
 			found = true
+			if namespace.accountRootOverlapsMount(entry.path[:entry.size]) {
+				return StatusBusy
+			}
 			for fileIndex := range namespace.files {
 				file := &namespace.files[fileIndex]
 				if file.used && int(file.mount) == index {
@@ -533,6 +539,9 @@ func (namespace *Namespace) UnmountPath(path []byte) Status {
 		entry := &namespace.mounts[index]
 		if !entry.used || !equal(entry.path[:entry.size], canonical[:size]) {
 			continue
+		}
+		if namespace.accountRootOverlapsMount(canonical[:size]) {
+			return StatusBusy
 		}
 		for fileIndex := range namespace.files {
 			if file := &namespace.files[fileIndex]; file.used && int(file.mount) == index {
@@ -1318,8 +1327,13 @@ func (namespace *Namespace) Unlink(path []byte) Status {
 	if namespace.carriesMount(path) {
 		return StatusBusy
 	}
-	if mount, node, protected, resolved := namespace.resolve(path); resolved == StatusOK && (protected || namespace.executablePinned(mount, node)) {
-		return StatusPermissionDenied
+	if mount, node, protected, resolved := namespace.resolve(path); resolved == StatusOK {
+		if protected || namespace.executablePinned(mount, node) {
+			return StatusPermissionDenied
+		}
+		if namespace.carriesAccountRoot(mount, node) {
+			return StatusBusy
+		}
 	}
 	mountIndex, parent, name, protected, status := namespace.resolveParent(path)
 	if status != StatusOK {
@@ -1369,6 +1383,9 @@ func (namespace *Namespace) Rename(path []byte, target []byte) Status {
 	sourceMount, node, status := namespace.Resolve(path)
 	if status != StatusOK {
 		return status
+	}
+	if namespace.carriesAccountRoot(sourceMount, node) {
+		return StatusBusy
 	}
 	targetMount, parent, name, _, status := namespace.resolveParent(target)
 	if status != StatusOK {

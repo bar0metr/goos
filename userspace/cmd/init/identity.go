@@ -18,6 +18,7 @@ import (
 	"goos/userspace/identityproto"
 	supervisor "goos/userspace/init"
 	syslog "goos/userspace/log"
+	"goos/userspace/remoteadmission"
 )
 
 const (
@@ -68,8 +69,8 @@ func startIdentity(ticks uint64) {
 func prepareIdentityGrants(spec *supervisor.LaunchSpec) bool {
 	closeOpen(identityControl)
 	identityControl = 0
-	closeOpen(identityLookup)
-	identityLookup = 0
+	dropIdentityLookup()
+	clearRemoteAdmissions()
 	return renewIdentityGrants(spec)
 }
 
@@ -239,11 +240,9 @@ func openIdentityAdmin() handle.ID {
 }
 
 // openIdentityLookup mirrors openIdentityAdmin but asks identityd for a
-// lookup-only session over the same control channel. A lookup session can run
-// only LookupAuthorizeKey and LookupGetAccount: it cannot provision, reset, or
-// mutate, and no client-supplied field widens it. It is intentionally not wired
-// to production SSH workers yet (M4 FIX §5); the VM gate exercises the actual
-// endpoint.
+// lookup-only session over the same control channel. It cannot provision,
+// reset, or mutate the store. PID 1 uses it for SSH admission; workers do not
+// receive the endpoint.
 func openIdentityLookup() handle.ID {
 	if identityControl == 0 {
 		return 0
@@ -268,16 +267,37 @@ func openIdentityLookup() handle.ID {
 	return handle.ID(pair[0])
 }
 
-// identityLookupSession returns PID 1's persistent lookup session, opened on
-// first use once identityd is up. It is used for both key authorization and
-// account lookup during remote admission. It returns 0 when identityd is not up
-// or the session could not be opened, so admission fails closed.
-func identityLookupSession() handle.ID {
+// dropIdentityLookup invalidates PID 1's cached lookup session after a
+// transport failure, timeout or malformed reply. An uncertain exchange is never
+// retried on the same session: a late reply could otherwise be matched to a
+// later request. The next independent operation opens a fresh session.
+func dropIdentityLookup() {
 	if identityLookup != 0 {
-		return identityLookup
+		closeOpen(identityLookup)
+		identityLookup = 0
 	}
-	identityLookup = openIdentityLookup()
-	return identityLookup
+}
+
+// identityLookupExchange sends one lookup request on the persistent session and
+// decodes its reply. Any failure invalidates the session and reports false.
+func identityLookupExchange(request *identityproto.Request) (identityproto.Reply, bool) {
+	correlation++
+	return remoteadmission.Lookup(&identityLookup, openIdentityLookup, closeOpen, sendMessage,
+		func(session uint64) (ipc.Message, ipc.Status) { return receive(session, identityControlDeadline) }, request, correlation)
+}
+
+// identityLookupRecord converts a record-bearing lookup reply into a result.
+// A success that does not carry exactly one record is malformed: it is treated
+// as unavailable and invalidates the session, never as OK with an empty record.
+func identityLookupRecord(decoded identityproto.Reply) (identityproto.Record, identityproto.Result) {
+	if decoded.Result != identityproto.ResultOK {
+		return identityproto.Record{}, decoded.Result
+	}
+	if len(decoded.Records) != 1 {
+		dropIdentityLookup()
+		return identityproto.Record{}, identityproto.ResultUnavailable
+	}
+	return decoded.Records[0], identityproto.ResultOK
 }
 
 // identityAuthorizeKey revalidates username+key against the current committed
@@ -285,22 +305,8 @@ func identityLookupSession() handle.ID {
 // result code; only ResultOK is an authorization. Disabled accounts, removed
 // keys, wrong keys, missing accounts and an unavailable store all deny.
 func identityAuthorizeKey(username []byte, key [32]byte) identityproto.Result {
-	session := identityLookupSession()
-	if session == 0 {
-		return identityproto.ResultUnavailable
-	}
-	correlation++
-	var message ipc.Message
-	if !identityproto.EncodeRequest(&identityproto.Request{Opcode: identityproto.LookupAuthorizeKey, Name: username, Key: key[:]}, correlation, &message) ||
-		!sendMessage(uint64(session), message) {
-		return identityproto.ResultUnavailable
-	}
-	reply, status := receive(uint64(session), identityControlDeadline)
-	if status != ipc.StatusOK {
-		return identityproto.ResultUnavailable
-	}
-	var decoded identityproto.Reply
-	if !identityproto.DecodeReply(&reply, correlation, identityproto.LookupAuthorizeKey, &decoded) {
+	decoded, ok := identityLookupExchange(&identityproto.Request{Opcode: identityproto.LookupAuthorizeKey, Name: username, Key: key[:]})
+	if !ok {
 		return identityproto.ResultUnavailable
 	}
 	return decoded.Result
@@ -314,53 +320,19 @@ func identityAuthorizeKey(username []byte, key [32]byte) identityproto.Result {
 // authorization and the resolved account record from the same committed
 // snapshot. Admission never authorizes one snapshot and resolves another.
 func identityAuthorizeAndResolve(username []byte, key [32]byte) (identityproto.Record, identityproto.Result) {
-	session := identityLookupSession()
-	if session == 0 {
+	decoded, ok := identityLookupExchange(&identityproto.Request{Opcode: identityproto.LookupAuthorizeAndResolve, Name: username, Key: key[:]})
+	if !ok {
 		return identityproto.Record{}, identityproto.ResultUnavailable
 	}
-	correlation++
-	var message ipc.Message
-	if !identityproto.EncodeRequest(&identityproto.Request{Opcode: identityproto.LookupAuthorizeAndResolve, Name: username, Key: key[:]}, correlation, &message) ||
-		!sendMessage(uint64(session), message) {
-		return identityproto.Record{}, identityproto.ResultUnavailable
-	}
-	reply, status := receive(uint64(session), identityControlDeadline)
-	if status != ipc.StatusOK {
-		return identityproto.Record{}, identityproto.ResultUnavailable
-	}
-	var decoded identityproto.Reply
-	if !identityproto.DecodeReply(&reply, correlation, identityproto.LookupAuthorizeAndResolve, &decoded) {
-		return identityproto.Record{}, identityproto.ResultUnavailable
-	}
-	if decoded.Result != identityproto.ResultOK || len(decoded.Records) != 1 {
-		return identityproto.Record{}, decoded.Result
-	}
-	return decoded.Records[0], identityproto.ResultOK
+	return identityLookupRecord(decoded)
 }
 
 func identityGetAccount(username []byte) (identityproto.Record, identityproto.Result) {
-	session := identityLookupSession()
-	if session == 0 {
+	decoded, ok := identityLookupExchange(&identityproto.Request{Opcode: identityproto.LookupGetAccount, Name: username})
+	if !ok {
 		return identityproto.Record{}, identityproto.ResultUnavailable
 	}
-	correlation++
-	var message ipc.Message
-	if !identityproto.EncodeRequest(&identityproto.Request{Opcode: identityproto.LookupGetAccount, Name: username}, correlation, &message) ||
-		!sendMessage(uint64(session), message) {
-		return identityproto.Record{}, identityproto.ResultUnavailable
-	}
-	reply, status := receive(uint64(session), identityControlDeadline)
-	if status != ipc.StatusOK {
-		return identityproto.Record{}, identityproto.ResultUnavailable
-	}
-	var decoded identityproto.Reply
-	if !identityproto.DecodeReply(&reply, correlation, identityproto.LookupGetAccount, &decoded) {
-		return identityproto.Record{}, identityproto.ResultUnavailable
-	}
-	if decoded.Result != identityproto.ResultOK || len(decoded.Records) != 1 {
-		return identityproto.Record{}, decoded.Result
-	}
-	return decoded.Records[0], identityproto.ResultOK
+	return identityLookupRecord(decoded)
 }
 
 // identityAdminCall opens an administration session, sends one administration

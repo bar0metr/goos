@@ -246,34 +246,19 @@ await_count() { # file pattern count
 	done
 }
 
-# wait_for_prompt waits until the prompt count grows past before, proving the
-# shell printed a fresh prompt after a service cascade and its serial input
-# FIFO is drained. before must be captured before the fault command is sent: a
-# marker alone can appear while the guest is still busy, and a prompt already
-# emitted by the time the wait starts would otherwise be missed.
-wait_for_prompt() { # file before
-	before=$2
-	waited=0
-	while [ "$waited" -lt 600 ]; do
-		[ "$(grep -c 'goos> ' "$1" 2>/dev/null || true)" -gt "$before" ] && return 0
-		sleep 0.1
-		waited=$((waited + 1))
-	done
-	return 1
-}
-
 # send_after_done requires both the command's output and a fresh acknowledgement
 # from the shell after the entire foreground sequence completes. Child stdout
 # precedes exit/reaping, and a prompt can be redrawn while a job still owns stdin;
 # neither proves that it is safe to type the next command. The validation-only
 # builtin runs in the shell, not in a child, and echoes our unique counter.
-send_after_done() { # line done-pattern
+send_after_done() { # line done-pattern [poll-limit]
+	ready_limit=${3:-$shell_ready_limit}
 	sent_before=$(log_count "$log" "$2")
 	shell_ready_sequence=$((shell_ready_sequence + 1))
 	shell_ready_pattern="^SHELL_READY token=$shell_ready_sequence\$"
 	printf '%s; __boot_ready %s\n' "$1" "$shell_ready_sequence"
 	shell_ready_waited=0
-	while [ "$shell_ready_waited" -lt "$shell_ready_limit" ]; do
+	while [ "$shell_ready_waited" -lt "$ready_limit" ]; do
 		if [ "$(log_count "$log" "$2")" -gt "$sent_before" ] &&
 			log_lines "$log" | grep -q "$shell_ready_pattern"; then
 			return 0
@@ -282,7 +267,7 @@ send_after_done() { # line done-pattern
 		shell_ready_waited=$((shell_ready_waited + 1))
 	done
 	fail_check timeout.shell-ready "new '$2' and SHELL_READY token=$shell_ready_sequence" \
-		"no completed foreground sequence after $shell_ready_limit polls" "$log" "$1"
+		"no completed foreground sequence after $ready_limit polls" "$log" "$1"
 }
 
 # guest_memory_mib prints the size a QEMU -m value names, in MiB. It accepts a
@@ -850,28 +835,15 @@ long_directory=$(awk 'BEGIN { for (i = 0; i < 200; i++) printf "d" }')
 	# The configuration and log services restart on their own (ADR 0100):
 	# each gets the sessions its first launch consumed, and the shell and the
 	# log service are handed new configuration sessions.
-	prompt_before=$(grep -c 'goos> ' "$log" 2>/dev/null || true)
-	printf 'fault config\n'
-	wait_for_count config.restarted 'CONFIG_RESTARTED_OK' 1 60 "$log"
-	# The config restart cascades to a remoted restart, and the shell returns
-	# to its prompt only after the whole cascade settles. Wait for the fresh
-	# prompt, not the remoted marker alone, so the next command is not lost to
-	# the still-busy guest's UART FIFO.
-	wait_for_prompt "$log" "$prompt_before"
+	send_after_done 'fault config' 'CONFIG_RESTARTED_OK$' 600
 	send_after_done 'config get user.name' 'CONFIG_GET_OK$'
 	send_after_done 'config set user.name boot-test' 'CONFIG_SET_OK$'
-	prompt_before=$(grep -c 'goos> ' "$log" 2>/dev/null || true)
-	printf 'fault log\n'
-	wait_for_count log.restarted 'LOG_RESTARTED_OK' 1 60 "$log"
-	wait_for_prompt "$log" "$prompt_before"
+	send_after_done 'fault log' 'LOG_RESTARTED_OK$' 600
 	send_after_done 'echo after-log-restart' '^after-log-restart$'
 	sleep 1
 	# The block service restarts too (ADR 0101): the driver and the FAT32
 	# service start again behind it, and the volume is read and written.
-	prompt_before=$(grep -c 'goos> ' "$log" 2>/dev/null || true)
-	printf 'fault block\n'
-	wait_for_count block.restarted 'BLOCK_RESTARTED_OK' 1 60 "$log"
-	wait_for_prompt "$log" "$prompt_before"
+	send_after_done 'fault block' 'BLOCK_RESTARTED_OK$' 600
 	send_after_done 'cat /home/demo/message.txt; echo after-block-restart' '^after-block-restart$'
 	send_after_done 'write /home/demo/after-block.txt block-restart-write; cat /home/demo/after-block.txt; echo after-block-write' '^after-block-write$'
 	sleep 1

@@ -96,7 +96,16 @@ func advancePreparation(job *execJob) {
 // with it. It reports false when it recorded a result instead of starting.
 func startFill(job *execJob, index uint8) bool {
 	entry := &job.prepared[index]
-	pending, status := beginSource(job.request.Stages[index].Path)
+	path := job.request.Stages[index].Path
+	var pending pendingFill
+	status := supervisor.LaunchCapabilityDenied
+	if job.session != nil {
+		if job.session.principalBound {
+			pending, status = beginSourceWithPrincipal(path, &job.session.principal)
+		} else {
+			pending, status = beginSource(path)
+		}
+	}
 	if status != supervisor.LaunchOK {
 		entry.ready, entry.status = true, status
 		return false
@@ -110,32 +119,49 @@ func startFill(job *execJob, index uint8) bool {
 // fill a new header object with the first page and pin the file. It returns
 // the fill to wait for, or why none was started; nothing is left open then.
 func beginSource(path []byte) (pendingFill, supervisor.LaunchStatus) {
+	return beginSourceWithPrincipal(path, nil)
+}
+
+func beginSourceWithPrincipal(path []byte, principal *remotePrincipal) (pendingFill, supervisor.LaunchStatus) {
 	if execproto.InSystem(path) && !systemReady {
 		// The installed system is not published, or is being attached
 		// again after a restart: nothing is read from it until it is.
 		return pendingFill{}, supervisor.LaunchSystemUnavailable
 	}
-	session, reason := openVFSSession()
+	var session handle.ID
+	var reason string
+	if principal != nil {
+		authority, ok := remoteShellAuthority(principal.Home[:principal.HomeLen], remoteAccountGrant(principal))
+		if !ok {
+			return pendingFill{}, supervisor.LaunchCapabilityDenied
+		}
+		session, reason = openAccountSession(authority, principalSessionIdentity(principal))
+	} else {
+		session, reason = openVFSSession()
+	}
 	if reason != "" {
 		syslog.Warn("executable read failed", syslog.Str("reason", reason))
 		return pendingFill{}, supervisor.LaunchProcessFailed
 	}
-	stat, ok := callSession(session, vfs.Request{Operation: vfs.OperationStat, Path: path})
-	switch {
-	case !ok:
-		sys.HandleClose(session)
-		return pendingFill{}, supervisor.LaunchProcessFailed
-	case stat.Status == vfs.StatusNotFound:
-		sys.HandleClose(session)
-		return pendingFill{}, supervisor.LaunchNotFound
-	case stat.Status != vfs.StatusOK || stat.Kind != ramfs.KindFile || stat.Size == 0 || stat.Size > executable.MaxSize:
-		sys.HandleClose(session)
-		return pendingFill{}, supervisor.LaunchInvalidImage
-	}
 	opened, ok := callSession(session, vfs.Request{Operation: vfs.OperationOpen, Rights: vfs.Read, Path: path})
 	if !ok || opened.Status != vfs.StatusOK {
 		sys.HandleClose(session)
+		if ok && opened.Status == vfs.StatusNotFound {
+			return pendingFill{}, supervisor.LaunchNotFound
+		}
+		if ok && opened.Status == vfs.StatusPermissionDenied {
+			return pendingFill{}, supervisor.LaunchCapabilityDenied
+		}
 		return pendingFill{}, supervisor.LaunchProcessFailed
+	}
+	stat, ok := callSession(session, vfs.Request{Operation: vfs.OperationStat, Handle: opened.Handle})
+	if !ok {
+		sys.HandleClose(session)
+		return pendingFill{}, supervisor.LaunchProcessFailed
+	}
+	if stat.Status != vfs.StatusOK || stat.Kind != ramfs.KindFile || stat.Size == 0 || stat.Size > executable.MaxSize {
+		closeFile(session, opened.Handle)
+		return pendingFill{}, supervisor.LaunchInvalidImage
 	}
 	headerReply, ok := callSession(session, vfs.Request{Operation: vfs.OperationRead, Handle: opened.Handle, Size: 8})
 	format := supervisor.ClassifyExecutable(headerReply.Data)

@@ -4993,120 +4993,90 @@ static int smp_test(void)
 	_exit(0);
 }
 
-/* credentials prints the Linux process credential state the identity-session
- * gate greps against the admitted account: uid/euid/gid/egid, the
- * supplementary groups, the auxv identity fields, HOME/USER/LOGNAME, the
- * umask, and the setuid/setgid rules (self succeeds, another ID fails EPERM;
- * a short getgroups buffer reports the count without writing, and a bad
- * pointer fails EFAULT). */
-static int credentials(void)
-{
-	gid_t groups[64];
-	int count = getgroups(64, groups), size = getgroups(0, NULL);
-	mode_t mask = (mode_t)syscall(SYS_umask, 0);
-	const char *home = getenv("HOME"), *user = getenv("USER"), *name = getenv("LOGNAME");
-	int ok = 1;
+struct credential_case {
+	const char *name, *home;
+	uid_t uid;
+	gid_t gid, groups[2];
+	int count;
+};
 
-	syscall(SYS_umask, mask);
-	printf("uid=%lu euid=%lu gid=%lu egid=%lu\n", (unsigned long)getuid(), (unsigned long)geteuid(),
-	       (unsigned long)getgid(), (unsigned long)getegid());
-	if (count < 0) {
-		printf("groups=error errno=%d\n", errno);
-		ok = 0;
-	} else {
-		int i;
-		printf("groups=%d", count);
-		for (i = 0; i < count; i++)
-			printf(" %lu", (unsigned long)groups[i]);
-		printf("\n");
+static const struct credential_case credential_cases[] = {
+	{"alice", "/home/alice", 70000, 80000, {80002}, 1},
+	{"alice", "/home/alice", 70000, 80000, {80001, 80002}, 2},
+	{"bob", "/home/bob", 70001, 80001, {0}, 0},
+	{"user", "/home/user", 1000, 1000, {0}, 0},
+};
+
+static int credential_state(const struct credential_case *want, mode_t mask)
+{
+	gid_t groups[2];
+	long observed = syscall(SYS_umask, mask);
+	const char *home = getenv("HOME"), *user = getenv("USER"), *name = getenv("LOGNAME");
+	return observed == mask && getuid() == want->uid && geteuid() == want->uid &&
+	       getgid() == want->gid && getegid() == want->gid &&
+	       getauxval(AT_UID) == want->uid && getauxval(AT_EUID) == want->uid &&
+	       getauxval(AT_GID) == want->gid && getauxval(AT_EGID) == want->gid &&
+	       getauxval(AT_SECURE) == 0 && home && user && name &&
+	       !strcmp(home, want->home) && !strcmp(user, want->name) && !strcmp(name, want->name) &&
+	       getgroups(0, NULL) == want->count && getgroups(2, groups) == want->count &&
+	       !memcmp(groups, want->groups, (size_t)want->count * sizeof(gid_t));
+}
+
+static void *credential_thread(void *argument)
+{
+	return credential_state(argument, 0027) ? argument : NULL;
+}
+
+static int credentials(char *profile, int exec_child)
+{
+	int index = profile[0] - '0';
+	if (index < 0 || index >= (int)(sizeof(credential_cases) / sizeof(credential_cases[0])) || profile[1])
+		return 1;
+	const struct credential_case *want = &credential_cases[index];
+	if (exec_child)
+		return report("credentials exec", credential_state(want, 0027));
+	if (!credential_state(want, 0022) || syscall(SYS_umask, 0027) != 0022)
+		return report("credentials initial", 0);
+	gid_t sentinel = (gid_t)-1;
+	gid_t *bad = (gid_t *)-1;
+	int ok = fails(getgroups(-1, &sentinel), EINVAL) && sentinel == (gid_t)-1 &&
+	         getgroups(0, bad) == want->count;
+	if (want->count == 0)
+		ok = ok && getgroups(1, &sentinel) == 0 && sentinel == (gid_t)-1 && getgroups(1, bad) == 0;
+	if (want->count == 1)
+		ok = ok && getgroups(1, &sentinel) == 1 && sentinel == want->groups[0] && fails(getgroups(1, bad), EFAULT);
+	if (want->count == 2)
+		ok = ok && fails(getgroups(1, &sentinel), EINVAL) && sentinel == (gid_t)-1 &&
+		     fails(getgroups(1, bad), EINVAL) && fails(getgroups(2, bad), EFAULT);
+	ok = ok && setuid(want->uid) == 0 && setgid(want->gid) == 0 &&
+	     fails(setuid(want->uid + 1), EPERM) && fails(setgid(want->gid + 1), EPERM) &&
+	     fails(setuid(0), EPERM) && fails(setgid(0), EPERM) &&
+	     fails(syscall(SYS_setresuid, -1, 0, -1), ENOSYS) &&
+	     fails(syscall(SYS_setresgid, -1, 0, -1), ENOSYS) && credential_state(want, 0027);
+	if (!ok)
+		return report("credentials syscall", 0);
+	pid_t child = fork();
+	if (child == 0) {
+		char *args[] = {IMAGE, "credentials-exec", profile, NULL};
+		if (credential_state(want, 0027))
+			execv(IMAGE, args);
+		_exit(1);
 	}
-	printf("aux uid=%lu euid=%lu gid=%lu egid=%lu secure=%lu\n", (unsigned long)getauxval(AT_UID),
-	       (unsigned long)getauxval(AT_EUID), (unsigned long)getauxval(AT_GID),
-	       (unsigned long)getauxval(AT_EGID), (unsigned long)getauxval(AT_SECURE));
-	if (getauxval(AT_UID) != getuid() || getauxval(AT_EUID) != geteuid() ||
-	    getauxval(AT_GID) != getgid() || getauxval(AT_EGID) != getegid() || getauxval(AT_SECURE) != 0)
-		ok = 0, printf("aux=identity-mismatch\n");
-	else
-		printf("aux=ok\n");
-	printf("home=%s user=%s logname=%s\n", home ? home : "(unset)", user ? user : "(unset)", name ? name : "(unset)");
-	if (home && user && name && !strcmp(user, name))
-		printf("env=ok\n");
-	else
-		ok = 0, printf("env=fail\n");
-	printf("umask=%04o\n", (unsigned)mask);
-	/* A forked child inherits the credentials and the umask; it fails only
-	 * when one of them differs from the parent's. */
-	{
-		uid_t uid = getuid();
-		gid_t gid = getgid();
-		pid_t child = fork();
-		if (child == 0) {
-			mode_t child_mask = (mode_t)syscall(SYS_umask, 0);
-			syscall(SYS_umask, child_mask);
-			_exit(getuid() == uid && getgid() == gid && child_mask == mask ? 0 : 1);
-		} else if (child > 0) {
-			int status = 0;
-			if (waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0)
-				printf("fork-cred=ok\n");
-			else
-				ok = 0, printf("fork-cred=fail\n");
-		} else
-			ok = 0, printf("fork-cred=fail\n");
-	}
-	if (getuid() != geteuid() || getgid() != getegid())
-		ok = 0;
-	printf("self-setuid=%s\n", setuid(getuid()) == 0 ? "ok" : "fail");
-	printf("self-setgid=%s\n", setgid(getgid()) == 0 ? "ok" : "fail");
-	if (setuid(getuid()) != 0 || setgid(getgid()) != 0)
-		ok = 0;
-	if (!fails(setuid((uid_t)((unsigned long)getuid() + 1)), EPERM))
-		ok = 0;
-	printf("other-setuid=eperm\n");
-	if (!fails(setgid((gid_t)((unsigned long)getgid() + 1)), EPERM))
-		ok = 0;
-	printf("other-setgid=eperm\n");
-	if (size < 0 || size != count)
-		ok = 0, printf("getgroups-count=fail size=%d count=%d\n", size, count);
-	else
-		printf("getgroups-count=ok\n");
-	if (count == 0) {
-		/* No supplementary groups: an undersized query returns the empty
-		 * set and never faults on a pointer (there is nothing to copy). */
-		gid_t none = (gid_t)-1;
-		errno = 0;
-		int empty = getgroups(1, &none);
-		if (empty == 0 && none == (gid_t)-1)
-			printf("getgroups-zero=ok\n");
-		else
-			ok = 0, printf("getgroups-zero=fail empty=%d errno=%d\n", empty, errno);
-	} else if (count == 1) {
-		/* One group: a size-1 buffer holds it; a bad pointer still faults. */
-		gid_t one = (gid_t)-1;
-		if (getgroups(1, &one) == 1 && one == groups[0])
-			printf("getgroups-one=ok\n");
-		else
-			ok = 0, printf("getgroups-one=fail\n");
-		errno = 0;
-		if (getgroups(1, (gid_t *)-1) == -1 && errno == EFAULT)
-			printf("getgroups-efault=ok\n");
-		else
-			ok = 0, printf("getgroups-efault=fail errno=%d\n", errno);
-	} else {
-		/* Multiple groups: an undersized nonzero buffer is refused EINVAL
-		 * and left unmodified; a bad pointer faults. */
-		gid_t one = (gid_t)-1;
-		errno = 0;
-		if (getgroups(1, &one) == -1 && errno == EINVAL && one == (gid_t)-1)
-			printf("getgroups-short=ok\n");
-		else
-			ok = 0, printf("getgroups-short=fail errno=%d one=%lu\n", errno, (unsigned long)one);
-		errno = 0;
-		if (getgroups(count, (gid_t *)-1) == -1 && errno == EFAULT)
-			printf("getgroups-efault=ok\n");
-		else
-			ok = 0, printf("getgroups-efault=fail errno=%d\n", errno);
-	}
-	return ok ? 0 : 1;
+	int status = 0;
+	if (child < 0 || waitpid(child, &status, 0) != child || !WIFEXITED(status) || WEXITSTATUS(status) != 0)
+		return report("credentials fork/exec", 0);
+	pthread_t thread;
+	void *returned = NULL;
+	if (pthread_create(&thread, NULL, credential_thread, (void *)want) != 0 ||
+	    pthread_join(thread, &returned) != 0 || returned != want)
+		return report("credentials pthread", 0);
+	return report("credentials", syscall(SYS_umask, 0022) == 0027);
+}
+
+static int same_owner_mode_inode(const struct stat *a, const struct stat *b)
+{
+	return a->st_dev == b->st_dev && a->st_ino == b->st_ino &&
+	       a->st_uid == b->st_uid && a->st_gid == b->st_gid && a->st_mode == b->st_mode;
 }
 
 /* granted exercises the Linux creation calls on the account's granted ext4
@@ -5115,70 +5085,89 @@ static int credentials(void)
 static int granted(const char *base)
 {
 	int failed_line = 0;
-	struct stat entry, sub, link_entry;
-	int fd, dir, ok = chdir(base) == 0;
+	struct stat entry, sub, link_entry, original;
+	int fd, dir, ok = chdir(base) == 0 && syscall(SYS_umask, 0027) == 0022;
 
-	ok = ok && make_directory(AT_FDCWD, "made-linux") == 0 &&
-	     probe_stat("made-linux", &entry) == 0 && S_ISDIR(entry.st_mode);
+	ok = ok && syscall(SYS_mkdir, "made-linux", 0777) == 0 &&
+	     probe_stat("made-linux", &entry) == 0 && entry.st_mode == (S_IFDIR | 0750) &&
+	     entry.st_uid == 70000 && entry.st_gid == 80000;
 	if (!ok && !failed_line)
 		failed_line = __LINE__;
 	dir = open("made-linux", O_RDONLY | O_DIRECTORY);
-	ok = ok && dir >= 0 && (fd = openat(dir, "f", O_CREAT | O_WRONLY | O_CLOEXEC, 0644)) >= 0 &&
+	ok = ok && dir >= 0 && (fd = openat(dir, "f", O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0666)) >= 0 &&
 	     write(fd, "linux", 5) == 5 && close(fd) == 0 &&
-	     probe_stat("made-linux/f", &entry) == 0 && entry.st_mode == (S_IFREG | 0644);
+	     probe_stat("made-linux/f", &original) == 0 && original.st_mode == (S_IFREG | 0640) &&
+	     original.st_uid == 70000 && original.st_gid == 80000;
 	if (!ok && !failed_line)
 		failed_line = __LINE__;
-	/* O_CREAT over an existing file leaves it unchanged; O_EXCL refuses. */
-	ok = ok && (fd = openat(dir, "f", O_CREAT | O_WRONLY, 0644)) >= 0 && close(fd) == 0 &&
-	     fails(openat(dir, "f", O_CREAT | O_EXCL | O_WRONLY, 0644), EEXIST) &&
-	     probe_stat("made-linux/f", &entry) == 0 && entry.st_size == 5;
+	ok = ok && syscall(SYS_mkdirat, dir, "zero-dir", 0000) == 0 &&
+	     probe_stat("made-linux/zero-dir", &entry) == 0 && entry.st_mode == S_IFDIR &&
+	     entry.st_uid == 70000 && entry.st_gid == 80000 &&
+	     (fd = open("made-linux/zero-file", O_CREAT | O_EXCL | O_WRONLY, 0000)) >= 0 && close(fd) == 0 &&
+	     probe_stat("made-linux/zero-file", &entry) == 0 && entry.st_mode == S_IFREG &&
+	     entry.st_uid == 70000 && entry.st_gid == 80000;
 	if (!ok && !failed_line)
 		failed_line = __LINE__;
-	/* O_TRUNC empties the file; the inode owner is unchanged. */
-	ok = ok && (fd = openat(dir, "f", O_WRONLY | O_TRUNC)) >= 0 && close(fd) == 0 &&
-	     probe_stat("made-linux/f", &entry) == 0 && entry.st_size == 0;
+	/* Reopen with a different requested mode; only truncation changes size. */
+	ok = ok && (fd = openat(dir, "f", O_CREAT | O_WRONLY, 0777)) >= 0 && close(fd) == 0 &&
+	     fails(openat(dir, "f", O_CREAT | O_EXCL | O_TRUNC | O_WRONLY, 0777), EEXIST) &&
+	     probe_stat("made-linux/f", &entry) == 0 && entry.st_size == 5 && same_owner_mode_inode(&entry, &original);
 	if (!ok && !failed_line)
 		failed_line = __LINE__;
-	/* symlink, hard link, rename. */
-	ok = ok && symlinkat("f", dir, "link") == 0 && probe_lstat("made-linux/link", &link_entry) == 0 &&
-	     S_ISLNK(link_entry.st_mode) && link("made-linux/f", "made-linux/hard") == 0 &&
-	     probe_stat("made-linux/hard", &entry) == 0 && entry.st_nlink == 2 &&
+	ok = ok && (fd = openat(dir, "f", O_CREAT | O_WRONLY | O_TRUNC, 0000)) >= 0 && close(fd) == 0 &&
+	     probe_stat("made-linux/f", &entry) == 0 && entry.st_size == 0 && same_owner_mode_inode(&entry, &original);
+	if (!ok && !failed_line)
+		failed_line = __LINE__;
+	ok = ok && symlinkat("renamed", dir, "link") == 0 && probe_lstat("made-linux/link", &link_entry) == 0 &&
+	     link_entry.st_mode == (S_IFLNK | 0777) && link_entry.st_uid == 70000 && link_entry.st_gid == 80000 &&
+	     link("made-linux/f", "made-linux/hard") == 0 &&
+	     probe_stat("made-linux/hard", &entry) == 0 && entry.st_nlink == 2 && same_owner_mode_inode(&entry, &original) &&
 	     rename("made-linux/f", "made-linux/renamed") == 0 &&
-	     probe_stat("made-linux/renamed", &entry) == 0 && fails(probe_stat("made-linux/f", &sub), ENOENT) &&
-	     close(dir) == 0;
+	     probe_stat("made-linux/renamed", &entry) == 0 && entry.st_nlink == 2 && same_owner_mode_inode(&entry, &original) &&
+	     fails(probe_stat("made-linux/f", &sub), ENOENT) && close(dir) == 0;
+	ok = syscall(SYS_umask, 0022) == 0027 && ok;
 	if (!ok && !failed_line)
 		failed_line = __LINE__;
-	/* An SGID parent whose group differs from the account's primary GID: the
-	 * parent is created under a supplementary group, then a child directory
-	 * and a file are made inside it while the effective GID is back on the
-	 * primary. The child directory inherits the SGID bit, and both inherit
-	 * the parent's group, proving the inheritance is not the creator's own
-	 * primary GID. */
+	/* An SGID parent prebuilt in the per-run fixture (02775, GID 80002) with a
+	 * group other than the account's primary GID 80000: a child directory, a
+	 * file and a symlink made inside it inherit the parent's group, proving
+	 * the inheritance is not the creator's own primary GID. The precondition
+	 * is required, never skipped, and no credential change is made (M5
+	 * permits only self/no-op setuid/setgid). */
 	{
-		gid_t primary = getgid();
-		gid_t other = (gid_t)-1;
-		gid_t list[64];
-		int n = getgroups(64, list), k;
-		for (k = 0; k < n; k++)
-			if (list[k] != primary) { other = list[k]; break; }
-		if (other != (gid_t)-1) {
-			syscall(SYS_setresgid, (gid_t)-1, other, (gid_t)-1);
-			ok = ok && syscall(SYS_mkdirat, AT_FDCWD, "sg", 02775) == 0;
-			syscall(SYS_setresgid, (gid_t)-1, primary, (gid_t)-1);
-			ok = ok && probe_stat("sg", &entry) == 0 && S_ISDIR(entry.st_mode) &&
-			     entry.st_mode == (S_IFDIR | 02775) && entry.st_gid == other;
-			if (!ok && !failed_line)
-				failed_line = __LINE__;
-			ok = ok && syscall(SYS_mkdirat, AT_FDCWD, "sg/sub", 0755) == 0 &&
-			     probe_stat("sg/sub", &sub) == 0 && S_ISDIR(sub.st_mode) &&
-			     (sub.st_mode & S_ISGID) != 0 && sub.st_gid == other;
-			if (!ok && !failed_line)
-				failed_line = __LINE__;
-			ok = ok && (fd = open("sg/f", O_CREAT | O_WRONLY, 0644)) >= 0 && close(fd) == 0 &&
-			     probe_stat("sg/f", &sub) == 0 && S_ISREG(sub.st_mode) && sub.st_gid == other;
-			if (!ok && !failed_line)
-				failed_line = __LINE__;
-		}
+		const uid_t account = 70000;
+		const gid_t primary = 80000, parent = 80002;
+		/* TinyGo's musl ships no umask wrapper; use the raw syscall. */
+		mode_t previous = (mode_t)syscall(SYS_umask, 0022);
+		ok = ok && getuid() == account && geteuid() == account &&
+		     getgid() == primary && getegid() == primary;
+		if (!ok && !failed_line)
+			failed_line = __LINE__;
+		ok = ok && probe_stat("sg", &entry) == 0 &&
+		     entry.st_mode == (S_IFDIR | 02775) && entry.st_gid == parent;
+		if (!ok && !failed_line)
+			failed_line = __LINE__;
+		/* Child directory: requested 0755 under umask 0022 plus inherited SGID. */
+		ok = ok && syscall(SYS_mkdirat, AT_FDCWD, "sg/sub", 0755) == 0 &&
+		     probe_stat("sg/sub", &sub) == 0 && sub.st_mode == (S_IFDIR | 02755) &&
+		     sub.st_uid == account && sub.st_gid == parent;
+		if (!ok && !failed_line)
+			failed_line = __LINE__;
+		/* File: requested 0644 under umask 0022; group from the parent. */
+		ok = ok && (fd = open("sg/f", O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0644)) >= 0 && close(fd) == 0 &&
+		     probe_stat("sg/f", &sub) == 0 && sub.st_mode == (S_IFREG | 0644) &&
+		     sub.st_uid == account && sub.st_gid == parent;
+		if (!ok && !failed_line)
+			failed_line = __LINE__;
+		/* Symlink: mode 0777 regardless of umask; group from the parent. */
+		ok = ok && symlinkat("f", AT_FDCWD, "sg/link") == 0 &&
+		     probe_lstat("sg/link", &link_entry) == 0 && link_entry.st_mode == (S_IFLNK | 0777) &&
+		     link_entry.st_uid == account && link_entry.st_gid == parent;
+		if (!ok && !failed_line)
+			failed_line = __LINE__;
+		ok = (mode_t)syscall(SYS_umask, previous) == 0022 && ok;
+		if (!ok && !failed_line)
+			failed_line = __LINE__;
 	}
 	if (failed_line)
 		printf("granted failed at line %d\n", failed_line);
@@ -5263,8 +5252,10 @@ int main(int argc, char **argv)
 			return ext4_rw_test(argv[2]);
 		if (!strcmp(argv[1], "ext4-links") && argc >= 4)
 			return ext4_links_test(argv[2], strtoull(argv[3], NULL, 10));
-		if (!strcmp(argv[1], "credentials"))
-			return credentials();
+		if (argc == 3 && !strcmp(argv[1], "credentials"))
+			return credentials(argv[2], 0);
+		if (argc == 3 && !strcmp(argv[1], "credentials-exec"))
+			return credentials(argv[2], 1);
 		if (!strcmp(argv[1], "granted") && argc >= 3)
 			return granted(argv[2]);
 		if (!strcmp(argv[1], "limits"))

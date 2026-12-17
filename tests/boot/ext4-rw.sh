@@ -74,11 +74,30 @@ await_prompt() {
 	done
 }
 
+ready_token=0
 run() {
 	start=$(wc -l <"$log")
-	next=$(($(prompts) + 1))
-	printf '%s\n' "$1" >&3
-	await_prompt "$next"
+	case $1 in
+		*' &')
+			# The caller also waits for this background probe's fresh marker.
+			next=$(($(prompts) + 1))
+			printf '%s\n' "$1" >&3
+			await_prompt "$next"
+			;;
+		*)
+			ready_token=$((ready_token + 1))
+			printf '%s; __boot_ready %s\n' "$1" "$ready_token" >&3
+			elapsed=0
+			while :; do
+				grep -q "$fatal" "$log" && fail 'fatal marker'
+				tail -n "+$((start + 1))" "$log" | tr -d '\r' >"$work/output"
+				grep -qx "SHELL_READY token=$ready_token" "$work/output" && return 0
+				[ "$elapsed" -lt $((command_timeout * 20)) ] || fail "stall waiting for shell acknowledgement $ready_token"
+				sleep 0.05
+				elapsed=$((elapsed + 1))
+			done
+			;;
+	esac
 	tail -n "+$((start + 1))" "$log" | tr -d '\r' >"$work/output"
 }
 
@@ -267,7 +286,9 @@ expect '^after-fault$' 'a write to the replacement'
 # Without a sync, the service commits a finished write on its own within
 # its commit interval of one second; five seconds leave room for a slow
 # host before the instance is killed.
-run 'echo timed > /mnt/cfg/timed.txt'
+write_marker /mnt/cfg/timed.txt timed
+# Readback proves the write reached the live volume, not that it is durable.
+# Leave the automatic commit as the only durability path before the fault.
 sleep 5
 injected=$(grep -c 'VOLUME_FAULT_INJECTED' "$log" || true)
 run 'fault volume'

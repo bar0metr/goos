@@ -30,7 +30,8 @@ func (identity SessionIdentity) Valid() bool {
 	if identity.AccountID == 0 {
 		return identity.UID == 0 && identity.PrimaryGID == 0 && identity.Epoch == [16]byte{}
 	}
-	return identity.UID != 0 && identity.PrimaryGID != 0 && identity.Epoch != [16]byte{}
+	return identity.UID != 0 && identity.UID != ^uint32(0) &&
+		identity.PrimaryGID != 0 && identity.PrimaryGID != ^uint32(0) && identity.Epoch != [16]byte{}
 }
 
 // ownerIdentity keeps a session's identity. Its zero value is an identity-free
