@@ -282,7 +282,6 @@ CA-0280	goos/userspace/cmd/init	remoteCommands	process	owned	none
 CA-0281	goos/userspace/cmd/init	remoteControl	process	owned	none
 CA-0282	goos/userspace/cmd/init	remoteCountsDeadline	process	owned	none
 CA-0283	goos/userspace/cmd/init	remoteCountsPending	process	owned	none
-CA-0284	goos/userspace/cmd/init	remoteKeyGuard	process	owned	none
 CA-0285	goos/userspace/cmd/init	remoteOwner	process	owned	none
 CA-0286	goos/userspace/cmd/init	remotePolicyScratch	process	owned	none
 CA-0287	goos/userspace/cmd/init	remoteProcess	process	owned	none
@@ -985,7 +984,11 @@ CA-1218	goos/userspace/cmd/init	identityControl	process	owned	none
 CA-1219	goos/userspace/cmd/init	identityProcess	process	owned	none
 CA-1220	goos/userspace/cmd/init	identityScopeInstalled	process	owned	none
 CA-1221	goos/userspace/bin/user	manifest	process	immutable	none
+CA-0176	goos/userspace/bin/migrate	manifest	process	immutable	none
 CA-1222	goos/userspace/bin/group	manifest	process	immutable	none
 CA-1223	goos/userspace/identity	ErrOldFormat	process	immutable	none
 CA-1224	goos/userspace/identityd	ErrExists	process	immutable	none
 CA-1225	goos/userspace/bin/identityprobe	manifest	process	immutable	none
+CA-1226	goos/userspace/cmd/init	identityLookup	process	owned	none
+CA-0177	goos/userspace/cmd/init	remoteAdmissionTokens	process	owned	none
+CA-0178	goos/userspace/cmd/remoted-worker	authenticatedToken	process	owned	none

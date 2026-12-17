@@ -52,6 +52,28 @@ func TestLoadDefaults(t *testing.T) {
 	}
 }
 
+func TestLoadListenerDoesNotRequestLegacyAccountSettings(t *testing.T) {
+	values := defaultValues(t)
+	for _, keyPath := range []config.Value{{}, text("not a path"), values[Prefix+"host-key"]} {
+		values[Prefix+"authorized-keys"] = keyPath
+		values[Prefix+"user"] = text("not a username")
+		values[Prefix+"sftp-root"] = text("/state/invalid")
+		policy, err := LoadListener(func(key string) (config.Value, config.Status) {
+			if key == Prefix+"authorized-keys" || key == Prefix+"user" || key == Prefix+"sftp-root" {
+				t.Fatalf("listener consulted legacy account setting %s", key)
+			}
+			return getter(values)(key)
+		})
+		if err != nil || policy.AuthorizedKeys != "" || policy.HostKey != string(values[Prefix+"host-key"].Bytes()) {
+			t.Fatalf("listener returned %+v, %v", policy, err)
+		}
+	}
+	values[Prefix+"host-key"] = text("/home/user/not-state")
+	if _, err := LoadListener(getter(values)); err == nil {
+		t.Fatal("listener accepted a host key outside persistent state")
+	}
+}
+
 func TestLoadRejectsIncompleteSnapshot(t *testing.T) {
 	for _, item := range defaults() {
 		t.Run(item.name, func(t *testing.T) {

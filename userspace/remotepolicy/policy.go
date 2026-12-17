@@ -104,11 +104,30 @@ func DeclareDefaults(store *config.Store) config.Status {
 type Getter func(key string) (config.Value, config.Status)
 
 func Load(get Getter) (Policy, error) {
+	return load(get, true)
+}
+
+// LoadListener ignores legacy account settings. The worker codec still
+// carries a username and SFTP root, so use its fixed defaults.
+func LoadListener(get Getter) (Policy, error) {
+	return load(get, false)
+}
+
+func load(get Getter, legacy bool) (Policy, error) {
 	if get == nil {
 		return Policy{}, errors.New("remote configuration unavailable")
 	}
 	var values [16]config.Value
 	for index, item := range defaults() {
+		if !legacy {
+			switch item.name {
+			case "authorized-keys":
+				continue
+			case "user", "sftp-root":
+				values[index] = item.value()
+				continue
+			}
+		}
 		value, status := get(Prefix + item.name)
 		if status != config.StatusOK || value.Kind != item.kind || !validValue(value) {
 			return Policy{}, errors.New("invalid remote setting: " + item.name)
@@ -135,8 +154,11 @@ func Load(get Getter) (Policy, error) {
 	if !ValidUser(policy.User) {
 		return Policy{}, errors.New("invalid remote user")
 	}
-	if !ValidPath(policy.AuthorizedKeys) || !ValidPath(policy.HostKey) || !strings.HasPrefix(policy.HostKey, "/state/") || policy.AuthorizedKeys == policy.HostKey ||
-		policy.AuthorizedKeys == policy.HostKey+".pub" || policy.AuthorizedKeys == policy.HostKey+".new" || policy.AuthorizedKeys == policy.HostKey+".pub.new" {
+	if !ValidPath(policy.HostKey) || !strings.HasPrefix(policy.HostKey, "/state/") {
+		return Policy{}, errors.New("invalid remote key paths")
+	}
+	if legacy && (!ValidPath(policy.AuthorizedKeys) || policy.AuthorizedKeys == policy.HostKey ||
+		policy.AuthorizedKeys == policy.HostKey+".pub" || policy.AuthorizedKeys == policy.HostKey+".new" || policy.AuthorizedKeys == policy.HostKey+".pub.new") {
 		return Policy{}, errors.New("invalid remote key paths")
 	}
 	if !ValidSFTPRoot(policy.SFTPRoot) {

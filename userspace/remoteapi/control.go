@@ -7,7 +7,9 @@ import (
 )
 
 const WorkerProtocolID = uint64(0x47574f524b455231) // GWORKER1
-const WorkerVersion = uint16(3)
+// WorkerVersion 4 removed the legacy authorized_keys path from WorkerAuthority
+// (ADR 0234, M5-F03); a version 3 request is rejected.
+const WorkerVersion = uint16(4)
 
 type WorkerOperation uint8
 
@@ -23,9 +25,9 @@ const (
 // The executable, arguments, grants, and worker endpoint are chosen by PID 1.
 // Authority paths must match PID 1's current typed configuration.
 type WorkerRequest struct {
-	Operation                WorkerOperation
-	Worker                   uint64
-	HostPath, AuthorizedKeys []byte
+	Operation WorkerOperation
+	Worker    uint64
+	HostPath  []byte
 }
 type WorkerReply struct {
 	Operation WorkerOperation
@@ -46,13 +48,13 @@ func EncodeWorkerRequest(request *WorkerRequest, attachments []handle.ID, correl
 			return false
 		}
 	case WorkerAuthority:
-		if request.Worker != 0 || !ValidHostPath(request.HostPath) || !ValidAuthorityPath(request.AuthorizedKeys) {
+		if request.Worker != 0 || !ValidHostPath(request.HostPath) {
 			return false
 		}
 	default:
 		return false
 	}
-	if correlation == 0 || len(attachments) != count || request.Operation != WorkerAuthority && (len(request.HostPath) != 0 || len(request.AuthorizedKeys) != 0) {
+	if correlation == 0 || len(attachments) != count || request.Operation != WorkerAuthority && len(request.HostPath) != 0 {
 		return false
 	}
 	for i, id := range attachments {
@@ -65,23 +67,23 @@ func EncodeWorkerRequest(request *WorkerRequest, attachments []handle.ID, correl
 			}
 		}
 	}
-	*out = ipc.Message{ProtocolID: WorkerProtocolID, Version: WorkerVersion, Kind: ipc.KindRequest, Correlation: correlation, PayloadSize: uint16(16 + len(request.HostPath) + len(request.AuthorizedKeys)), HandleCount: uint8(count)}
-	out.Payload[0], out.Payload[1], out.Payload[2] = byte(request.Operation), byte(len(request.HostPath)), byte(len(request.AuthorizedKeys))
+	*out = ipc.Message{ProtocolID: WorkerProtocolID, Version: WorkerVersion, Kind: ipc.KindRequest, Correlation: correlation, PayloadSize: uint16(16 + len(request.HostPath)), HandleCount: uint8(count)}
+	out.Payload[0], out.Payload[1] = byte(request.Operation), byte(len(request.HostPath))
 	binary.LittleEndian.PutUint64(out.Payload[8:16], request.Worker)
 	copy(out.Payload[16:], request.HostPath)
-	copy(out.Payload[16+len(request.HostPath):], request.AuthorizedKeys)
 	copy(out.Handles[:], attachments)
 	return true
 }
 func DecodeWorkerRequest(in *ipc.Message, out *WorkerRequest) bool {
-	if in.ProtocolID != WorkerProtocolID || in.Version != WorkerVersion || in.Kind != ipc.KindRequest || in.Correlation == 0 || in.PayloadSize < 16 || in.PayloadSize > 144 || int(in.HandleCount) > len(in.Handles) || !zero(in.Payload[3:8]) {
+	if in.ProtocolID != WorkerProtocolID || in.Version != WorkerVersion || in.Kind != ipc.KindRequest || in.Correlation == 0 || in.PayloadSize < 16 || in.PayloadSize > 80 || int(in.HandleCount) > len(in.Handles) || !zero(in.Payload[2:8]) {
 		return false
 	}
-	hostSize, keySize := int(in.Payload[1]), int(in.Payload[2])
-	if hostSize > 64 || keySize > 64 || 16+hostSize+keySize != int(in.PayloadSize) {
+	// Byte 2 carried the retired legacy key path length; it must be zero.
+	hostSize := int(in.Payload[1])
+	if hostSize > 64 || 16+hostSize != int(in.PayloadSize) {
 		return false
 	}
-	request := WorkerRequest{Operation: WorkerOperation(in.Payload[0]), Worker: binary.LittleEndian.Uint64(in.Payload[8:16]), HostPath: in.Payload[16 : 16+hostSize], AuthorizedKeys: in.Payload[16+hostSize : in.PayloadSize]}
+	request := WorkerRequest{Operation: WorkerOperation(in.Payload[0]), Worker: binary.LittleEndian.Uint64(in.Payload[8:16]), HostPath: in.Payload[16 : 16+hostSize]}
 	var canonical ipc.Message
 	if !EncodeWorkerRequest(&request, in.Handles[:in.HandleCount], in.Correlation, &canonical) {
 		return false

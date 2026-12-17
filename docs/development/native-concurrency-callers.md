@@ -60,6 +60,7 @@ as Finder traversal, remain valid.
 | `partition` | C selection; I scanning/writing | block and init own Scanner/Reader. Formatting tools own Writer and storage transaction. |
 | `pathpage` | Locked process resource | utility acquires session then page.Hold; it copies Name before Release. Prepare/Abandon require the hold. No callback runs under this lock. |
 | `release` | C | init and sysimage tools own parse/encode targets. |
+| `remoteadmission` | I | PID 1 owns the worker registry, one-use records and cached lookup endpoint. It consumes tokens, revalidates the account and commits admission in its owner loop. An uncertain lookup retires the endpoint before another exchange. |
 | `remoteapi` | C codecs; I fragments | remoted owns KeyRequestBuffer and consumes its borrowed result before Reset/Accept. Endpoint correlation dispatch remains owner work. |
 | `remotepolicy` | C validation; I stores | configd, init and remoted own Files and callbacks. HostStore.Load uses external Lock; KeyUpdate requires its dedicated guard. |
 | `remoteservice` | I | remoted and worker own State, Queue, identities and RelayConn. Receive/Send hook replacement happens before use. RelayConn does not promise concurrent net.Conn cancellation. |

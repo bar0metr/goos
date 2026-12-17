@@ -23,57 +23,46 @@ func contractFunction(t *testing.T, path, name string) *ast.FuncDecl {
 	t.Fatal("missing function", path, name)
 	return nil
 }
-func TestKeyCandidateReadsUseScopedReaderNotControllerUnion(t *testing.T) {
+
+// TestListenerReloadIgnoresLegacyAuthorizedKeys enforces M5-F03: normal
+// listener start/reload takes no legacy key candidate, never reads or parses
+// the legacy authorized_keys file, and prepares the worker policy with the
+// canonical empty key set. The retired key-reload branch must not return.
+func TestListenerReloadIgnoresLegacyAuthorizedKeys(t *testing.T) {
 	fn := contractFunction(t, "../remoted/main.go", "reloadCandidate")
-	reads := 0
-	ast.Inspect(fn.Body, func(node ast.Node) bool {
-		call, ok := node.(*ast.CallExpr)
-		if !ok {
-			return true
-		}
-		selector, ok := call.Fun.(*ast.SelectorExpr)
-		if !ok || selector.Sel.Name != "Read" {
-			return true
-		}
-		receiver, ok := selector.X.(*ast.Ident)
-		if !ok || receiver.Name != "keyReader" {
-			t.Error("candidate read bypassed scoped reader")
-		}
-		reads++
-		return true
-	})
-	if reads != 2 {
-		t.Fatal("candidate capture/precommit ownership checks", reads)
+	if fn.Type.Params != nil && len(fn.Type.Params.List) != 0 {
+		t.Fatal("reloadCandidate still accepts a legacy key candidate")
 	}
-}
-func TestKeyReloadUsesRetainedIdentityWithoutHostFileAccess(t *testing.T) {
-	fn := contractFunction(t, "../remoted/keyadmin.go", "keyReloadHost")
-	retained := false
+	prepared := 0
 	ast.Inspect(fn.Body, func(node ast.Node) bool {
-		call, ok := node.(*ast.CallExpr)
-		if !ok {
-			return true
-		}
-		selector, ok := call.Fun.(*ast.SelectorExpr)
-		if !ok {
-			return true
-		}
-		receiver, ok := selector.X.(*ast.Ident)
-		if !ok {
-			t.Error("unexpected retained identity call")
-			return true
-		}
-		switch receiver.Name + "." + selector.Sel.Name {
-		case "state.RetainedHost":
-			retained = true
-		case "identities.Current", "errors.New":
-		default:
-			t.Error("key reload accessed a non-retained resource", receiver.Name, selector.Sel.Name)
+		switch typed := node.(type) {
+		case *ast.Ident:
+			switch typed.Name {
+			case "keyReader", "expectedRevision", "expectedPath", "keyReloadHost":
+				t.Errorf("listener reload still uses retired key candidate %s", typed.Name)
+			}
+		case *ast.CallExpr:
+			selector, ok := typed.Fun.(*ast.SelectorExpr)
+			if !ok {
+				return true
+			}
+			switch selector.Sel.Name {
+			case "Read", "ParseAuthorizedKeys", "LoadAuthorizedKeys", "ListAuthorizedKeys":
+				t.Errorf("listener reload consumes legacy key data via %s", selector.Sel.Name)
+			case "Prepare":
+				if len(typed.Args) == 3 {
+					if keys, ok := typed.Args[2].(*ast.Ident); ok && keys.Name == "nil" {
+						prepared++
+						return true
+					}
+				}
+				t.Error("worker policy prepared with a non-empty key set")
+			}
 		}
 		return true
 	})
-	if !retained {
-		t.Fatal("retained public identity not used")
+	if prepared != 1 {
+		t.Fatalf("reloadCandidate prepares %d worker policies with the empty key set, want 1", prepared)
 	}
 }
 func TestKeyControlTimeoutCancellationAndLateReplyReconciliation(t *testing.T) {
@@ -89,33 +78,30 @@ func TestKeyControlTimeoutCancellationAndLateReplyReconciliation(t *testing.T) {
 		})
 		return found
 	}
-	rpc := contractFunction(t, "../remoted/keyadmin.go", "keyControlCall")
-	if !calls(rpc, "abandonKeyCall") || !calls(rpc, "queueKeyEnd") || !calls(rpc, "reconcileKeyReply") {
-		t.Fatal("uncertain Begin/End not reconciled")
-	}
 	notice := contractFunction(t, "../remoted/main.go", "notice")
 	worker := contractFunction(t, "../remoted/main.go", "workerCall")
 	if !calls(notice, "reconcileKeyReply") || !calls(worker, "reconcileKeyReply") {
 		t.Fatal("late lease replies lost in shared control receiver")
 	}
+	// M5-F03: the retired KeyBegin grants nothing: no legacy key scope, no
+	// file authority and no lease token.
 	begin := contractFunction(t, "keyadmin.go", "remoteKeyControl")
-	knownToken := false
 	ast.Inspect(begin.Body, func(node ast.Node) bool {
 		call, ok := node.(*ast.CallExpr)
-		if !ok || len(call.Args) == 0 {
+		if !ok {
 			return true
 		}
-		selector, ok := call.Fun.(*ast.SelectorExpr)
-		if !ok || selector.Sel.Name != "begin" {
-			return true
+		name := ""
+		switch function := call.Fun.(type) {
+		case *ast.Ident:
+			name = function.Name
+		case *ast.SelectorExpr:
+			name = function.Sel.Name
 		}
-		argument, ok := call.Args[0].(*ast.SelectorExpr)
-		if ok && argument.Sel.Name == "Correlation" {
-			knownToken = true
+		switch name {
+		case "ensureRemotePolicyScopes", "remoteKeyScopes", "openRemoteKeyAuthority", "openRemoteAuthoritySession", "begin", "owns", "remoteKeyConfig", "remoteConfigPath", "openConfigSession":
+			t.Errorf("retired key control still grants authority via %s", name)
 		}
 		return true
 	})
-	if !knownToken {
-		t.Fatal("Begin token unavailable until reply")
-	}
 }

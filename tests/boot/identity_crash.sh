@@ -245,9 +245,11 @@ forbid_regex crash.no-poweroff 'poweroff' 'no graceful poweroff before the abrup
 pass_group identity-crash-cut
 
 # --- assertions: committed state survives the crash ---
-require_window crash.reboot-status '^available accounts=2 groups=2 keys=1$' 'committed state survived the abrupt kill' "$crash_reboot_log" 'goos> user status; echo crash-status-2' 'crash-status-2'
-require_window crash.reboot-show-alice '^alice 1000 1000 /home/alice yes 1$' 'alice key survived the crash' "$crash_reboot_log" 'goos> user show alice; echo crash-show-alice' 'crash-show-alice'
-require_window crash.reboot-show-bob '^bob 1001 1001 /home/bob yes 0$' 'bob key revocation survived the crash' "$crash_reboot_log" 'goos> user show bob; echo crash-show-bob' 'crash-show-bob'
+# Async service output can redraw the prompt after the command text was
+# written. Anchor on the command itself, not the optional prompt prefix.
+require_window crash.reboot-status '^available accounts=2 groups=2 keys=1$' 'committed state survived the abrupt kill' "$crash_reboot_log" 'user status; echo crash-status-2' 'crash-status-2'
+require_window crash.reboot-show-alice '^alice 1000 1000 /home/alice yes 1$' 'alice key survived the crash' "$crash_reboot_log" 'user show alice; echo crash-show-alice' 'crash-show-alice'
+require_window crash.reboot-show-bob '^bob 1001 1001 /home/bob yes 0$' 'bob key revocation survived the crash' "$crash_reboot_log" 'user show bob; echo crash-show-bob' 'crash-show-bob'
 forbid_regex crash.reboot-not-unavailable '^unavailable$' 'no corrupt store after the crash' "$crash_reboot_log" 'identity-crash-done'
 forbid_regex crash.reboot-not-unprovisioned '^unprovisioned$' 'no unprovisioned store after the crash' "$crash_reboot_log" 'identity-crash-done'
 forbid_regex crash.reboot-no-panic 'PANIC' 'no panic after the crash' "$crash_reboot_log" 'identity-crash-done'

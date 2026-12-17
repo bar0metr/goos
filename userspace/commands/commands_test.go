@@ -109,3 +109,24 @@ func TestNetworkGrantBits(t *testing.T) {
 		t.Fatal("unknown grant bit decoded")
 	}
 }
+
+func TestRemoteGrantAllowlist(t *testing.T) {
+	// Ordinary remote roles are allowed: scoped VFS, the terminal, and the
+	// ordinary networking roles.
+	ordinary := []Grant{GrantVFS, GrantTerminal, GrantNetworkPing, GrantResolve, GrantUDP, GrantTCP, GrantTCPBulk, GrantTCPRing, GrantUDPRing}
+	for _, grant := range ordinary {
+		if RemoteGrantAllowlist&grant == 0 {
+			t.Fatalf("allowlist omits ordinary grant %#x", grant)
+		}
+	}
+	// Administrative, identity, launch, block-check and name-based grants are
+	// denied by default.
+	privileged := GrantBlockCheck | GrantLaunch | GrantNetworkAdmin | GrantResolveAdmin | GrantRemote | GrantHostname | GrantIdentityAdmin | GrantIdentityLookup
+	if RemoteGrantAllowlist&privileged != 0 {
+		t.Fatalf("allowlist includes privileged grant %#x", RemoteGrantAllowlist&privileged)
+	}
+	// Future or unknown bits are denied by default too.
+	if RemoteGrantAllowlist&^knownGrants != 0 {
+		t.Fatalf("allowlist includes unknown bits %#x", RemoteGrantAllowlist&^knownGrants)
+	}
+}

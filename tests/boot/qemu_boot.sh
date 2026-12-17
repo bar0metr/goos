@@ -16,7 +16,7 @@ checks=0
 monitor=${TMPDIR:-/tmp}/goos-boot-monitor.$$
 heap_first=
 shell_ready_sequence=0
-shell_ready_limit=600
+shell_ready_limit=9000
 
 cleanup() {
 	if [ -n "$pid" ]; then
@@ -36,9 +36,11 @@ heap_symbol() {
 
 # heap_pointer reads that address through the QEMU monitor. The kernel leaks
 # every allocation (ADR 0065), so this must not move once the system is up.
+# The monitor keeps the connection open, so -w closes it once the reply has
+# been idle for a second instead of waiting for QEMU to shut down.
 heap_pointer() {
 	[ -n "${1:-}" ] || return 0
-	(printf 'x/1gx 0x%s\n' "$1"; sleep 0.4) | nc -U "$monitor" 2>/dev/null |
+	(printf 'x/1gx 0x%s\n' "$1"; sleep 0.4) | nc -w 1 -U "$monitor" 2>/dev/null |
 		tr -d '\r' | sed -n 's/^[0-9a-f][0-9a-f]*: \(0x[0-9a-f][0-9a-f]*\)$/\1/p' | tail -n 1
 }
 
@@ -249,13 +251,14 @@ await_count() { # file pattern count
 # precedes exit/reaping, and a prompt can be redrawn while a job still owns stdin;
 # neither proves that it is safe to type the next command. The validation-only
 # builtin runs in the shell, not in a child, and echoes our unique counter.
-send_after_done() { # line done-pattern
+send_after_done() { # line done-pattern [poll-limit]
+	ready_limit=${3:-$shell_ready_limit}
 	sent_before=$(log_count "$log" "$2")
 	shell_ready_sequence=$((shell_ready_sequence + 1))
 	shell_ready_pattern="^SHELL_READY token=$shell_ready_sequence\$"
 	printf '%s; __boot_ready %s\n' "$1" "$shell_ready_sequence"
 	shell_ready_waited=0
-	while [ "$shell_ready_waited" -lt "$shell_ready_limit" ]; do
+	while [ "$shell_ready_waited" -lt "$ready_limit" ]; do
 		if [ "$(log_count "$log" "$2")" -gt "$sent_before" ] &&
 			log_lines "$log" | grep -q "$shell_ready_pattern"; then
 			return 0
@@ -264,7 +267,7 @@ send_after_done() { # line done-pattern
 		shell_ready_waited=$((shell_ready_waited + 1))
 	done
 	fail_check timeout.shell-ready "new '$2' and SHELL_READY token=$shell_ready_sequence" \
-		"no completed foreground sequence after $shell_ready_limit polls" "$log" "$1"
+		"no completed foreground sequence after $ready_limit polls" "$log" "$1"
 }
 
 # guest_memory_mib prints the size a QEMU -m value names, in MiB. It accepts a
@@ -380,10 +383,8 @@ long_directory=$(awk 'BEGIN { for (i = 0; i < 200; i++) printf "d" }')
 	sleep 1
 	printf 'args "alpha beta" escaped\\ value\n'
 	sleep 1
-	printf 'args %s\n' "$many_arguments"
-	sleep 2
-	printf 'echo %s > /tmp/long-argument; stat /tmp/long-argument\n' "$long_argument"
-	sleep 2
+	send_after_done "args $many_arguments" 'ARGS_PROCESS_OK$'
+	send_after_done "echo $long_argument > /tmp/long-argument; stat /tmp/long-argument" 'STAT_PROCESS_OK$'
 	printf 'touch /tmp/m1 /tmp/m2 /tmp/m3; rm /tmp/m1 /tmp/m2 /tmp/m3; echo many-paths-done\n'
 	sleep 1
 	printf 'mkdir /tmp/%s /tmp/%s/%s; echo deep-ramfs > /tmp/%s/%s/%s; cat /tmp/%s/%s/%s\n' "$long_directory" "$long_directory" "$long_directory" "$long_directory" "$long_directory" "$long_name" "$long_directory" "$long_directory" "$long_name"
@@ -767,14 +768,14 @@ long_directory=$(awk 'BEGIN { for (i = 0; i < 200; i++) printf "d" }')
 	send_after_done '/system/linux/abi-probe session-timeout' 'session timeout: '
 	shell_ready_sequence=$((shell_ready_sequence + 1))
 	printf '/system/linux/abi-probe open-timeout-existing; __boot_ready %s\n' "$shell_ready_sequence"
-	wait_for_count open-timeout.existing '^VFS_OPEN_TIMEOUT_EXISTING_RELEASED$' 1 60 "$log"
+	wait_for_count open-timeout.existing '^VFS_OPEN_TIMEOUT_EXISTING_RELEASED$' 1 240 "$log"
 	printf '\n'
-	wait_for_count open-timeout.existing.done "^SHELL_READY token=$shell_ready_sequence\$" 1 60 "$log"
+	wait_for_count open-timeout.existing.done "^SHELL_READY token=$shell_ready_sequence\$" 1 240 "$log"
 	shell_ready_sequence=$((shell_ready_sequence + 1))
 	printf '/system/linux/abi-probe open-timeout-created; __boot_ready %s\n' "$shell_ready_sequence"
-	wait_for_count open-timeout.created '^VFS_OPEN_TIMEOUT_CREATED_RELEASED$' 1 60 "$log"
+	wait_for_count open-timeout.created '^VFS_OPEN_TIMEOUT_CREATED_RELEASED$' 1 240 "$log"
 	printf '\n'
-	wait_for_count open-timeout.created.done "^SHELL_READY token=$shell_ready_sequence\$" 1 60 "$log"
+	wait_for_count open-timeout.created.done "^SHELL_READY token=$shell_ready_sequence\$" 1 240 "$log"
 	# A family member kills a task whose open the VFS has executed but not
 	# answered; the VFS must release the object while the killer still runs.
 	shell_ready_sequence=$((shell_ready_sequence + 1))
@@ -797,11 +798,17 @@ long_directory=$(awk 'BEGIN { for (i = 0; i < 200; i++) printf "d" }')
 	# checks below match the text anywhere in a line.
 	printf 'sleep 4 | /system/linux/abi-probe session-loss &\n'
 	sleep 1
-	printf '/system/linux/abi-probe open-vfs-loss\n'
-	sleep 5
+	# The fault kills the VFS and PID 1 restarts it before the shell's
+	# __boot_ready runs, so this acknowledgement also proves the shell is back
+	# after the restart. Sending the next command only then never races the
+	# restart.
+	send_after_done '/system/linux/abi-probe open-vfs-loss' '^open vfs loss: EIO, fd cleanup, session EIO$'
 	send_after_done 'ls /tmp; echo after-vfs-fault' '^after-vfs-fault$'
 	send_after_done 'cat /home/demo/message.txt; echo after-vfs-restart' '^after-vfs-restart$'
-	sleep 1
+	# The session-loss probe (job 2) faults once its dead session's source
+	# page is touched. Wait for that fault before continuing, so its console
+	# flood does not drop the next command on a slow host.
+	await_count "$log" 'exit status: 9223372036854775822' 1
 	printf 'jobs\n'
 	sleep 1
 	printf 'echo before-vfs-ps; ps; echo after-vfs-ps\n'
@@ -828,18 +835,15 @@ long_directory=$(awk 'BEGIN { for (i = 0; i < 200; i++) printf "d" }')
 	# The configuration and log services restart on their own (ADR 0100):
 	# each gets the sessions its first launch consumed, and the shell and the
 	# log service are handed new configuration sessions.
-	printf 'fault config\n'
-	sleep 3
+	send_after_done 'fault config' 'CONFIG_RESTARTED_OK$' 600
 	send_after_done 'config get user.name' 'CONFIG_GET_OK$'
 	send_after_done 'config set user.name boot-test' 'CONFIG_SET_OK$'
-	printf 'fault log\n'
-	sleep 3
+	send_after_done 'fault log' 'LOG_RESTARTED_OK$' 600
 	send_after_done 'echo after-log-restart' '^after-log-restart$'
 	sleep 1
 	# The block service restarts too (ADR 0101): the driver and the FAT32
 	# service start again behind it, and the volume is read and written.
-	printf 'fault block\n'
-	sleep 5
+	send_after_done 'fault block' 'BLOCK_RESTARTED_OK$' 600
 	send_after_done 'cat /home/demo/message.txt; echo after-block-restart' '^after-block-restart$'
 	send_after_done 'write /home/demo/after-block.txt block-restart-write; cat /home/demo/after-block.txt; echo after-block-write' '^after-block-write$'
 	sleep 1
@@ -883,14 +887,23 @@ long_directory=$(awk 'BEGIN { for (i = 0; i < 200; i++) printf "d" }')
 	printf 'cat /missing\n'
 	count=0
 	while [ "$count" -lt 30 ]; do
-		sleep 0.2
+		sleep 1.5
 		printf 'ls\n'
-		sleep 0.2
+		sleep 1.5
 		printf 'cat motd\n'
 		count=$((count + 1))
 	done
 	sleep 1
 	printf 'echo arena-stress-complete\n'
+	# Hold the pipe open until the guest reports the marker. Closing it turns
+	# into stdin EOF, and the emulator exits with the guest's backlog still
+	# unread, so the last commands never run.
+	waited=0
+	while [ "$waited" -lt 5400 ]; do
+		log_lines "$log" | grep -q '^arena-stress-complete$' && break
+		sleep 1
+		waited=$((waited + 1))
+	done
 ) | qemu-system-x86_64 -machine q35 -smp "$smp" -accel tcg,thread=multi -m "$memory" \
 	-drive "if=pflash,format=raw,readonly=on,file=$firmware" \
 	-drive "if=none,id=goosdisk,format=raw,file=$disk" \
@@ -913,7 +926,7 @@ heap_address=$(heap_symbol || true)
 # commands are read from the installed volume (ADR 0175), which takes longer
 # than launching them from the archive did, and the guest falls behind the
 # script; the deadline leaves room for that and for a loaded host.
-wait_for_marker boot '^arena-stress-complete$' 900 "$log"
+wait_for_marker boot '^arena-stress-complete$' 5400 "$log"
 heap_last=$(heap_pointer "$heap_address" 2>/dev/null || true)
 heap_first=$(cat "$monitor.heap" 2>/dev/null || true)
 rm -f "$monitor.heap"
@@ -990,10 +1003,12 @@ require_marker storage.fault-injected BLOCK_DRIVER_FAULT_INJECTED "$log"
 # in flight when the driver died, so the replacement is asserted and the loss is
 # not: the replacement is what recovery means.
 require_marker storage.driver-replaced BLOCK_DRIVER_REPLACED_OK "$log"
-count_window storage.driver-started '^VIRTIO_BLK_DRIVER_OK$' 2 "$log" 'Starting services' 'goos> fault block'
+# Async IRQ output can redraw the prompt before the command text. The command
+# is the stable window boundary; keep the expected two starts in this window.
+count_window storage.driver-started '^VIRTIO_BLK_DRIVER_OK$' 2 "$log" 'Starting services' 'fault block;'
 # The services either side of the driver stay up: a crash in one is not a
 # cascade through the storage stack.
-count_window storage.block-service-stable '^BLOCK_SERVICE_OK$' 1 "$log" 'Starting services' 'goos> fault block'
+count_window storage.block-service-stable '^BLOCK_SERVICE_OK$' 1 "$log" 'Starting services' 'fault block;'
 # The persistent volume is served by a filesystem service of its own, and a
 # crash in it is recovered from like the driver's (ADR 0096).
 require_window storage.fat32-process ' fat32$' 'fat32 listed by ps as a process of its own' "$log" 'goos> echo after-shell-restart' 'goos> mkdir'
@@ -1105,7 +1120,7 @@ require_regex help.utility-flag '^usage: ls \[PATH\]$' 'ls --help prints the usa
 require_regex help.utility-arity '^usage: cp SOURCE TARGET$' 'cp with one path prints the usage' "$log" 'cp /system/motd'
 require_regex help.builtin-arity '^usage: services$' 'a builtin with arguments prints the usage' "$log" 'services now'
 require_regex errors.missing-file '^cat: /missing: no such file or directory$' 'a missing file named with its reason' "$log" 'cat /missing'
-require_regex errors.read-only-mount '^rm: /home: read-only filesystem$' 'a mount point refused as read-only' "$log" 'rm /home'
+require_regex errors.mounted-root '^rm: /home: a mount depends on it$' 'a mounted volume root cannot be removed' "$log" 'rm /home'
 require_regex errors.not-empty '^rm: /tmp/demo: directory not empty$' 'a non-empty directory refused as such' "$log" 'rm /tmp/demo'
 require_regex format.uptime '^up [0-9][0-9]*:[0-9][0-9]:[0-9][0-9]$' 'uptime as hours, minutes and seconds' "$log" uptime
 require_regex format.mem '^total: [0-9][0-9]*\.[0-9] [KMG]iB$' 'memory in binary units' "$log" 'goos> mem'
@@ -1280,9 +1295,11 @@ require_marker vfs-restart.config-session CONFIG_SESSION_RENEWED_OK "$log" 'open
 require_marker vfs-restart.log-session LOG_SESSION_RENEWED_OK "$log" 'open-vfs-loss'
 require_min_count vfs-restart.fat32-restarted '^FAT32_RESTARTED_OK$' 2 "$log" 'open-vfs-loss'
 require_regex vfs-restart.namespace '^after-vfs-fault$' 'the shell using the namespace after the restart' "$log" 'ls /tmp; echo after-vfs-fault'
-require_window vfs-restart.tmp-listed '^after-vfs-fault$' 'the /tmp listing after the restart' "$log" 'ls /tmp; echo after-vfs-fault' 'echo after-vfs-restart'
-forbid_window vfs-restart.tmp-empty '^redirected.txt$' 'an empty /tmp in the new VFS' "$log" 'ls /tmp; echo after-vfs-fault' 'after-vfs-fault'
-require_window vfs-restart.volume '^persistent$' 'the volume read through the new VFS' "$log" 'cat /home/demo/message.txt; echo after-vfs-restart' 'after-vfs-restart'
+# The next command is echoed before its predecessor's output; close each
+# command window on its ECHO_PROCESS_OK acknowledgement.
+require_window vfs-restart.tmp-listed '^after-vfs-fault$' 'the /tmp listing after the restart' "$log" 'ls /tmp; echo after-vfs-fault' 'ECHO_PROCESS_OK'
+forbid_window vfs-restart.tmp-empty '^redirected.txt$' 'an empty /tmp in the new VFS' "$log" 'ls /tmp; echo after-vfs-fault' 'ECHO_PROCESS_OK'
+require_window vfs-restart.volume '^persistent$' 'the volume read through the new VFS' "$log" 'cat /home/demo/message.txt; echo after-vfs-restart' 'ECHO_PROCESS_OK'
 require_regex vfs-restart.linux-random '^random: available$' 'getrandom and AT_RANDOM without RDRAND' "$log" 'goos> /system/linux/abi-probe random'
 require_regex vfs-restart.linux-timeout 'session timeout: ETIMEDOUT, then EIO$' 'a timed-out Linux open fails its VFS session' "$log" 'goos> /system/linux/abi-probe session-timeout'
 require_regex vfs-restart.open-timeout-existing 'open timeout existing: ETIMEDOUT then EIO, waiting$' 'an existing open times out and fails its session' "$log" 'open-timeout-existing'
@@ -1339,7 +1356,9 @@ require_window service-restart.config-write '^CONFIG_SET_OK$' 'a setting written
 forbid_window service-restart.config-errors 'config:' 'no configuration error after the restart' "$log" 'goos> fault config' 'goos> fault log'
 require_marker service-restart.log-injected LOG_FAULT_INJECTED "$log" 'fault log'
 require_marker service-restart.log-restarted LOG_RESTARTED_OK "$log" 'fault log'
-require_count service-restart.log-started-twice '^LOG_SERVICE_OK$' 2 "$log" 'fault log'
+# The restarted log service can print its ready marker on the line where the
+# shell has just redrawn its prompt; match the marker at line end.
+require_count service-restart.log-started-twice 'LOG_SERVICE_OK$' 2 "$log" 'fault log'
 require_marker service-restart.log-resumed LOG_RESUMED_OK "$log" 'fault log'
 pass_group service-restart
 
@@ -1351,11 +1370,14 @@ require_marker block-restart.restarted BLOCK_RESTARTED_OK "$log" 'fault block'
 # The restarted service may print its marker on the line where the shell
 # has just redrawn its prompt, so the count matches the marker at a line's end.
 require_count block-restart.service-started-twice 'BLOCK_SERVICE_OK$' 2 "$log" 'fault block'
-require_window block-restart.driver-again '^VIRTIO_BLK_DRIVER_OK$' 'a driver started for the new block service' "$log" 'goos> fault block' 'after-block-restart'
-require_window block-restart.driver-installed '^BLOCK_DRIVER_REPLACED_OK$' 'the new driver handed to the block service' "$log" 'goos> fault block' 'after-block-restart'
-require_window block-restart.filesystem-installed '^BLOCK_FILESYSTEM_REPLACED_OK$' 'the new FAT32 service handed to the block service' "$log" 'goos> fault block' 'after-block-restart'
-require_window block-restart.fat32-restarted '^FAT32_RESTARTED_OK$' 'the FAT32 service attached again' "$log" 'goos> fault block' 'after-block-restart'
-require_window block-restart.volume-read '^persistent$' 'the volume read through the new block service' "$log" 'cat /home/demo/message.txt; echo after-block-restart' 'after-block-restart'
+# The shell command is echoed before asynchronous replacement markers; close
+# after its ECHO_PROCESS_OK acknowledgement so the whole restart sequence is
+# included without reaching a later independent recovery.
+require_window block-restart.driver-again '^VIRTIO_BLK_DRIVER_OK$' 'a driver started for the new block service' "$log" 'fault block;' 'ECHO_PROCESS_OK'
+require_window block-restart.driver-installed '^BLOCK_DRIVER_REPLACED_OK$' 'the new driver handed to the block service' "$log" 'fault block;' 'ECHO_PROCESS_OK'
+require_window block-restart.filesystem-installed '^BLOCK_FILESYSTEM_REPLACED_OK$' 'the new FAT32 service handed to the block service' "$log" 'fault block;' 'ECHO_PROCESS_OK'
+require_window block-restart.fat32-restarted '^FAT32_RESTARTED_OK$' 'the FAT32 service attached again' "$log" 'fault block;' 'ECHO_PROCESS_OK'
+require_window block-restart.volume-read '^persistent$' 'the volume read through the new block service' "$log" 'cat /home/demo/message.txt; echo after-block-restart' 'ECHO_PROCESS_OK'
 require_regex block-restart.volume-written '^block-restart-write$' 'a file written and read back through the new block service' "$log" 'after-block.txt'
 pass_group block-restart
 

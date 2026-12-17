@@ -11,6 +11,7 @@ import (
 	"goos/internal/validation"
 	"goos/kernel/arch/amd64"
 	linuxcompat "goos/kernel/compat/linux"
+	"goos/kernel/console"
 	"goos/kernel/device"
 	"goos/kernel/diag"
 	"goos/kernel/handle"
@@ -180,6 +181,16 @@ func releaseExitedProcess(event process.ExitEvent) *process.Process {
 	}
 	wakeProcessWaiters(event.Process)
 	if event.Process == 1 {
+		if validation.Enabled {
+			// Record how the boot process ended before PID 1's exit becomes a
+			// panic: the code alone cannot say whether it exited or was ended.
+			port := console.New()
+			port.WriteString("INIT_EXIT code=0x")
+			port.WriteHex(event.Code)
+			port.WriteString(" task=")
+			port.WriteHex(uint64(event.Task))
+			port.WriteString("\n")
+		}
 		initExitObserved = 1
 		initExitCode = event.Code
 		return nil

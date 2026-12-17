@@ -120,6 +120,9 @@ func pollLauncher(job *execJob) {
 	}
 	launch.correlation = message.Correlation
 	command, launched := checkChild(launch, request)
+	if job.session == nil || job.session.principalBound {
+		launched = supervisor.LaunchCapabilityDenied
+	}
 	path := request.Stages[0].Path
 	if launched == supervisor.LaunchOK && execproto.OriginOf(path) == execproto.OriginFile {
 		// The program is read in the main loop, and the request copied and
@@ -152,6 +155,9 @@ func checkChild(launch *launcher, request execproto.Request) ([]byte, supervisor
 
 // startChild launches a checked request on the job's terminal.
 func startChild(job *execJob, request execproto.Request, command []byte) supervisor.LaunchStatus {
+	if job.session == nil || job.session.principalBound {
+		return supervisor.LaunchCapabilityDenied
+	}
 	launch := &job.launcher
 	terminal := supervisor.Endpoint{ID: handle.ID(job.session.output[1]), Type: handle.TypeStream, Shared: true}
 	streams := supervisor.Streams{Input: supervisor.Endpoint{ID: launch.input, Type: handle.TypeStream, Shared: true}, Output: terminal, Error: terminal}
@@ -164,7 +170,7 @@ func startChild(job *execJob, request execproto.Request, command []byte) supervi
 		closeResize(&job.resize)
 		launchingResize, launchingResizeSession = &launch.resize, job.session
 	}
-	_, launch.child, launched = launchApplication(stage.Path, command, request.CWD, stage.Arguments, request.Environment, streams, nil)
+	_, launch.child, launched = launchApplication(job.session, stage.Path, command, request.CWD, stage.Arguments, request.Environment, streams, nil)
 	launchingResize, launchingResizeSession = nil, nil
 	if launched != supervisor.LaunchOK {
 		restoreParentResize(job)

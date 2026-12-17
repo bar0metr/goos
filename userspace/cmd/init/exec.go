@@ -385,7 +385,7 @@ func (nativePipelineRunner) Launch(stage execproto.Stage, cwd []byte, environmen
 	if job := launchingJob; job != nil && job.request.Count == 1 && !job.request.Background && !job.session.execMode && job.linuxTerminal == 0 {
 		launchingLinuxTerminal = job
 	}
-	pid, process, status := launchApplication(stage.Path, command, cwd, stage.Arguments, environment, streams, launch)
+	pid, process, status := launchApplication(launchingJob.session, stage.Path, command, cwd, stage.Arguments, environment, streams, launch)
 	launchingResize, launchingResizeSession, launchingLinuxTerminal = nil, nil, nil
 	return pid, process, status
 }

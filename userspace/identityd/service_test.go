@@ -5,8 +5,11 @@ import (
 	"errors"
 	"testing"
 
+	"goos/kernel/ipc"
 	"goos/userspace/identity"
 	"goos/userspace/identityproto"
+	"goos/userspace/remoteadmission"
+	"goos/userspace/remoteapi"
 )
 
 func request(op identityproto.Opcode) *identityproto.Request {
@@ -432,6 +435,10 @@ func TestAvailabilityEnforcement(t *testing.T) {
 	if authorized, result := unavailable.AuthorizeKey("alice", key(1)); authorized || result != identityproto.ResultUnavailable {
 		t.Fatalf("Unavailable AuthorizeKey = %v,%v want false,ResultUnavailable", authorized, result)
 	}
+	lookup := &identityproto.Request{Opcode: identityproto.LookupAuthorizeAndResolve, Name: []byte("alice"), Key: key(1)}
+	if reply := unavailable.HandleRequest(lookup); reply.Result != identityproto.ResultUnavailable || len(reply.Records) != 0 {
+		t.Fatalf("coherent SSH lookup against corrupt store = %+v, want unavailable with no account", reply)
+	}
 }
 
 func TestErrorMapping(t *testing.T) {
@@ -587,5 +594,216 @@ func TestSnapshotRoundTrip(t *testing.T) {
 	}
 	if !bytes.Equal(data, again) {
 		t.Fatal("snapshot re-encode differs")
+	}
+}
+
+func TestDispatchImportLegacy(t *testing.T) {
+	service := newTestService()
+	if r := service.HandleRequest(request(identityproto.AdminStatus)); r.State != identityproto.StateUnprovisioned {
+		t.Fatalf("state %v, want Unprovisioned", r.State)
+	}
+	mustProvision(t, service)
+	keys := identityproto.EncodeImportKeys([][]byte{key(1), key(2)})
+	importReq := &identityproto.Request{Opcode: identityproto.AdminImportLegacy, Name: []byte("remote-admin"), Home: []byte("/home/user"), Key: keys}
+	if r := service.HandleRequest(importReq); r.Result != identityproto.ResultOK {
+		t.Fatalf("import = %v, want ResultOK", r.Result)
+	}
+	if r := service.HandleRequest(importReq); r.Result != identityproto.ResultExists {
+		t.Fatalf("second import = %v, want ResultExists", r.Result)
+	}
+	accounts, _, keysCount := service.Counts()
+	if accounts != 1 || keysCount != 2 {
+		t.Fatalf("counts accounts=%d keys=%d, want 1 and 2", accounts, keysCount)
+	}
+}
+
+func TestImportLegacyPersistenceFailureDoesNotPublish(t *testing.T) {
+	s := newTestService()
+	mustProvision(t, s)
+	public := key(7)
+	request := &identityproto.Request{Opcode: identityproto.AdminImportLegacy, Name: []byte("alice"), Home: []byte("/home/alice"), Key: identityproto.EncodeImportKeys([][]byte{public})}
+	s.persist.Faults.BeforeReplace = func() error { return errors.New("replacement refused") }
+	if reply := s.HandleRequest(request); reply.Result != identityproto.ResultUnavailable {
+		t.Fatalf("failed import: %+v", reply)
+	}
+	if accounts, groups, keys := s.Counts(); accounts != 0 || groups != 0 || keys != 0 {
+		t.Fatalf("partial import: accounts=%d groups=%d keys=%d", accounts, groups, keys)
+	}
+	if allowed, _ := s.AuthorizeKey("alice", public); allowed {
+		t.Fatal("key authorized before import committed")
+	}
+	s.persist.Faults.BeforeReplace = nil
+	if reply := s.HandleRequest(request); reply.Result != identityproto.ResultOK {
+		t.Fatalf("import after storage recovered: %+v", reply)
+	}
+	if allowed, result := s.AuthorizeKey("alice", public); !allowed || result != identityproto.ResultOK {
+		t.Fatalf("committed key not authorized: %v %v", allowed, result)
+	}
+}
+
+func TestDispatchImportLegacyRejectsBadKeys(t *testing.T) {
+	service := newTestService()
+	mustProvision(t, service)
+	r := service.HandleRequest(&identityproto.Request{Opcode: identityproto.AdminImportLegacy, Name: []byte("remote-admin"), Home: []byte("/home/user"), Key: []byte{3, 0}})
+	if r.Result != identityproto.ResultInvalid {
+		t.Fatalf("malformed keys = %v, want ResultInvalid", r.Result)
+	}
+}
+
+func TestAdmissionRevalidatesCommittedAccount(t *testing.T) {
+	for _, mutation := range []string{"none", "revoked", "disabled", "deleted", "recreated"} {
+		t.Run(mutation, func(t *testing.T) {
+			s := newTestService()
+			mustProvision(t, s)
+			name := []byte("alice")
+			public := key(7)
+			apply := func(req *identityproto.Request) {
+				t.Helper()
+				if result := s.HandleRequest(req).Result; result != identityproto.ResultOK {
+					t.Fatalf("mutation %v: %v", req.Opcode, result)
+				}
+			}
+			add := func() {
+				apply(named(identityproto.AdminAddAccount, "alice"))
+				apply(&identityproto.Request{Opcode: identityproto.AdminSetHome, Name: name, Home: []byte("/home/alice")})
+				apply(&identityproto.Request{Opcode: identityproto.AdminAddKey, Name: name, Key: public})
+			}
+			add()
+			lookup := &identityproto.Request{Opcode: identityproto.LookupAuthorizeAndResolve, Name: name, Key: public}
+			first := s.HandleRequest(lookup)
+			if first.Result != identityproto.ResultOK || len(first.Records) != 1 {
+				t.Fatalf("positive precondition: %+v", first)
+			}
+			original := first.Records[0]
+			switch mutation {
+			case "revoked":
+				fingerprint := identity.Fingerprint(identity.Key(public))
+				apply(&identityproto.Request{Opcode: identityproto.AdminRemoveKey, Name: name, Fingerprint: fingerprint[:]})
+			case "disabled":
+				apply(named(identityproto.AdminSetEnabled, "alice"))
+			case "deleted", "recreated":
+				apply(named(identityproto.AdminDeleteAccount, "alice"))
+				if mutation == "recreated" {
+					add()
+				}
+			}
+			pending := remoteadmission.Record{Valid: true, Token: 1, UserSize: uint8(len(name)), Key: [32]byte(public), Epoch: original.Epoch, Account: original.AccountID}
+			copy(pending.Username[:], name)
+			committed := false
+			_, result, bound := remoteadmission.Admit(&pending, func(epoch [16]byte, account uint64) (remoteadmission.Principal, remoteapi.Result) {
+				current := s.HandleRequest(lookup)
+				if current.Result != identityproto.ResultOK || len(current.Records) != 1 {
+					if mutation == "none" || mutation == "recreated" {
+						t.Fatalf("current account should authorize the key: %+v", current)
+					}
+					return remoteadmission.Principal{}, remoteapi.ResultPermissionDenied
+				}
+				return remoteadmission.Resolve(current.Records[0], epoch, account)
+			}, func() remoteapi.Result {
+				committed = true
+				return remoteapi.ResultOK
+			}, 1, name, [32]byte(public))
+			want := mutation == "none"
+			if bound != want || committed != want || (result == remoteapi.ResultOK) != want || pending != (remoteadmission.Record{}) {
+				t.Fatalf("admission: bound=%v committed=%v result=%v pending=%+v", bound, committed, result, pending)
+			}
+		})
+	}
+}
+
+func TestDispatchLookupAuthorizeAndResolve(t *testing.T) {
+	service := newTestService()
+	mustProvision(t, service)
+	if r := service.HandleRequest(&identityproto.Request{Opcode: identityproto.AdminAddAccount, Name: []byte("alice")}); r.Result != identityproto.ResultOK {
+		t.Fatalf("add = %v", r.Result)
+	}
+	if r := service.HandleRequest(&identityproto.Request{Opcode: identityproto.AdminSetHome, Name: []byte("alice"), Home: []byte("/home/alice")}); r.Result != identityproto.ResultOK {
+		t.Fatalf("set home = %v", r.Result)
+	}
+	if r := service.HandleRequest(&identityproto.Request{Opcode: identityproto.AdminAddKey, Name: []byte("alice"), Key: key(7)}); r.Result != identityproto.ResultOK {
+		t.Fatalf("add key = %v", r.Result)
+	}
+	r := service.HandleRequest(&identityproto.Request{Opcode: identityproto.LookupAuthorizeAndResolve, Name: []byte("alice"), Key: key(7)})
+	if r.Result != identityproto.ResultOK || len(r.Records) != 1 {
+		t.Fatalf("resolve = %v records=%d, want OK and one record", r.Result, len(r.Records))
+	}
+	record := r.Records[0]
+	if record.Kind != identityproto.RecordAccount || record.AccountID == 0 || record.UID == 0 || record.GID == 0 ||
+		len(record.Name) == 0 || len(record.Home) == 0 || record.Epoch == ([16]byte{}) {
+		t.Fatalf("record = %+v", record)
+	}
+	// A wrong key denies and resolves nothing.
+	denied := service.HandleRequest(&identityproto.Request{Opcode: identityproto.LookupAuthorizeAndResolve, Name: []byte("alice"), Key: key(9)})
+	if denied.Result == identityproto.ResultOK || len(denied.Records) != 0 {
+		t.Fatalf("wrong key = %v records=%d, want denial", denied.Result, len(denied.Records))
+	}
+}
+
+// TestWireLookupAuthorizeAndResolveRoundTrip exercises exactly the IPC path a
+// remote admission uses: an encoded request, a decoded request, the dispatch,
+// an encoded reply and a decoded reply. A dispatch-only test cannot catch a
+// codec gap such as a missing record kind for the new opcode.
+func TestWireLookupAuthorizeAndResolveRoundTrip(t *testing.T) {
+	service := newTestService()
+	mustProvision(t, service)
+	for _, step := range []*identityproto.Request{
+		{Opcode: identityproto.AdminAddAccount, Name: []byte("alice")},
+		{Opcode: identityproto.AdminSetHome, Name: []byte("alice"), Home: []byte("/home/alice")},
+		{Opcode: identityproto.AdminAddKey, Name: []byte("alice"), Key: key(7)},
+	} {
+		if r := service.HandleRequest(step); r.Result != identityproto.ResultOK {
+			t.Fatalf("setup %d = %v", step.Opcode, r.Result)
+		}
+	}
+	request := &identityproto.Request{Opcode: identityproto.LookupAuthorizeAndResolve, Name: []byte("alice"), Key: key(7)}
+	var wire ipc.Message
+	if !identityproto.EncodeRequest(request, 9, &wire) {
+		t.Fatal("encode request")
+	}
+	var decoded identityproto.Request
+	correlation, ok := identityproto.DecodeRequest(&wire, &decoded)
+	if !ok || correlation != 9 || decoded.Opcode != identityproto.LookupAuthorizeAndResolve || len(decoded.Key) != identity.KeySize {
+		t.Fatalf("decode request: ok=%v correlation=%d", ok, correlation)
+	}
+	reply := service.HandleRequest(&decoded)
+	if reply.Result != identityproto.ResultOK || len(reply.Records) != 1 {
+		t.Fatalf("dispatch: result=%v records=%d", reply.Result, len(reply.Records))
+	}
+	var replyWire ipc.Message
+	if !identityproto.EncodeReply(&reply, 9, &replyWire) {
+		t.Fatal("encode reply")
+	}
+	var decodedReply identityproto.Reply
+	if !identityproto.DecodeReply(&replyWire, 9, identityproto.LookupAuthorizeAndResolve, &decodedReply) {
+		t.Fatal("decode reply")
+	}
+	if decodedReply.Result != identityproto.ResultOK || len(decodedReply.Records) != 1 {
+		t.Fatalf("decoded reply: result=%v records=%d", decodedReply.Result, len(decodedReply.Records))
+	}
+	record := decodedReply.Records[0]
+	if record.Kind != identityproto.RecordAccount || record.AccountID == 0 || record.UID == 0 || record.GID == 0 ||
+		string(record.Name) != "alice" || string(record.Home) != "/home/alice" || record.Epoch == ([16]byte{}) {
+		t.Fatalf("record = %+v", record)
+	}
+	// A wrong key must deny over the same wire path and carry no record.
+	bad := &identityproto.Request{Opcode: identityproto.LookupAuthorizeAndResolve, Name: []byte("alice"), Key: key(9)}
+	if !identityproto.EncodeRequest(bad, 10, &wire) {
+		t.Fatal("encode bad request")
+	}
+	if _, badOK := identityproto.DecodeRequest(&wire, &decoded); !badOK {
+		t.Fatal("decode bad request")
+	}
+	denied := service.HandleRequest(&decoded)
+	if denied.Result == identityproto.ResultOK || len(denied.Records) != 0 {
+		t.Fatalf("wrong key: result=%v records=%d", denied.Result, len(denied.Records))
+	}
+	if !identityproto.EncodeReply(&denied, 10, &replyWire) {
+		t.Fatal("encode denied reply")
+	}
+	if !identityproto.DecodeReply(&replyWire, 10, identityproto.LookupAuthorizeAndResolve, &decodedReply) {
+		t.Fatal("decode denied reply")
+	}
+	if decodedReply.Result == identityproto.ResultOK || len(decodedReply.Records) != 0 {
+		t.Fatalf("decoded wrong key: result=%v records=%d", decodedReply.Result, len(decodedReply.Records))
 	}
 }

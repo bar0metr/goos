@@ -122,6 +122,10 @@ func (s *Store) validate() error {
 			if s.accounts[i].NameString() == s.accounts[j].NameString() {
 				return ErrInvalid
 			}
+			a, b := s.accounts[i].HomePath(), s.accounts[j].HomePath()
+			if a != "" && b != "" && homeOverlaps(a, b) {
+				return ErrInvalid
+			}
 		}
 	}
 	for i := range s.groups {

@@ -23,7 +23,7 @@ func TestDegradedStatusRecoveryAndRollback(t *testing.T) {
 	}
 	state.Reject("rejected replacement")
 	text = string(state.Status(0, 0))
-	if strings.Contains(text, "reason=") || !strings.Contains(text, "settings=configured") || !strings.Contains(text, "user=user") || state.Current != next {
+	if strings.Contains(text, "reason=") || !strings.Contains(text, "settings=configured") || !strings.Contains(text, "sftp-root=account-home") || strings.Contains(text, " user=") || state.Current != next {
 		t.Fatal(text)
 	}
 }

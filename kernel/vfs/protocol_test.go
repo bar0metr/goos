@@ -124,6 +124,32 @@ func TestAtomicOpenIntentProtocol(t *testing.T) {
 	}
 }
 
+func TestCreationModeFlagProtocol(t *testing.T) {
+	// A caller-set mode round-trips for open, create, and mkdir.
+	for _, op := range []Operation{OperationOpen, OperationCreate, OperationMkdir} {
+		request := Request{Operation: op, Rights: Read | Write, Mode: 0o600, ModeSet: true, Path: []byte("/tmp/x")}
+		if op == OperationOpen {
+			request.OpenFlags = OpenCreate
+		}
+		message, ok := EncodeRequest(request, 7)
+		decoded, valid := DecodeRequest(message)
+		if !ok || !valid || decoded.Mode != 0o600 || !decoded.ModeSet {
+			t.Fatalf("op %v: encoded=%v valid=%v decoded=%+v", op, ok, valid, decoded)
+		}
+	}
+	// A mode without the authoritative flag, a mode on a non-creating
+	// operation, and invalid permission bits are rejected.
+	for _, request := range []Request{
+		{Operation: OperationCreate, Rights: Write, Mode: 0o600, ModeSet: false, Path: []byte("/tmp/x")},
+		{Operation: OperationStat, Rights: Read, Mode: 0o600, ModeSet: true, Path: []byte("/tmp/x")},
+		{Operation: OperationCreate, Rights: Write, Mode: 0o10000, ModeSet: true, Path: []byte("/tmp/x")},
+	} {
+		if _, ok := EncodeRequest(request, 7); ok {
+			t.Fatalf("encoded invalid creation mode %+v", request)
+		}
+	}
+}
+
 func TestLongListedNamesComeAttached(t *testing.T) {
 	message, ok := EncodeRequest(Request{Operation: OperationReadDir, Path: []byte("/tmp"), NameReturn: true}, 2)
 	if !ok {

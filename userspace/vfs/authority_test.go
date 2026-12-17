@@ -4,10 +4,151 @@ import (
 	"fmt"
 	"goos/kernel/ramfs"
 	"goos/kernel/vfs"
+	"goos/userspace/remoteadmission"
 	"testing"
 )
 
 const remoteOwner vfs.Owner = 42
+
+func TestAccountRootsDenyCrossAccountMutations(t *testing.T) {
+	service, _ := protectedRemote(t)
+	dispatchOK(t, service, vfs.Request{Operation: vfs.OperationMkdir, Path: []byte("/state/identity")})
+	writeFile(t, service, "/state/identity/db", "identity fixture")
+	scopeOK(t, service, 2, "/state/identity", true, vfs.Read|vfs.Write)
+	for _, home := range []string{"/home/alice", "/home/bob"} {
+		dispatchOK(t, service, vfs.Request{Operation: vfs.OperationMkdir, Path: []byte(home)})
+	}
+	const ownerA, ownerB vfs.Owner = 71, 72
+	for _, tc := range []struct {
+		owner vfs.Owner
+		home  string
+	}{
+		{ownerA, "/home/alice"}, {ownerB, "/home/bob"},
+	} {
+		authority, ok := vfs.RootedAuthority([]byte(tc.home))
+		if !ok || service.SetAuthority(tc.owner, authority) != vfs.StatusOK ||
+			service.SetIdentity(tc.owner, vfs.SessionIdentity{AccountID: uint64(tc.owner), UID: uint32(tc.owner) + 70000, PrimaryGID: 80000, Epoch: [16]byte{1}}) != vfs.StatusOK {
+			t.Fatalf("install account authority for %s", tc.home)
+		}
+		path := []byte(tc.home + "/file")
+		if reply := service.Dispatch(tc.owner, vfs.Request{Operation: vfs.OperationCreate, Path: path}); reply.Status != vfs.StatusOK {
+			t.Fatalf("account create in %s: %v", tc.home, reply.Status)
+		}
+		opened := service.Dispatch(tc.owner, vfs.Request{Operation: vfs.OperationOpen, Path: path, Rights: vfs.Write})
+		if opened.Status != vfs.StatusOK {
+			t.Fatalf("account open in %s: %v", tc.home, opened.Status)
+		}
+		if n, status := service.WriteFile(tc.owner, opened.Handle, []byte(tc.home)); status != vfs.StatusOK || n != len(tc.home) {
+			t.Fatalf("account write in %s: %d, %v", tc.home, n, status)
+		}
+		if reply := service.Dispatch(tc.owner, vfs.Request{Operation: vfs.OperationClose, Handle: opened.Handle}); reply.Status != vfs.StatusOK {
+			t.Fatalf("account close in %s: %v", tc.home, reply.Status)
+		}
+	}
+	alice, bob := []byte("/home/alice/file"), []byte("/home/bob/file")
+	for _, path := range []string{"/state/identity/db", "/state/security/ssh/host"} {
+		for _, owner := range []vfs.Owner{ownerA, ownerB} {
+			deny(t, service, owner, vfs.Request{Operation: vfs.OperationOpen, Path: []byte(path), Rights: vfs.Read})
+		}
+	}
+	deny(t, service, ownerA,
+		vfs.Request{Operation: vfs.OperationOpen, Path: bob, Rights: vfs.Write, OpenFlags: vfs.OpenTruncate},
+		vfs.Request{Operation: vfs.OperationCreate, Path: []byte("/home/bob/new")},
+		vfs.Request{Operation: vfs.OperationLink, Path: bob, Target: []byte("/home/alice/link")},
+		vfs.Request{Operation: vfs.OperationRename, Path: alice, Target: []byte("/home/bob/moved")},
+		vfs.Request{Operation: vfs.OperationReplace, Path: alice, Target: bob},
+		vfs.Request{Operation: vfs.OperationOpen, Path: []byte("/persist/home/bob/file"), Rights: vfs.Read},
+	)
+	deny(t, service, ownerB, vfs.Request{Operation: vfs.OperationOpen, Path: alice, Rights: vfs.Read})
+	for _, name := range []string{"/home/alice", "/home/bob"} {
+		if text, status := readPath(t, service, name+"/file"); status != vfs.StatusOK || text != name {
+			t.Fatalf("%s changed: %q, %v", name, text, status)
+		}
+	}
+	for _, path := range []string{"/home/bob/new", "/home/alice/link", "/home/bob/moved"} {
+		if reply := statPath(service, testSession, path, 0); reply.Status != vfs.StatusNotFound {
+			t.Fatalf("denied operation left %s: %v", path, reply.Status)
+		}
+	}
+}
+
+func TestAccountRootCannotMoveThroughPersistentAlias(t *testing.T) {
+	service := startedService(t, installedDevice(t))
+	const home = "/home/accounts/alice"
+	dispatchOK(t, service, vfs.Request{Operation: vfs.OperationMkdir, Path: []byte("/home/accounts")})
+	dispatchOK(t, service, vfs.Request{Operation: vfs.OperationMkdir, Path: []byte(home)})
+	authority, ok := vfs.RootedAuthority([]byte(home))
+	if !ok || service.SetAuthority(remoteOwner, authority) != vfs.StatusOK ||
+		service.SetIdentity(remoteOwner, vfs.SessionIdentity{AccountID: 1, UID: 70000, PrimaryGID: 80000, Epoch: [16]byte{1}}) != vfs.StatusOK {
+		t.Fatal("install account authority")
+	}
+	alias := []byte("/persist/home/ACCOUNTS/ALICE")
+	if reply := service.Dispatch(testSession, vfs.Request{Operation: vfs.OperationUnlink, Path: alias}); reply.Status != vfs.StatusBusy {
+		t.Fatalf("unlink empty live root via alias: got %v, want busy", reply.Status)
+	}
+	writeFile(t, service, home+"/marker", "original")
+	if reply := statPath(service, remoteOwner, home+"/marker", 0); reply.Status != vfs.StatusOK {
+		t.Fatalf("account cannot reach its original home: %v", reply.Status)
+	}
+	moved := []byte("/persist/home/moved")
+	rename := vfs.Request{Operation: vfs.OperationRename, Path: alias, Target: moved}
+	if reply := service.Dispatch(testSession, rename); reply.Status != vfs.StatusBusy {
+		t.Fatalf("move live root via alias: got %v, want busy", reply.Status)
+	}
+	ancestor := vfs.Request{Operation: vfs.OperationRename, Path: []byte("/persist/home/ACCOUNTS"), Target: []byte("/persist/home/other-accounts")}
+	if reply := service.Dispatch(testSession, ancestor); reply.Status != vfs.StatusBusy {
+		t.Fatalf("move live root's ancestor via alias: got %v, want busy", reply.Status)
+	}
+	if got, status := readPath(t, service, home+"/marker"); status != vfs.StatusOK || got != "original" {
+		t.Fatalf("live home changed: %q, %v", got, status)
+	}
+	if status := service.namespace.UnmountPath([]byte("/home")); status != vfs.StatusBusy {
+		t.Fatalf("detach live home mount: got %v, want busy", status)
+	}
+	if status := service.namespace.Mount([]byte(home), &service.fs, service.fs.Root()); status != vfs.StatusBusy {
+		t.Fatalf("shadow live home with a mount: got %v, want busy", status)
+	}
+	service.CloseSession(remoteOwner)
+	dispatchOK(t, service, rename)
+	dispatchOK(t, service, vfs.Request{Operation: vfs.OperationMkdir, Path: []byte(home)})
+	writeFile(t, service, home+"/replacement", "new directory")
+	if got, status := readPath(t, service, home+"/replacement"); status != vfs.StatusOK || got != "new directory" {
+		t.Fatalf("root maintenance after close: %q, %v", got, status)
+	}
+}
+
+func TestAccountHomeRejectsFATAliases(t *testing.T) {
+	service := startedService(t, installedDevice(t))
+	const home = "/home/AliceLongHome"
+	dispatchOK(t, service, vfs.Request{Operation: vfs.OperationMkdir, Path: []byte(home)})
+	dispatchOK(t, service, vfs.Request{Operation: vfs.OperationMkdir, Path: []byte(home + "/nested")})
+	call := func(request vfs.Request) (vfs.Reply, bool) { return service.Dispatch(testSession, request), true }
+	canonical := statPath(service, testSession, home, vfs.NoFollow)
+	for _, path := range []string{home, home + "/nested"} {
+		if !remoteadmission.CanonicalHome([]byte(path), call) {
+			t.Fatalf("canonical home rejected: %s (%+v)", path, canonical)
+		}
+	}
+	for _, alias := range []string{"/home/alicelonghome", "/home/ALICEL~1"} {
+		stat := statPath(service, testSession, alias, vfs.NoFollow)
+		if stat.Status != vfs.StatusOK || stat.Node != canonical.Node || stat.MountID != canonical.MountID {
+			t.Fatalf("%s is not an alias of the fixture: %+v", alias, stat)
+		}
+		if remoteadmission.CanonicalHome([]byte(alias), call) || remoteadmission.CanonicalHome([]byte(alias+"/nested"), call) {
+			t.Fatalf("admission accepted alternate spelling %s", alias)
+		}
+	}
+	if status := service.namespace.Mount([]byte(home+"/nested"), &service.persistent, ramfs.NodeID(canonical.Node)); status != vfs.StatusOK {
+		t.Fatalf("mount home alias: %v", status)
+	}
+	mounted := statPath(service, testSession, home+"/nested", vfs.NoFollow)
+	if mounted.Status != vfs.StatusOK || mounted.Kind != ramfs.KindDirectory || mounted.MountID == canonical.MountID {
+		t.Fatalf("mount fixture: %+v", mounted)
+	}
+	if remoteadmission.CanonicalHome([]byte(home+"/nested"), call) {
+		t.Fatal("admission accepted a home reached through a nested mount")
+	}
+}
 
 func scopeOK(t *testing.T, service *Service, slot uint8, path string, subtree bool, denied vfs.Rights) {
 	t.Helper()

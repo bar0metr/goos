@@ -673,6 +673,37 @@ func TestSyncCommitsBatch(t *testing.T) {
 	}
 }
 
+func TestReplayDistinguishesUncommittedFilePayload(t *testing.T) {
+	device := newCrashDevice(crashBase(t))
+	fs := ok(mountScratch(device, testClock()))
+	file := ok(fs.Create(root(t, fs), []byte("timed"), ModeRegular|0o644, 0, 0))
+	if err := fs.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	payload := []byte("timed\n")
+	if n, err := fs.WriteFile(file, 0, payload); err != nil || n != len(payload) {
+		t.Fatalf("write = %d, %v", n, err)
+	}
+	if !fs.Pending() {
+		t.Fatal("finished write did not leave a pending transaction")
+	}
+	checkCut := func(want []byte) {
+		t.Helper()
+		_, reread := recoverAt(t, device.imageAt(len(device.events), rand.New(rand.NewSource(3))))
+		inode := lookupInode(t, reread, root(t, reread), "timed")
+		var buf [32]byte
+		n, err := reread.ReadFile(inode, 0, buf[:])
+		if err != nil || inode.Size != uint64(len(want)) || !bytes.Equal(buf[:n], want) {
+			t.Fatalf("replayed size=%d data=%q err=%v, want %q", inode.Size, buf[:n], err, want)
+		}
+	}
+	checkCut(nil)
+	if err := fs.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	checkCut(payload)
+}
+
 // TestLogWrapsAndRevokes runs enough transactions to wrap the log several
 // times while freeing and reusing metadata blocks, then cuts power at the
 // end and checks the replay.

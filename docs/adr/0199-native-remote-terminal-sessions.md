@@ -38,7 +38,8 @@ bounded ciphertext streams, a public-only immutable policy page, a dedicated
 host-signing endpoint, and its own typed PID 1 control channel. PID 1 creates both
 relay streams and the signer channel pair. It grants the worker its input reader,
 output writer and non-transferable signer endpoint, then returns the opposite
-ends through GWORKER1 version 3. The controller signer endpoint is the third
+ends through GWORKER1 version 4 (version 4 removed the legacy
+authorized-keys path from WorkerAuthority, ADR 0234). The controller signer endpoint is the third
 attachment. IPC moves remove Transfer rights, so PID 1 cannot regrant stream ends
 supplied by the controller. Workers receive no arbitrary
 process-launch interface or host-key filesystem authority.
@@ -79,7 +80,7 @@ through the existing bounded control queue during rekey.
 
 Load all `system.remote.*` values as a candidate. Bracket reads with GCF1
 version 2 scoped revisions to detect concurrent writes, including ABA changes.
-Prepare authorized keys, verified identity, scoped VFS authority, and a new
+Prepare verified identity, scoped VFS authority, and a new
 listener before committing. Reuse an unchanged listener. Existing connections
 retain their policy generation; failed candidates leave the running policy
 and listener intact.
@@ -128,8 +129,8 @@ changing host identity. FAT32 flushes completed mutations before success;
 this does not claim a journal or arbitrary torn-sector atomicity.
 
 PID 1 installs bounded object-aware VFS scopes before exposing shell access.
-Confined remoted sessions get host-state read/write and authorized-key read
-rights. Ordinary shell and job sessions cannot read, move, replace, truncate,
+Confined remoted sessions get host-state read/write rights; after the
+account cutover no authorized-key scope is granted (ADR 0234). Ordinary shell and job sessions cannot read, move, replace, truncate,
 or expose protected identity through mount aliases, renamed ancestors, or
 retained handles. Preserve the installed-system mutation guard. Reject unsafe
 or exhausted scope candidates before reload commit.

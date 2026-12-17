@@ -32,18 +32,18 @@ var (
 // It also returns the admitted SFTP root, empty when SFTP is disabled. The
 // connection keeps this root through later reloads, and the worker's memory of
 // the policy never decides it.
-func copyRemotePolicy(source handle.ID, root *[remoteapi.MaxSFTPRoot]byte) (handle.ID, uint8, uint8, bool) {
+func copyRemotePolicy(source handle.ID, root *[remoteapi.MaxSFTPRoot]byte) (handle.ID, uint64, uint8, uint8, bool) {
 	base, size, status := sys.MemoryMapAnywhere(source, false)
 	if status != kcall.StatusOK {
-		return 0, 0, 0, false
+		return 0, 0, 0, 0, false
 	}
 	defer sys.VMUnmap(base, size)
 	if size != remoteapi.PolicyPageSize {
-		return 0, 0, 0, false
+		return 0, 0, 0, 0, false
 	}
 	memory, status := sys.MemoryCreate(1)
 	if status != kcall.StatusOK {
-		return 0, 0, 0, false
+		return 0, 0, 0, 0, false
 	}
 	target, targetSize, status := sys.MemoryMapAnywhere(memory, true)
 	if status != kcall.StatusOK || targetSize != remoteapi.PolicyPageSize {
@@ -51,7 +51,7 @@ func copyRemotePolicy(source handle.ID, root *[remoteapi.MaxSFTPRoot]byte) (hand
 			sys.VMUnmap(target, targetSize)
 		}
 		closeOpen(memory)
-		return 0, 0, 0, false
+		return 0, 0, 0, 0, false
 	}
 	page := sys.Window(target, targetSize)
 	copy(page, sys.Window(base, size))
@@ -67,31 +67,31 @@ func copyRemotePolicy(source handle.ID, root *[remoteapi.MaxSFTPRoot]byte) (hand
 	sys.VMUnmap(target, targetSize)
 	if !valid {
 		closeOpen(memory)
-		return 0, 0, 0, false
+		return 0, 0, 0, 0, false
 	}
-	return memory, limit, rootSize, true
+	return memory, remotePolicyScratch.Generation, limit, rootSize, true
 }
 
-func remotePaths() (string, string, bool) {
+// remotePaths returns the configured host-key path read within one coherent
+// configuration revision. The legacy authorized-keys setting is not part of
+// the listener's authority after cutover (ADR 0234, M5-F03), so an absent,
+// malformed or stale legacy setting never blocks a valid listener.
+func remotePaths() (string, bool) {
 	settings, ok := openConfigSession("system.remote.", configproto.Read)
 	if !ok {
-		return "", "", false
+		return "", false
 	}
 	defer closeOpen(settings)
 	before, ok := remoteConfigRevision(settings)
 	if !ok {
-		return "", "", false
+		return "", false
 	}
 	host, ok := remoteConfigPath(settings, "system.remote.host-key")
 	if !ok {
-		return "", "", false
-	}
-	keys, ok := remoteConfigPath(settings, "system.remote.authorized-keys")
-	if !ok {
-		return "", "", false
+		return "", false
 	}
 	after, ok := remoteConfigRevision(settings)
-	return host, keys, ok && before == after && remoteapi.ValidHostPath([]byte(host))
+	return host, ok && before == after && remoteapi.ValidHostPath([]byte(host))
 }
 
 func remoteConfigRevision(settings handle.ID) (uint64, bool) {
@@ -121,6 +121,22 @@ func remoteConfigPath(settings handle.ID, key string) (string, bool) {
 	}
 	value := string(reply.Value.Bytes())
 	return value, remoteapi.ValidAuthorityPath([]byte(value))
+}
+
+// remoteConfigText reads one text-valued remote setting without imposing a
+// path shape, for the legacy user label and SFTP root used by the migration.
+func remoteConfigText(settings handle.ID, key string) (string, bool) {
+	correlation++
+	request, ok := configproto.EncodeRequest(configproto.Request{Operation: configproto.OperationGet, Key: []byte(key)}, correlation)
+	if !ok || !sendMessage(uint64(settings), request) {
+		return "", false
+	}
+	message, status := receive(uint64(settings), vfsSessionDeadline)
+	reply, ok := configproto.DecodeReply(message)
+	if status != ipc.StatusOK || !ok || message.Correlation != correlation || reply.Operation != configproto.OperationGet || reply.Status != configproto.StatusOK || reply.Value.Kind != configproto.KindText {
+		return "", false
+	}
+	return string(reply.Value.Bytes()), true
 }
 
 // Protection is installed even while SSH is disabled. User sessions cannot
@@ -226,8 +242,10 @@ func installRemoteScope(index int) bool {
 	return scope.installed
 }
 
-func ensureRemotePolicyScopes(host, keys string) bool {
-	if !remoteapi.ValidHostPath([]byte(host)) || !remoteapi.ValidAuthorityPath([]byte(keys)) {
+// ensureRemotePolicyScopes installs the listener's host-key scopes. No legacy
+// authorized_keys scope or parent directory is created (ADR 0234, M5-F03).
+func ensureRemotePolicyScopes(host string) bool {
+	if !remoteapi.ValidHostPath([]byte(host)) {
 		return false
 	}
 	files, reason := openRemoteAuthorityExisting()
@@ -235,20 +253,15 @@ func ensureRemotePolicyScopes(host, keys string) bool {
 		return false
 	}
 	defer closeOpen(files)
-	if !ensureRemoteParents(files, host) || !ensureRemoteParents(files, keys) {
+	if !ensureRemoteParents(files, host) {
 		return false
 	}
-	before := remoteScopeCount
 	insideDefault := len(host) > len(remotePrivateDirectory) && host[:len(remotePrivateDirectory)] == remotePrivateDirectory && host[len(remotePrivateDirectory)] == '/'
-	needed := 1
+	var candidates []string
 	if !insideDefault {
-		needed += 4
+		candidates = []string{host, host + ".new", host + ".pub", host + ".pub.new"}
 	}
 	// Account for already installed candidates without allocating duplicate slots.
-	candidates := []string{keys}
-	if !insideDefault {
-		candidates = append(candidates, host, host+".new", host+".pub", host+".pub.new")
-	}
 	missing := 0
 	for _, path := range candidates {
 		found := false
@@ -263,20 +276,14 @@ func ensureRemotePolicyScopes(host, keys string) bool {
 			missing++
 		}
 	}
-	if missing > needed || remoteScopeCount+missing > remoteScopeMax {
+	if remoteScopeCount+missing > remoteScopeMax {
 		return false
 	}
-	if !insideDefault {
-		for _, path := range candidates[1:] {
-			if !rememberRemoteScope(path, false, vfs.Read|vfs.Write) {
-				return false
-			}
+	for _, path := range candidates {
+		if !rememberRemoteScope(path, false, vfs.Read|vfs.Write) {
+			return false
 		}
 	}
-	if !rememberRemoteScope(keys, false, vfs.Write) {
-		return false
-	}
-	_ = before
 	for index := 0; index < remoteScopeCount; index++ {
 		if !installRemoteScope(index) {
 			return false
@@ -305,12 +312,12 @@ func openRemoteConfinedAuthority() (handle.ID, string) {
 }
 
 func remoteAuthority(request *remoteapi.WorkerRequest, requestCorrelation uint64) {
-	host, keys, ok := remotePaths()
+	host, ok := remotePaths()
 	result := remoteapi.ResultPermissionDenied
 	var files, settings handle.ID
-	if ok && equalBytes(request.HostPath, host) && equalBytes(request.AuthorizedKeys, keys) {
+	if ok && equalBytes(request.HostPath, host) {
 		result = remoteapi.ResultUnavailable
-		if ensureRemotePolicyScopes(host, keys) {
+		if ensureRemotePolicyScopes(host) {
 			var reason string
 			files, reason = openRemoteConfinedAuthority()
 			if reason == "" {

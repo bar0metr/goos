@@ -18,6 +18,7 @@ import (
 	"goos/userspace/identityproto"
 	supervisor "goos/userspace/init"
 	syslog "goos/userspace/log"
+	"goos/userspace/remoteadmission"
 )
 
 const (
@@ -32,6 +33,11 @@ const (
 var (
 	// identityControl is PID 1's end of identityd's control channel.
 	identityControl handle.ID
+	// identityLookup is PID 1's persistent lookup session, opened once
+	// identityd is up and reused for key authorization and account lookup
+	// during remote admission. It is closed when identityd restarts so a
+	// fresh session is opened over the new control channel.
+	identityLookup handle.ID
 	// identityProcess is kept so recovery can stop the service.
 	identityProcess handle.ID
 	// identityScopeInstalled records that the identity subtree scope is
@@ -63,6 +69,8 @@ func startIdentity(ticks uint64) {
 func prepareIdentityGrants(spec *supervisor.LaunchSpec) bool {
 	closeOpen(identityControl)
 	identityControl = 0
+	dropIdentityLookup()
+	clearRemoteAdmissions()
 	return renewIdentityGrants(spec)
 }
 
@@ -232,11 +240,9 @@ func openIdentityAdmin() handle.ID {
 }
 
 // openIdentityLookup mirrors openIdentityAdmin but asks identityd for a
-// lookup-only session over the same control channel. A lookup session can run
-// only LookupAuthorizeKey and LookupGetAccount: it cannot provision, reset, or
-// mutate, and no client-supplied field widens it. It is intentionally not wired
-// to production SSH workers yet (M4 FIX §5); the VM gate exercises the actual
-// endpoint.
+// lookup-only session over the same control channel. It cannot provision,
+// reset, or mutate the store. PID 1 uses it for SSH admission; workers do not
+// receive the endpoint.
 func openIdentityLookup() handle.ID {
 	if identityControl == 0 {
 		return 0
@@ -259,4 +265,99 @@ func openIdentityLookup() handle.ID {
 		return 0
 	}
 	return handle.ID(pair[0])
+}
+
+// dropIdentityLookup invalidates PID 1's cached lookup session after a
+// transport failure, timeout or malformed reply. An uncertain exchange is never
+// retried on the same session: a late reply could otherwise be matched to a
+// later request. The next independent operation opens a fresh session.
+func dropIdentityLookup() {
+	if identityLookup != 0 {
+		closeOpen(identityLookup)
+		identityLookup = 0
+	}
+}
+
+// identityLookupExchange sends one lookup request on the persistent session and
+// decodes its reply. Any failure invalidates the session and reports false.
+func identityLookupExchange(request *identityproto.Request) (identityproto.Reply, bool) {
+	correlation++
+	return remoteadmission.Lookup(&identityLookup, openIdentityLookup, closeOpen, sendMessage,
+		func(session uint64) (ipc.Message, ipc.Status) { return receive(session, identityControlDeadline) }, request, correlation)
+}
+
+// identityLookupRecord converts a record-bearing lookup reply into a result.
+// A success that does not carry exactly one record is malformed: it is treated
+// as unavailable and invalidates the session, never as OK with an empty record.
+func identityLookupRecord(decoded identityproto.Reply) (identityproto.Record, identityproto.Result) {
+	if decoded.Result != identityproto.ResultOK {
+		return identityproto.Record{}, decoded.Result
+	}
+	if len(decoded.Records) != 1 {
+		dropIdentityLookup()
+		return identityproto.Record{}, identityproto.ResultUnavailable
+	}
+	return decoded.Records[0], identityproto.ResultOK
+}
+
+// identityAuthorizeKey revalidates username+key against the current committed
+// identity snapshot over the persistent lookup session. It returns the identity
+// result code; only ResultOK is an authorization. Disabled accounts, removed
+// keys, wrong keys, missing accounts and an unavailable store all deny.
+func identityAuthorizeKey(username []byte, key [32]byte) identityproto.Result {
+	decoded, ok := identityLookupExchange(&identityproto.Request{Opcode: identityproto.LookupAuthorizeKey, Name: username, Key: key[:]})
+	if !ok {
+		return identityproto.ResultUnavailable
+	}
+	return decoded.Result
+}
+
+// identityGetAccount fetches the full committed principal for username over the
+// persistent lookup session. It returns the record and the identity result;
+// only ResultOK with exactly one record is a valid principal. An empty or
+// corrupt principal view fails closed.
+// identityAuthorizeAndResolve asks identityd for one coherent answer: the key
+// authorization and the resolved account record from the same committed
+// snapshot. Admission never authorizes one snapshot and resolves another.
+func identityAuthorizeAndResolve(username []byte, key [32]byte) (identityproto.Record, identityproto.Result) {
+	decoded, ok := identityLookupExchange(&identityproto.Request{Opcode: identityproto.LookupAuthorizeAndResolve, Name: username, Key: key[:]})
+	if !ok {
+		return identityproto.Record{}, identityproto.ResultUnavailable
+	}
+	return identityLookupRecord(decoded)
+}
+
+func identityGetAccount(username []byte) (identityproto.Record, identityproto.Result) {
+	decoded, ok := identityLookupExchange(&identityproto.Request{Opcode: identityproto.LookupGetAccount, Name: username})
+	if !ok {
+		return identityproto.Record{}, identityproto.ResultUnavailable
+	}
+	return identityLookupRecord(decoded)
+}
+
+// identityAdminCall opens an administration session, sends one administration
+// request, and returns its decoded reply. Each call opens a fresh session, so a
+// restarted identityd never sees a stale session. A non-OK exchange returns
+// false; the caller treats an uncertain outcome as a failed migration.
+func identityAdminCall(request *identityproto.Request) (identityproto.Reply, bool) {
+	session := openIdentityAdmin()
+	if session == 0 {
+		return identityproto.Reply{}, false
+	}
+	defer closeOpen(session)
+	correlation++
+	var message ipc.Message
+	if !identityproto.EncodeRequest(request, correlation, &message) ||
+		!sendMessage(uint64(session), message) {
+		return identityproto.Reply{}, false
+	}
+	reply, status := receive(uint64(session), identityControlDeadline)
+	if status != ipc.StatusOK {
+		return identityproto.Reply{}, false
+	}
+	var decoded identityproto.Reply
+	if !identityproto.DecodeReply(&reply, correlation, request.Opcode, &decoded) {
+		return identityproto.Reply{}, false
+	}
+	return decoded, true
 }

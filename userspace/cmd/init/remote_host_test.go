@@ -204,3 +204,180 @@ func TestVFSControlsUseSharedOwnership(t *testing.T) {
 		t.Fatal("async executable completion bypasses endpoint ownership")
 	}
 }
+
+// TestAdmissionBindsThroughCoherentLookup enforces §2's admission rule: the
+// principal must be authorized and resolved in one committed snapshot, never by
+// authorizing a key and then fetching a principal by name in a second request.
+func TestAdmissionBindsThroughCoherentLookup(t *testing.T) {
+	file, err := parser.ParseFile(token.NewFileSet(), "remote.go", nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var body *ast.FuncDecl
+	for _, declaration := range file.Decls {
+		function, ok := declaration.(*ast.FuncDecl)
+		if ok && function.Name.Name == "resolveRemotePrincipal" {
+			body = function
+			break
+		}
+	}
+	if body == nil {
+		t.Fatal("resolveRemotePrincipal not found")
+	}
+	var coherent, splitAuthorize, splitResolve int
+	ast.Inspect(body, func(node ast.Node) bool {
+		call, ok := node.(*ast.CallExpr)
+		if !ok {
+			return true
+		}
+		identifier, ok := call.Fun.(*ast.Ident)
+		if !ok {
+			return true
+		}
+		switch identifier.Name {
+		case "identityAuthorizeAndResolve":
+			coherent++
+		case "identityAuthorizeKey":
+			splitAuthorize++
+		case "identityGetAccount":
+			splitResolve++
+		}
+		return true
+	})
+	if coherent != 1 {
+		t.Fatalf("resolveRemotePrincipal makes %d coherent authorize-and-resolve calls, want 1", coherent)
+	}
+	if splitAuthorize != 0 || splitResolve != 0 {
+		t.Fatalf("resolveRemotePrincipal still splits authorization (%d) from resolution (%d)", splitAuthorize, splitResolve)
+	}
+}
+
+// TestAdmissionUsesOneUseToken enforces §2's admission rule at the source
+// level: a handshake probe must issue a bounded one-use token, and the signed
+// authentication must consume it before binding the principal.
+func TestAdmissionUsesOneUseToken(t *testing.T) {
+	file, err := parser.ParseFile(token.NewFileSet(), "remote.go", nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var poll *ast.FuncDecl
+	for _, declaration := range file.Decls {
+		function, ok := declaration.(*ast.FuncDecl)
+		if ok && function.Name.Name == "pollRemoteWorker" {
+			poll = function
+			break
+		}
+	}
+	if poll == nil {
+		t.Fatal("pollRemoteWorker not found")
+	}
+	if admissionCalls(poll, "Probe") != 1 || admissionCalls(poll, "Authenticate") != 1 {
+		t.Fatal("worker dispatcher does not use the admission transition helpers")
+	}
+	// Teardown must clear an outstanding token so a closed connection cannot resume.
+	var closes bool
+	for _, declaration := range file.Decls {
+		function, ok := declaration.(*ast.FuncDecl)
+		if !ok || function.Name.Name != "closeRemoteWorker" {
+			continue
+		}
+		ast.Inspect(function.Body, func(node ast.Node) bool {
+			assignment, ok := node.(*ast.AssignStmt)
+			if ok && len(assignment.Lhs) == 1 {
+				if selector, ok := assignment.Lhs[0].(*ast.SelectorExpr); ok && selector.Sel.Name == "pending" {
+					closes = true
+				}
+			}
+			return true
+		})
+	}
+	if !closes {
+		t.Fatal("closeRemoteWorker does not clear the outstanding admission")
+	}
+}
+
+func admissionSource(t *testing.T, path string) *ast.File {
+	t.Helper()
+	file, err := parser.ParseFile(token.NewFileSet(), path, nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return file
+}
+
+func admissionFunction(t *testing.T, file *ast.File, name string) *ast.FuncDecl {
+	t.Helper()
+	for _, declaration := range file.Decls {
+		if function, ok := declaration.(*ast.FuncDecl); ok && function.Name.Name == name && function.Body != nil {
+			return function
+		}
+	}
+	t.Fatalf("%s not found", name)
+	return nil
+}
+
+// admissionCalls counts calls to name, either bare or as a selector.
+func admissionCalls(node ast.Node, name string) int {
+	count := 0
+	ast.Inspect(node, func(candidate ast.Node) bool {
+		call, ok := candidate.(*ast.CallExpr)
+		if !ok {
+			return true
+		}
+		switch function := call.Fun.(type) {
+		case *ast.Ident:
+			if function.Name == name {
+				count++
+			}
+		case *ast.SelectorExpr:
+			if function.Sel.Name == name {
+				count++
+			}
+		}
+		return true
+	})
+	return count
+}
+
+// TestIdentityReplacementClearsAdmissions enforces F02: replacing identityd
+// (relaunch or recovery) drops the cached lookup session and every outstanding
+// unbound admission record, while bound workers keep their principal (§6.4).
+func TestIdentityReplacementClearsAdmissions(t *testing.T) {
+	prepare := admissionFunction(t, admissionSource(t, "identity.go"), "prepareIdentityGrants")
+	if admissionCalls(prepare, "dropIdentityLookup") != 1 || admissionCalls(prepare, "clearRemoteAdmissions") != 1 {
+		t.Fatal("identityd relaunch does not drop the lookup session and pending admissions")
+	}
+	recovered := false
+	for _, declaration := range admissionSource(t, "system.go").Decls {
+		function, ok := declaration.(*ast.FuncDecl)
+		if ok && function.Body != nil && admissionCalls(function, "stopNetwork") > 0 && admissionCalls(function, "clearRemoteAdmissions") > 0 {
+			recovered = true
+		}
+	}
+	if !recovered {
+		t.Fatal("recovery teardown does not clear pending admissions")
+	}
+	clear := admissionFunction(t, admissionSource(t, "remote.go"), "clearRemoteAdmissions")
+	var checksBound, clearsPending, resetsCounter bool
+	ast.Inspect(clear.Body, func(node ast.Node) bool {
+		switch typed := node.(type) {
+		case *ast.UnaryExpr:
+			if selector, ok := typed.X.(*ast.SelectorExpr); ok && typed.Op == token.NOT && selector.Sel.Name == "principalBound" {
+				checksBound = true
+			}
+		case *ast.AssignStmt:
+			for _, target := range typed.Lhs {
+				if selector, ok := target.(*ast.SelectorExpr); ok && selector.Sel.Name == "pending" {
+					clearsPending = true
+				}
+				if identifier, ok := target.(*ast.Ident); ok && identifier.Name == "remoteAdmissionTokens" {
+					resetsCounter = true
+				}
+			}
+		}
+		return true
+	})
+	if !checksBound || !clearsPending || resetsCounter {
+		t.Fatalf("clearRemoteAdmissions: checksBound=%v clearsPending=%v resetsCounter=%v", checksBound, clearsPending, resetsCounter)
+	}
+}
