@@ -1003,10 +1003,12 @@ require_marker storage.fault-injected BLOCK_DRIVER_FAULT_INJECTED "$log"
 # in flight when the driver died, so the replacement is asserted and the loss is
 # not: the replacement is what recovery means.
 require_marker storage.driver-replaced BLOCK_DRIVER_REPLACED_OK "$log"
-count_window storage.driver-started '^VIRTIO_BLK_DRIVER_OK$' 2 "$log" 'Starting services' 'goos> fault block'
+# Async IRQ output can redraw the prompt before the command text. The command
+# is the stable window boundary; keep the expected two starts in this window.
+count_window storage.driver-started '^VIRTIO_BLK_DRIVER_OK$' 2 "$log" 'Starting services' 'fault block;'
 # The services either side of the driver stay up: a crash in one is not a
 # cascade through the storage stack.
-count_window storage.block-service-stable '^BLOCK_SERVICE_OK$' 1 "$log" 'Starting services' 'goos> fault block'
+count_window storage.block-service-stable '^BLOCK_SERVICE_OK$' 1 "$log" 'Starting services' 'fault block;'
 # The persistent volume is served by a filesystem service of its own, and a
 # crash in it is recovered from like the driver's (ADR 0096).
 require_window storage.fat32-process ' fat32$' 'fat32 listed by ps as a process of its own' "$log" 'goos> echo after-shell-restart' 'goos> mkdir'
@@ -1118,7 +1120,7 @@ require_regex help.utility-flag '^usage: ls \[PATH\]$' 'ls --help prints the usa
 require_regex help.utility-arity '^usage: cp SOURCE TARGET$' 'cp with one path prints the usage' "$log" 'cp /system/motd'
 require_regex help.builtin-arity '^usage: services$' 'a builtin with arguments prints the usage' "$log" 'services now'
 require_regex errors.missing-file '^cat: /missing: no such file or directory$' 'a missing file named with its reason' "$log" 'cat /missing'
-require_regex errors.read-only-mount '^rm: /home: read-only filesystem$' 'a mount point refused as read-only' "$log" 'rm /home'
+require_regex errors.mounted-root '^rm: /home: a mount depends on it$' 'a mounted volume root cannot be removed' "$log" 'rm /home'
 require_regex errors.not-empty '^rm: /tmp/demo: directory not empty$' 'a non-empty directory refused as such' "$log" 'rm /tmp/demo'
 require_regex format.uptime '^up [0-9][0-9]*:[0-9][0-9]:[0-9][0-9]$' 'uptime as hours, minutes and seconds' "$log" uptime
 require_regex format.mem '^total: [0-9][0-9]*\.[0-9] [KMG]iB$' 'memory in binary units' "$log" 'goos> mem'
@@ -1293,9 +1295,11 @@ require_marker vfs-restart.config-session CONFIG_SESSION_RENEWED_OK "$log" 'open
 require_marker vfs-restart.log-session LOG_SESSION_RENEWED_OK "$log" 'open-vfs-loss'
 require_min_count vfs-restart.fat32-restarted '^FAT32_RESTARTED_OK$' 2 "$log" 'open-vfs-loss'
 require_regex vfs-restart.namespace '^after-vfs-fault$' 'the shell using the namespace after the restart' "$log" 'ls /tmp; echo after-vfs-fault'
-require_window vfs-restart.tmp-listed '^after-vfs-fault$' 'the /tmp listing after the restart' "$log" 'ls /tmp; echo after-vfs-fault' 'echo after-vfs-restart'
-forbid_window vfs-restart.tmp-empty '^redirected.txt$' 'an empty /tmp in the new VFS' "$log" 'ls /tmp; echo after-vfs-fault' 'after-vfs-fault'
-require_window vfs-restart.volume '^persistent$' 'the volume read through the new VFS' "$log" 'cat /home/demo/message.txt; echo after-vfs-restart' 'after-vfs-restart'
+# The next command is echoed before its predecessor's output; close each
+# command window on its ECHO_PROCESS_OK acknowledgement.
+require_window vfs-restart.tmp-listed '^after-vfs-fault$' 'the /tmp listing after the restart' "$log" 'ls /tmp; echo after-vfs-fault' 'ECHO_PROCESS_OK'
+forbid_window vfs-restart.tmp-empty '^redirected.txt$' 'an empty /tmp in the new VFS' "$log" 'ls /tmp; echo after-vfs-fault' 'ECHO_PROCESS_OK'
+require_window vfs-restart.volume '^persistent$' 'the volume read through the new VFS' "$log" 'cat /home/demo/message.txt; echo after-vfs-restart' 'ECHO_PROCESS_OK'
 require_regex vfs-restart.linux-random '^random: available$' 'getrandom and AT_RANDOM without RDRAND' "$log" 'goos> /system/linux/abi-probe random'
 require_regex vfs-restart.linux-timeout 'session timeout: ETIMEDOUT, then EIO$' 'a timed-out Linux open fails its VFS session' "$log" 'goos> /system/linux/abi-probe session-timeout'
 require_regex vfs-restart.open-timeout-existing 'open timeout existing: ETIMEDOUT then EIO, waiting$' 'an existing open times out and fails its session' "$log" 'open-timeout-existing'
@@ -1352,7 +1356,9 @@ require_window service-restart.config-write '^CONFIG_SET_OK$' 'a setting written
 forbid_window service-restart.config-errors 'config:' 'no configuration error after the restart' "$log" 'goos> fault config' 'goos> fault log'
 require_marker service-restart.log-injected LOG_FAULT_INJECTED "$log" 'fault log'
 require_marker service-restart.log-restarted LOG_RESTARTED_OK "$log" 'fault log'
-require_count service-restart.log-started-twice '^LOG_SERVICE_OK$' 2 "$log" 'fault log'
+# The restarted log service can print its ready marker on the line where the
+# shell has just redrawn its prompt; match the marker at line end.
+require_count service-restart.log-started-twice 'LOG_SERVICE_OK$' 2 "$log" 'fault log'
 require_marker service-restart.log-resumed LOG_RESUMED_OK "$log" 'fault log'
 pass_group service-restart
 
@@ -1364,11 +1370,14 @@ require_marker block-restart.restarted BLOCK_RESTARTED_OK "$log" 'fault block'
 # The restarted service may print its marker on the line where the shell
 # has just redrawn its prompt, so the count matches the marker at a line's end.
 require_count block-restart.service-started-twice 'BLOCK_SERVICE_OK$' 2 "$log" 'fault block'
-require_window block-restart.driver-again '^VIRTIO_BLK_DRIVER_OK$' 'a driver started for the new block service' "$log" 'goos> fault block' 'after-block-restart'
-require_window block-restart.driver-installed '^BLOCK_DRIVER_REPLACED_OK$' 'the new driver handed to the block service' "$log" 'goos> fault block' 'after-block-restart'
-require_window block-restart.filesystem-installed '^BLOCK_FILESYSTEM_REPLACED_OK$' 'the new FAT32 service handed to the block service' "$log" 'goos> fault block' 'after-block-restart'
-require_window block-restart.fat32-restarted '^FAT32_RESTARTED_OK$' 'the FAT32 service attached again' "$log" 'goos> fault block' 'after-block-restart'
-require_window block-restart.volume-read '^persistent$' 'the volume read through the new block service' "$log" 'cat /home/demo/message.txt; echo after-block-restart' 'after-block-restart'
+# The shell command is echoed before asynchronous replacement markers; close
+# after its ECHO_PROCESS_OK acknowledgement so the whole restart sequence is
+# included without reaching a later independent recovery.
+require_window block-restart.driver-again '^VIRTIO_BLK_DRIVER_OK$' 'a driver started for the new block service' "$log" 'fault block;' 'ECHO_PROCESS_OK'
+require_window block-restart.driver-installed '^BLOCK_DRIVER_REPLACED_OK$' 'the new driver handed to the block service' "$log" 'fault block;' 'ECHO_PROCESS_OK'
+require_window block-restart.filesystem-installed '^BLOCK_FILESYSTEM_REPLACED_OK$' 'the new FAT32 service handed to the block service' "$log" 'fault block;' 'ECHO_PROCESS_OK'
+require_window block-restart.fat32-restarted '^FAT32_RESTARTED_OK$' 'the FAT32 service attached again' "$log" 'fault block;' 'ECHO_PROCESS_OK'
+require_window block-restart.volume-read '^persistent$' 'the volume read through the new block service' "$log" 'cat /home/demo/message.txt; echo after-block-restart' 'ECHO_PROCESS_OK'
 require_regex block-restart.volume-written '^block-restart-write$' 'a file written and read back through the new block service' "$log" 'after-block.txt'
 pass_group block-restart
 

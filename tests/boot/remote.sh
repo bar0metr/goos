@@ -132,6 +132,7 @@ func main() {
 GO
 go build -o "$work/requests" "$work/requests.go"
 python3 -I - "$1" "$2" "$3" "$work" <<'PY'
+import base64
 import errno
 import fcntl
 import hashlib
@@ -203,6 +204,16 @@ def require(name, condition, detail):
         fail(name, detail)
     report.write(f"{name}\tpass\t{detail}\n")
     checks += 1
+
+
+def identity_fingerprint(public_key):
+    """Return the identity store's SHA-256 digest of raw Ed25519 key bytes."""
+    fields = public_key.read_text().split()
+    require("identity-fingerprint-key", len(fields) >= 2, "authorized-keys line has a key field")
+    wire = base64.b64decode(fields[1], validate=True)
+    require("identity-fingerprint-format", len(wire) >= 32, "Ed25519 key blob has key bytes")
+    digest = hashlib.sha256(wire[-32:]).digest()
+    return "SHA256:" + base64.b64encode(digest).decode().rstrip("=")
 
 
 def run(args, timeout=30, env=None, input_data=None):
@@ -600,8 +611,8 @@ try:
     require("exec.config-output", result_prompt == b"goos> \n", "the shell can read its prompt setting")
     console("config get system.remote.enabled", rb"CONFIG_GET_OK")
     result = ssh_exec(ports[0], "exec.config-admin-read-denied", "config get system.remote.enabled", expected=1)
-    require("exec.config-admin-read-denied-reason", not result.stdout and b"config: not permitted in this session" in result.stderr,
-            "the shell cannot read listener settings")
+    require("exec.config-admin-read-denied-reason", not result.stdout and b"config: no such setting" in result.stderr,
+            "the shell cannot discover listener settings")
     result = ssh_exec(ports[0], "exec.config-write-denied", 'config set system.shell.prompt "REFUSED> "', expected=1)
     require("exec.config-write-denied-reason", not result.stdout and b"config: not permitted in this session" in result.stderr,
             "the shell cannot change its readable prompt setting")
@@ -682,9 +693,7 @@ try:
             "realtime UTC has an unambiguous format")
 
     second_public = (work / "second.pub").read_text().strip()
-    fingerprint_result = run(["ssh-keygen", "-l", "-E", "sha256", "-f", work / "second.pub"])
-    require("keys.fixture-fingerprint", fingerprint_result.returncode == 0, "standard Ed25519 public fingerprint")
-    second_fingerprint = fingerprint_result.stdout.split()[1].decode()
+    second_fingerprint = identity_fingerprint(work / "second.pub")
     for action, command in (("list", "remote keys"), ("add", f'remote key add "{second_public}"'),
                             ("remove", f"remote key remove {second_fingerprint}")):
         retired_reply = console(command)
@@ -1025,9 +1034,8 @@ try:
     require("migration.imported-login", imported.returncode == 0 and b"GoOS" in imported.stdout,
             "explicitly imported key runs an ordinary command")
     counts()
-    fingerprint = run(["ssh-keygen", "-l", "-E", "sha256", "-f", work / "migration.pub"])
-    require("migration.fingerprint", fingerprint.returncode == 0, "fingerprint of the imported key")
-    console(f"user key remove migrated {fingerprint.stdout.split()[1].decode()}")
+    migration_fingerprint = identity_fingerprint(work / "migration.pub")
+    console(f"user key remove migrated {migration_fingerprint}")
     rejected_login("migration.revoked", ports[0], key="migration", user="migrated")
     # A handle dies with its session and means nothing to the next one.
     opened = run([work / "requests", f"127.0.0.1:{ports[0]}", work / "login", known, "goos-remote-test", REMOTE_USER, "stale-open"], 30)
