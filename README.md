@@ -191,6 +191,10 @@ Automated examples of expected boot, namespace, storage, Linux ABI, SMP, and
 recovery behavior live in `tests/boot/`. See [building](docs/development/building.md)
 and [testing](docs/development/testing.md) for the full set of targets.
 
+## SAST Tools
+
+[PVS-Studio](https://pvs-studio.com/pvs-studio/?utm_source=website&utm_medium=github&utm_campaign=open_source) - static code analyzer for Enterprise (C, C++, C#, Go, and Java) and Web (JS and TS) development.
+
 ## Documentation
 
 - [Architecture](docs/architecture/)
