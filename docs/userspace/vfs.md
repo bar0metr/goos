@@ -99,7 +99,9 @@ checks match the path form, and a rename does not redirect it.
 existing directory in addition to the ordinary path-only directory open.
 Metadata, stat, truncation, and close through that handle follow the inode,
 not its original name. Linux uses it for directory descriptors; SFTP uses it
-for directory FSETSTAT and FSTAT.
+for directory FSETSTAT and FSTAT. If a directory descriptor cannot be
+installed after `OperationOpen` returned a handle, Linux advances the open
+continuation to cleanup and closes that handle before returning the errno.
 
 The validation build answers one name late: a request for
 `/tmp/.validation-vfs-stall` gets its reply only when the same session sends

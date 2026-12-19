@@ -106,9 +106,14 @@ func (handler *linuxCallHandler) openPath(request linuxcompat.Request, dirfd int
 	}
 	if reply.Status == vfs.StatusOK && reply.Kind == ramfs.KindDirectory {
 		result := handler.installDirectory(state, path, intent, uint64(reply.Handle))
-		handler.vfsFinish()
-		if result.Errno != 0 || result.Action != 0 {
+		if result.Errno != 0 {
+			if !linuxcompat.SyscallContinuations.AdvanceOpenCleanup(handler.task, uint64(reply.Handle), result.Errno) {
+				return linuxErrno(handler.vfsFailed())
+			}
+			pending, _ = linuxcompat.SyscallContinuations.Pending(handler.task)
+			return handler.cleanupOpen(pending)
 		}
+		handler.vfsFinish()
 		return result
 	}
 	if reply.Status != vfs.StatusOK {
@@ -1501,6 +1506,9 @@ func (handler *linuxCallHandler) rename(request linuxcompat.Request, fromDirfd i
 			return linuxErrno(errno)
 		}
 		handler.vfsFinish()
+		if reply.Status == vfs.StatusOK && operation == vfs.OperationRename {
+			linuxcompat.RebaseDirectories(state.FamilyID, source, target)
+		}
 		// The VFS moves a name within one filesystem only: StatusCrossDevice
 		// is EXDEV.
 		return linuxErrno(linuxcompat.MutationErrno(reply.Status))

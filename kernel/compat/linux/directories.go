@@ -87,6 +87,55 @@ func releaseDirectories(familyID uint64) {
 	}
 }
 
+// rebaseDirectoriesHeld keeps retained paths naming the live objects after a
+// directory moves. A descriptor on a descendant follows the same prefix.
+func rebaseDirectoriesHeld(familyID uint64, source, target []byte) {
+	if familyID == 0 || len(source) < 2 || len(target) < 2 || source[0] != '/' || target[0] != '/' {
+		return
+	}
+	var moved [limits.PathMax]byte
+	for index := range directorySlots {
+		slot := &directorySlots[index]
+		if slot.owner != familyID {
+			continue
+		}
+		path := slot.path[:slot.size]
+		if len(path) < len(source) || !bytesEqual(path[:len(source)], source) ||
+			len(path) > len(source) && path[len(source)] != '/' {
+			continue
+		}
+		suffix := path[len(source):]
+		if len(target)+len(suffix) > limits.PathMax {
+			continue
+		}
+		size := copy(moved[:], target)
+		size += copy(moved[size:], suffix)
+		copy(slot.path[:], moved[:size])
+		slot.size = uint16(size)
+	}
+}
+
+func bytesEqual(first, second []byte) bool {
+	if len(first) != len(second) {
+		return false
+	}
+	for index := range first {
+		if first[index] != second[index] {
+			return false
+		}
+	}
+	return true
+}
+
+// RebaseDirectories moves every retained directory path at or below source
+// under target after a successful rename. Other families and near-prefix
+// names such as /ab are unchanged.
+func RebaseDirectories(familyID uint64, source, target []byte) {
+	tablesLock.Lock()
+	rebaseDirectoriesHeld(familyID, source, target)
+	tablesLock.Unlock()
+}
+
 func directory(familyID uint64, reference uint64) (*directorySlot, bool) {
 	index := int(uint32(reference)) - 1
 	if familyID == 0 || index < 0 || index >= len(directorySlots) {

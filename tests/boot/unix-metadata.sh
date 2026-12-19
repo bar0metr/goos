@@ -126,6 +126,11 @@ expect '^exit status: [1-9]' 'protected chown reports failure'
 # across rename, no fake success on FAT, and EPERM ownership without admin.
 run '/system/linux/abi-probe metadata /mnt/w/meta-linux'
 expect '^metadata ok$' 'Linux metadata probe on writable ext4'
+# A failed directory installation closes the handle the VFS already returned.
+# Repeating the bounded failure must leave fresh opens and the mount usable.
+run 'mkdir /mnt/w/meta-cleanup'
+run '/system/linux/abi-probe dir-cleanup /mnt/w/meta-cleanup'
+expect '^dir cleanup: ENFILE released handles, reopened and unmountable$' 'failed directory opens release VFS handles'
 # A FAT32 path has no Unix mode; chmod must be an explicit unsupported error.
 run '/system/linux/abi-probe links'
 expect '^links ok$' 'Linux legacy metadata behavior on RAMFS'

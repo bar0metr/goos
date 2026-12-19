@@ -227,6 +227,61 @@ func TestDirectoryDescriptionRetainsLiveObjectHandle(t *testing.T) {
 	directorySlots = [MaxOpenDirectories]directorySlot{}
 }
 
+func TestDirectoryDescriptionsFollowRenameWithoutAliasing(t *testing.T) {
+	directorySlots = [MaxOpenDirectories]directorySlot{}
+	defer func() { directorySlots = [MaxOpenDirectories]directorySlot{} }()
+	const family, otherFamily = uint64(0x7700), uint64(0x8800)
+	original, ok := RetainDirectory(family, []byte("/work/original"))
+	if !ok {
+		t.Fatal("retain original")
+	}
+	child, ok := RetainDirectory(family, []byte("/work/original/sub"))
+	if !ok {
+		t.Fatal("retain child")
+	}
+	prefix, ok := RetainDirectory(family, []byte("/work/original-two"))
+	if !ok {
+		t.Fatal("retain prefix neighbour")
+	}
+	foreign, ok := RetainDirectory(otherFamily, []byte("/work/original"))
+	if !ok {
+		t.Fatal("retain foreign")
+	}
+	root, ok := RetainDirectory(family, []byte("/"))
+	if !ok {
+		t.Fatal("retain root")
+	}
+	RebaseDirectories(family, []byte("/work/original"), []byte("/archive/moved"))
+	for _, test := range []struct {
+		family    uint64
+		reference uint64
+		want      string
+	}{
+		{family, original, "/archive/moved"},
+		{family, child, "/archive/moved/sub"},
+		{family, prefix, "/work/original-two"},
+		{otherFamily, foreign, "/work/original"},
+		{family, root, "/"},
+	} {
+		path, found := DirectoryPath(test.family, test.reference)
+		if !found || string(path) != test.want {
+			t.Errorf("reference %#x: path %q found=%v, want %q", test.reference, path, found, test.want)
+		}
+	}
+	// Moving the ancestor again follows both retained names, and moving a
+	// descendant changes only that subtree.
+	RebaseDirectories(family, []byte("/archive"), []byte("/final"))
+	RebaseDirectories(family, []byte("/final/moved/sub"), []byte("/final/moved/deep"))
+	path, found := DirectoryPath(family, original)
+	if !found || string(path) != "/final/moved" {
+		t.Fatalf("original after second move: %q found=%v", path, found)
+	}
+	path, found = DirectoryPath(family, child)
+	if !found || string(path) != "/final/moved/deep" {
+		t.Fatalf("child after second move: %q found=%v", path, found)
+	}
+}
+
 func TestInstallDirectoryReleasesReferenceWhenAllocationFails(t *testing.T) {
 	resetCompatibilityProcesses()
 	defer resetCompatibilityProcesses()

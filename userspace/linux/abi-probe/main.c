@@ -1325,19 +1325,42 @@ static int metadata_test(const char *base)
 		failed_line = __LINE__;
 
 	/* A directory descriptor names the original live directory. After rename
-	 * and a replacement at the old path, fchmod and descriptor utimensat
-	 * change only the original object. */
+	 * and a replacement at the old path, descriptor and dirfd-relative
+	 * metadata calls change only the original object. */
 	ok = ok && syscall(SYS_mkdir, "meta-dirfd-old", 0750) == 0 &&
 	     (liveDir = open("meta-dirfd-old", O_RDONLY | O_DIRECTORY)) >= 0 &&
 	     rename("meta-dirfd-old", "meta-dirfd-new") == 0 &&
 	     syscall(SYS_mkdir, "meta-dirfd-old", 0755) == 0 &&
+	     (replacement = open("meta-dirfd-new/child", O_CREAT | O_WRONLY, 0644)) >= 0 &&
+	     close(replacement) == 0 && (replacement = -1) &&
+	     (replacement = open("meta-dirfd-old/child", O_CREAT | O_WRONLY, 0600)) >= 0 &&
+	     close(replacement) == 0 && (replacement = -1) &&
 	     syscall(SYS_fchmod, liveDir, 0701) == 0 &&
 	     syscall(SYS_utimensat, liveDir, NULL, dir_times, 0) == 0 &&
 	     probe_stat("meta-dirfd-new", &after) == 0 && after.st_mode == (S_IFDIR | 0701) &&
 	     after.st_atim.tv_sec == 7000 && after.st_atim.tv_nsec == 9 &&
 	     after.st_mtim.tv_sec == 8000 && after.st_mtim.tv_nsec == 10 &&
 	     probe_stat("meta-dirfd-old", &after) == 0 && after.st_mode == (S_IFDIR | 0755) &&
-	     after.st_mtim.tv_sec != 8000;
+	     after.st_mtim.tv_sec != 8000 &&
+	     syscall(SYS_fchmodat, liveDir, "child", 0640, 0) == 0 &&
+	     syscall(SYS_utimensat, liveDir, "child", exact, 0) == 0 &&
+	     probe_stat("meta-dirfd-new/child", &before) == 0 &&
+	     before.st_mode == (S_IFREG | 0640) && before.st_atim.tv_sec == 1000 &&
+	     before.st_atim.tv_nsec == 123456789 && before.st_mtim.tv_sec == 2000 &&
+	     before.st_mtim.tv_nsec == 987654321 &&
+	     probe_stat("meta-dirfd-old/child", &after) == 0 &&
+	     after.st_mode == (S_IFREG | 0600) && after.st_mtim.tv_sec != 2000;
+	if (!ok && !failed_line)
+		failed_line = __LINE__;
+	if (on_goos()) {
+		ok = ok && fails(syscall(SYS_fchownat, liveDir, "child", 4000000000,
+					 4000000001, 0), EPERM) &&
+		     probe_stat("meta-dirfd-new/child", &after) == 0 &&
+		     after.st_uid == before.st_uid && after.st_gid == before.st_gid &&
+		     after.st_mode == before.st_mode &&
+		     after.st_atim.tv_sec == before.st_atim.tv_sec &&
+		     after.st_mtim.tv_sec == before.st_mtim.tv_sec;
+	}
 	if (!ok && !failed_line)
 		failed_line = __LINE__;
 
@@ -1414,6 +1437,8 @@ static int metadata_test(const char *base)
 	unlink("meta-link");
 	unlink("meta-file");
 	unlink("meta-dir/inside");
+	unlink("meta-dirfd-new/child");
+	unlink("meta-dirfd-old/child");
 	rmdir("meta-dir");
 	rmdir("meta-dirfd-old");
 	rmdir("meta-dirfd-new");
@@ -2044,6 +2069,52 @@ static int late_allocate(void)
 	if (unlink(path) != 0)
 		return 1;
 	puts("late allocate: EMFILE and fd reuse 3 times");
+	return 0;
+}
+
+/* dir-cleanup fills the bounded directory table, then repeats directory
+ * opens that fail after the VFS already returned a live handle. Every failed
+ * open must close that handle; a fresh open and the caller's later unmount
+ * then work instead of meeting an exhausted table or a held mount. */
+static int dir_cleanup(const char *base)
+{
+	int held[32], fd, i;
+	char path[400];
+
+	if (snprintf(path, sizeof path, "%s/after", base) >= (int)sizeof path)
+		return 1;
+	for (i = 0; i < (int)(sizeof held / sizeof held[0]); i++) {
+		held[i] = open(base, O_RDONLY | O_DIRECTORY);
+		if (held[i] < 0) {
+			printf("dir cleanup open %d: errno=%d\n", i, errno);
+			return 1;
+		}
+	}
+	for (i = 0; i < 260; i++) {
+		errno = 0;
+		fd = open(base, O_RDONLY | O_DIRECTORY);
+		if (fd != -1 || errno != ENFILE) {
+			printf("dir cleanup exhausted %d: fd=%d errno=%d\n", i, fd, errno);
+			if (fd >= 0)
+				close(fd);
+			return 1;
+		}
+	}
+	for (i = 0; i < (int)(sizeof held / sizeof held[0]); i++) {
+		if (close(held[i]) != 0)
+			return 1;
+	}
+	fd = open(base, O_RDONLY | O_DIRECTORY);
+	if (fd < 0 || close(fd) != 0) {
+		printf("dir cleanup reopen: fd=%d errno=%d\n", fd, errno);
+		return 1;
+	}
+	fd = open(path, O_CREAT | O_RDWR, 0644);
+	if (fd < 0 || close(fd) != 0 || unlink(path) != 0) {
+		printf("dir cleanup file: fd=%d errno=%d\n", fd, errno);
+		return 1;
+	}
+	puts("dir cleanup: ENFILE released handles, reopened and unmountable");
 	return 0;
 }
 
@@ -5449,6 +5520,8 @@ int main(int argc, char **argv)
 			return session_loss();
 		if (!strcmp(argv[1], "late-allocate"))
 			return late_allocate();
+		if (!strcmp(argv[1], "dir-cleanup") && argc >= 3)
+			return dir_cleanup(argv[2]);
 		if (!strcmp(argv[1], "session-timeout"))
 			return session_timeout();
 		if (!strcmp(argv[1], "open-timeout-existing"))

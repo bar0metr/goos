@@ -110,9 +110,18 @@ A regular file or directory descriptor addresses the live VFS handle across
 rename and replacement. Linux open requests `vfs.OpenDirectoryHandle`; VFS
 returns a handle for an existing directory, retained by the bounded
 32-record directory-description table. `fchmod`, `fchown`, descriptor
-`utimensat`, and `fstat` use that handle, while `*at` calls keep the recorded
-canonical path for relative resolution. Normal close, `dup2`, and
-close-on-exec release the VFS directory handle.
+`utimensat`, and `fstat` use that handle. Relative `fchmodat`, `fchownat`,
+and `utimensat` calls start from the descriptor's recorded canonical path.
+A successful Linux rename rebases that path, and every retained descendant
+path, so the calls keep addressing children of the original directory after
+a replacement takes its old name. Normal close, `dup2`, and close-on-exec
+release the VFS directory handle.
+
+Directory installation can fail after VFS has already returned a live
+handle, when the bounded directory table or descriptor table is full. The
+open handler then advances the existing continuation to `OpenStageCleanup`
+and sends `OperationClose` for that handle before reporting the errno. A
+failed open retains no VFS handle, so later opens and unmounts proceed.
 
 Linux maps a missing metadata-admin right on an ownership request to EPERM.
 Mode and timestamp refusals retain mutation errno mapping: a read-only or
