@@ -235,20 +235,48 @@ type Timestamp struct {
 	Available   bool
 }
 
-// MetadataChange is what a SetMetadata call changes: the modification time,
-// the read-only attribute of a file, or both.
+// MetadataMask names fields changed by a SetMetadata call. A zero mask is an
+// explicit no-op; selected zero values remain distinct from omitted fields.
+type MetadataMask uint16
+
+const (
+	MetadataMode MetadataMask = 1 << iota
+	MetadataUID
+	MetadataGID
+	MetadataAccessed
+	MetadataModified
+	MetadataReadOnly
+	metadataMask = MetadataMode | MetadataUID | MetadataGID | MetadataAccessed | MetadataModified | MetadataReadOnly
+)
+
+// MetadataChange is one whole metadata update. Mode contains only the low
+// twelve permission and special bits; a filesystem always preserves the file
+// type. ReadOnly retains the native attribute operation for backends that
+// implement it.
 type MetadataChange struct {
-	SetModified bool
-	Modified    Timestamp
-	SetReadOnly bool
-	ReadOnly    bool
+	Mask     MetadataMask
+	Mode     uint16
+	UID      uint32
+	GID      uint32
+	Accessed Timestamp
+	Modified Timestamp
+	ReadOnly bool
 }
 
-// Valid reports whether the change asks for something and names a usable
-// time.
+// Valid reports whether the mask and its selected values are canonical.
 func (change MetadataChange) Valid() bool {
-	return (change.SetModified || change.SetReadOnly) &&
-		(!change.SetModified || change.Modified.Available && change.Modified.Valid())
+	return change.Mask&^metadataMask == 0 &&
+		(change.Mask&MetadataMode != 0 || change.Mode == 0) && change.Mode&^ModePermissions == 0 &&
+		(change.Mask&MetadataUID != 0 || change.UID == 0) &&
+		(change.Mask&MetadataGID != 0 || change.GID == 0) &&
+		validChangedTimestamp(change.Mask&MetadataAccessed != 0, change.Accessed) &&
+		validChangedTimestamp(change.Mask&MetadataModified != 0, change.Modified) &&
+		(change.Mask&MetadataReadOnly != 0 || !change.ReadOnly) &&
+		change.Mask&(MetadataMode|MetadataReadOnly) != MetadataMode|MetadataReadOnly
+}
+
+func validChangedTimestamp(selected bool, stamp Timestamp) bool {
+	return selected && stamp.Available && stamp.Valid() || !selected && stamp == (Timestamp{})
 }
 
 func (stamp Timestamp) Valid() bool {

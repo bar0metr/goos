@@ -105,8 +105,10 @@ func (handler *linuxCallHandler) openPath(request linuxcompat.Request, dirfd int
 		return linuxErrno(errno)
 	}
 	if reply.Status == vfs.StatusOK && reply.Kind == ramfs.KindDirectory {
-		result := handler.installDirectory(state, path, intent)
+		result := handler.installDirectory(state, path, intent, uint64(reply.Handle))
 		handler.vfsFinish()
+		if result.Errno != 0 || result.Action != 0 {
+		}
 		return result
 	}
 	if reply.Status != vfs.StatusOK {
@@ -159,8 +161,8 @@ func (handler *linuxCallHandler) cleanupOpen(pending linuxcompat.Pending) linuxc
 	return linuxErrno(linuxabi.Errno(pending.Note))
 }
 
-func (handler *linuxCallHandler) installDirectory(state *linuxcompat.ProcessState, path []byte, intent linuxcompat.OpenIntent) linuxcompat.Result {
-	fd, errno := linuxcompat.InstallDirectory(handler.root, state.FamilyID, path, intent)
+func (handler *linuxCallHandler) installDirectory(state *linuxcompat.ProcessState, path []byte, intent linuxcompat.OpenIntent, object uint64) linuxcompat.Result {
+	fd, errno := linuxcompat.InstallDirectoryObject(handler.root, state.FamilyID, path, intent, object)
 	if errno != 0 {
 		return linuxErrno(errno)
 	}
@@ -182,15 +184,16 @@ func (handler *linuxCallHandler) Close(request linuxcompat.Request) linuxcompat.
 		if errno != 0 || !last {
 			return linuxErrno(errno)
 		}
-		if !handler.releaseDescription(released) {
+		object, closeObject := handler.releaseDescription(released)
+		if !closeObject {
 			return linuxcompat.Result{}
 		}
 		// The description is gone; the note carries its VFS handle to the
 		// retry.
-		if errno := handler.vfsBegin(request, nil, nil, released.Object); errno != 0 {
+		if errno := handler.vfsBegin(request, nil, nil, object); errno != 0 {
 			return linuxErrno(errno)
 		}
-		pending.Note = released.Object
+		pending.Note = object
 	}
 	reply, errno, blocked := handler.vfsExchange(vfs.Request{Operation: vfs.OperationClose, Handle: vfs.Handle(pending.Note)}, attachPaths)
 	if blocked {
@@ -652,11 +655,25 @@ func (handler *linuxCallHandler) Filesystem(request linuxcompat.Request) linuxco
 		return handler.sync(request)
 	case linuxabi.SysFchmodat:
 		return handler.changeMetadata(request, int32(arguments[0]), arguments[1], false)
+	case linuxabi.SysChown:
+		return handler.changeMetadata(request, linuxabi.AtFDCWD, arguments[0], false)
+	case linuxabi.SysFchown:
+		return handler.changeMetadata(request, int32(arguments[0]), 0, true)
+	case linuxabi.SysLchown:
+		return handler.changeMetadata(request, linuxabi.AtFDCWD, arguments[0], false)
+	case linuxabi.SysFchownat:
+		if arguments[4]&^(linuxabi.AtSymlinkNoFollow|linuxabi.AtEmptyPath) != 0 {
+			return linuxErrno(linuxabi.EINVAL)
+		}
+		return handler.changeMetadata(request, int32(arguments[0]), arguments[1], false)
 	case linuxabi.SysUtimensat:
 		if arguments[3]&^(linuxabi.AtSymlinkNoFollow|linuxabi.AtEmptyPath) != 0 {
 			return linuxErrno(linuxabi.EINVAL)
 		}
 		// A null path names dirfd itself, as futimens does.
+		if arguments[1] == 0 && arguments[3] != 0 {
+			return linuxErrno(linuxabi.EINVAL)
+		}
 		return handler.changeMetadata(request, int32(arguments[0]), arguments[1], arguments[1] == 0)
 	}
 	return linuxErrno(linuxabi.ENOSYS)
@@ -930,6 +947,10 @@ func (handler *linuxCallHandler) beginDescriptorStatus(request linuxcompat.Reque
 	case linuxcompat.FDVFSFile:
 		errno = handler.vfsBegin(request, nil, nil, description.Object)
 	case linuxcompat.FDVFSDirectory:
+		if object, found := linuxcompat.DirectoryObject(state.FamilyID, description.Object); found && object != 0 {
+			errno = handler.vfsBegin(request, nil, nil, object)
+			break
+		}
 		path, named := linuxcompat.DirectoryPath(state.FamilyID, description.Object)
 		if !named {
 			return linuxErrno(linuxabi.EBADF), true

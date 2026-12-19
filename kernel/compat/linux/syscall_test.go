@@ -120,6 +120,7 @@ func TestDispatchRoutesImplementedCalls(t *testing.T) {
 		abi.SysMprotect, abi.SysMadvise, abi.SysArchPrctl, abi.SysExit, abi.SysExitGroup,
 		abi.SysPread64, abi.SysPwrite64, abi.SysStatx, abi.SysRtSigaction, abi.SysRtSigprocmask, abi.SysGetrandom, abi.SysExecve,
 		abi.SysFork, abi.SysVfork, abi.SysClone, abi.SysWait4, abi.SysPipe, abi.SysPipe2, abi.SysRtSigreturn, abi.SysRtSigsuspend, abi.SysPause, abi.SysKill, abi.SysTkill, abi.SysTgkill, abi.SysPoll, abi.SysPpoll, abi.SysSelect, abi.SysPselect6,
+		abi.SysChmod, abi.SysFchmod, abi.SysFchmodat, abi.SysChown, abi.SysFchown, abi.SysLchown, abi.SysFchownat, abi.SysUtimensat,
 	} {
 		result := Dispatch(&abi.Frame{Number: uint64(syscall)}, handler)
 		if handler.called != syscall {

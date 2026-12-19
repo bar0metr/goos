@@ -22,9 +22,11 @@ const (
 	// the database epoch, committed revision, and the account's supplementary
 	// group Unix GIDs to the record so lookup can return one coherent committed
 	// principal view (M4 FIX §5). Version 3 adds AdminSetGroupGID, an explicit
-	// Unix GID for a group (ADR 0234). A message of any other version is not
+	// Unix GID for a group (ADR 0234). Version 4 lets a lookup-only session
+	// resolve a group name to its descriptive Unix GID for metadata commands.
+	// A message of any other version is not
 	// this protocol and fails decoding.
-	Version = uint16(3)
+	Version = uint16(4)
 
 	requestHeader = 32
 	replyHeader   = 40
@@ -112,7 +114,8 @@ const (
 	LookupAuthorizeKey
 	LookupGetAccount
 	LookupAuthorizeAndResolve
-	lastOpcode = LookupAuthorizeAndResolve
+	LookupGetGroup
+	lastOpcode = LookupGetGroup
 )
 
 func isControlOpcode(op Opcode) bool { return op == OpAddAdmin || op == OpAddLookup }
@@ -122,7 +125,7 @@ func isControlOpcode(op Opcode) bool { return op == OpAddAdmin || op == OpAddLoo
 // never mutate or provision. This is the single classification the service's
 // session gate and its tests share.
 func IsLookupOpcode(op Opcode) bool {
-	return op == LookupAuthorizeKey || op == LookupGetAccount || op == LookupAuthorizeAndResolve
+	return op == LookupAuthorizeKey || op == LookupGetAccount || op == LookupAuthorizeAndResolve || op == LookupGetGroup
 }
 func isDataOpcode(op Opcode) bool { return op >= AdminStatus && op <= lastOpcode }
 func isListOpcode(op Opcode) bool { return op == AdminListAccounts || op == AdminListGroups }
@@ -166,7 +169,7 @@ func recordKindFor(op Opcode) RecordKind {
 	switch op {
 	case AdminGetAccount, AdminListAccounts, LookupGetAccount, LookupAuthorizeAndResolve:
 		return RecordAccount
-	case AdminGetGroup, AdminListGroups:
+	case AdminGetGroup, AdminListGroups, LookupGetGroup:
 		return RecordGroup
 	}
 	return 0
@@ -405,7 +408,7 @@ func validRequest(r *Request) bool {
 	switch r.Opcode {
 	case AdminStatus, AdminProvision, AdminReset, AdminListAccounts, AdminListGroups:
 		return !r.Enabled && len(r.Name) == 0 && scalar && noData
-	case AdminGetAccount, AdminGetGroup, AdminAddAccount, AdminDeleteAccount, AdminAddGroup, AdminDeleteGroup, LookupGetAccount:
+	case AdminGetAccount, AdminGetGroup, AdminAddAccount, AdminDeleteAccount, AdminAddGroup, AdminDeleteGroup, LookupGetAccount, LookupGetGroup:
 		return !r.Enabled && validName(r.Name) && scalar && noData
 	case AdminSetEnabled:
 		return validName(r.Name) && scalar && noData
@@ -569,7 +572,7 @@ func validReply(r *Reply) bool {
 			return r.Accounts <= identity.MaxAccounts && r.Groups <= identity.MaxGroups && r.Keys <= identity.MaxTotalKeys && len(r.Records) == 0
 		}
 		return counts && len(r.Records) == 0
-	case AdminGetAccount, AdminGetGroup, LookupGetAccount, LookupAuthorizeAndResolve:
+	case AdminGetAccount, AdminGetGroup, LookupGetAccount, LookupAuthorizeAndResolve, LookupGetGroup:
 		if r.Result == ResultOK {
 			return counts && len(r.Records) == 1 && validRecord(&r.Records[0]) && r.Records[0].Kind == recordKindFor(r.Opcode)
 		}

@@ -830,9 +830,9 @@ func (volume *Volume) rename(from *ext4.Inode, source []byte, parent ramfs.NodeI
 	return statusOf(volume.fs.Rename(from, source, to, bytes))
 }
 
-// SetMetadata sets the modification time and maps the read-only attribute
-// onto the write bits: read-only clears all three, writable restores the
-// owner's.
+// SetMetadata applies validated Unix metadata. The retained native read-only
+// attribute maps onto write bits: read-only clears all three, writable restores
+// the owner's.
 func (volume *Volume) SetMetadata(id ramfs.NodeID, change ramfs.MetadataChange) ramfs.Status {
 	if volume.fs == nil {
 		return ramfs.StatusIOError
@@ -848,13 +848,26 @@ func (volume *Volume) SetMetadata(id ramfs.NodeID, change ramfs.MetadataChange) 
 		return status
 	}
 	var attributes ext4.AttributeChange
-	if change.SetModified {
+	if change.Mask&ramfs.MetadataMode != 0 {
+		attributes.SetMode, attributes.Mode = true, change.Mode
+	}
+	if change.Mask&ramfs.MetadataUID != 0 {
+		attributes.SetUID, attributes.UID = true, change.UID
+	}
+	if change.Mask&ramfs.MetadataGID != 0 {
+		attributes.SetGID, attributes.GID = true, change.GID
+	}
+	if change.Mask&ramfs.MetadataAccessed != 0 {
+		attributes.SetAccess = true
+		attributes.Access = ext4.Timestamp{Seconds: change.Accessed.Seconds, Nanos: change.Accessed.Nanoseconds}
+	}
+	if change.Mask&ramfs.MetadataModified != 0 {
 		attributes.SetModify = true
 		attributes.Modify = ext4.Timestamp{Seconds: change.Modified.Seconds, Nanos: change.Modified.Nanoseconds}
 	}
-	if change.SetReadOnly {
+	if change.Mask&ramfs.MetadataReadOnly != 0 {
 		attributes.SetMode = true
-		attributes.Mode = inode.Mode &^ 0o222
+		attributes.Mode = inode.Mode & 0o7777 &^ 0o222
 		if !change.ReadOnly {
 			attributes.Mode |= 0o200
 		}

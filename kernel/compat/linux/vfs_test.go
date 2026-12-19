@@ -85,9 +85,9 @@ func TestMalformedSuccessfulOpenReplies(t *testing.T) {
 		valid  bool
 	}{
 		{ramfs.KindFile, 1, true},
-		{ramfs.KindDirectory, 0, true},
+		{ramfs.KindDirectory, 1, true},
+		{ramfs.KindDirectory, 0, false},
 		{ramfs.KindFile, 0, false},
-		{ramfs.KindDirectory, 1, false},
 		{ramfs.KindSymlink, 0, false},
 		{0, 0, false},
 	} {

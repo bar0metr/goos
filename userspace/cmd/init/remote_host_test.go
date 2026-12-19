@@ -183,8 +183,8 @@ func TestVFSControlsUseSharedOwnership(t *testing.T) {
 			return true
 		})
 	}
-	if shared != 7 {
-		t.Fatalf("%d protected VFS control exchanges, want 7", shared)
+	if shared != 8 {
+		t.Fatalf("%d protected VFS control exchanges, want 8", shared)
 	}
 	file, err := parser.ParseFile(token.NewFileSet(), "prepare.go", nil, 0)
 	if err != nil {

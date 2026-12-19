@@ -16,6 +16,11 @@ func TestCanonicalX8664SyscallNumbers(t *testing.T) {
 		{SysGetegid, 108}, {SysGetppid, 110}, {SysGettid, 186},
 		{SysOpenat, 257}, {SysMkdirat, 258}, {SysUnlinkat, 263}, {SysRenameat, 264}, {SysRenameat2, 316}, {SysSelect, 23}, {SysPselect6, 270}, {SysPpoll, 271}, {SysPipe2, 293},
 		{SysPrlimit64, 302}, {SysGetrandom, 318}, {SysStatx, 332},
+		{SysChmod, 90}, {SysFchmod, 91}, {SysChown, 92}, {SysFchown, 93}, {SysLchown, 94},
+		{SysFchownat, 260}, {SysFchmodat, 268}, {SysUtimensat, 280},
+	}
+	if AtEmptyPath != 0x1000 || AtSymlinkNoFollow != 0x100 || OwnerUnchanged != uint32(0xffffffff) {
+		t.Fatal("metadata flag or ownership sentinel does not match Linux x86_64 UAPI")
 	}
 	if ArchSetGS != 0x1001 || ArchSetFS != 0x1002 || ArchGetFS != 0x1003 || ArchGetGS != 0x1004 {
 		t.Fatal("arch_prctl constants do not match Linux x86_64 UAPI")

@@ -45,8 +45,11 @@ func TestLinkRequestsAndNoFollow(t *testing.T) {
 		{Operation: OperationLink, Rights: NoFollow, Path: []byte("/a"), Target: []byte("/b")},
 		{Operation: OperationSymlink, Path: []byte("/a"), Target: []byte("../x")},
 		{Operation: OperationReadLink, Path: []byte("/a"), NameReturn: true},
-		{Operation: OperationSetMetadata, Rights: MetadataModified | NoFollow, Path: []byte("/a")},
+		MetadataRequest([]byte("/a"), 0, ramfs.MetadataChange{Mask: ramfs.MetadataModified, Modified: ramfs.Timestamp{Seconds: 1, Available: true}}),
 	} {
+		if request.Operation == OperationSetMetadata {
+			request.Rights |= NoFollow
+		}
 		message, ok := EncodeRequest(request, 3)
 		if !ok {
 			t.Fatalf("encode %+v", request)
@@ -56,7 +59,9 @@ func TestLinkRequestsAndNoFollow(t *testing.T) {
 			t.Fatalf("decoded %+v", decoded)
 		}
 	}
-	if change, ok := MetadataChangeOf(Request{Operation: OperationSetMetadata, Rights: MetadataModified | NoFollow}); !ok || !change.SetModified {
+	request := MetadataRequest(nil, 1, ramfs.MetadataChange{Mask: ramfs.MetadataModified, Modified: ramfs.Timestamp{Seconds: 1, Available: true}})
+	request.Rights |= NoFollow
+	if change, ok := MetadataChangeOf(request); !ok || change.Mask != ramfs.MetadataModified {
 		t.Fatal("no-follow metadata change")
 	}
 	for _, request := range []Request{

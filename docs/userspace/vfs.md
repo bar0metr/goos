@@ -85,6 +85,22 @@ one file of a mount carry the same value. An open file keeps the identity of
 its path and takes the new one when it is renamed, so a stat by handle and a
 stat by path agree on filesystems that name open files by a cookie.
 
+Version 18 makes `SetMetadata` carry the mask-based Unix metadata record in
+ADR 0235: mode, uint32 ownership, access and modification timestamps, and the
+retained native read-only bit. The previous overloaded rights/offset/size
+encoding is rejected. The VFS checks scoped write policy for ordinary fields
+and the trusted `Authority.MetadataAdmin` right for ownership changes on both
+path and handle requests. `GVFSCTL1` version 14 carries that right in
+`AddSession`; `GFSPRT01` version 16 carries the matching backend record.
+`OperationTruncate` with an empty path and a nonzero handle truncates that
+open writable inode through `TruncateOpen`; its authority and protected/pinned
+checks match the path form, and a rename does not redirect it.
+`OperationOpen` with `OpenDirectoryHandle` returns a live handle for an
+existing directory in addition to the ordinary path-only directory open.
+Metadata, stat, truncation, and close through that handle follow the inode,
+not its original name. Linux uses it for directory descriptors; SFTP uses it
+for directory FSETSTAT and FSTAT.
+
 The validation build answers one name late: a request for
 `/tmp/.validation-vfs-stall` gets its reply only when the same session sends
 its next request. The boot test uses it to watch a client's deadline expire.

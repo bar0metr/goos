@@ -65,12 +65,12 @@ func TestOpenIntentVFSFlags(t *testing.T) {
 		trailing bool
 		want     vfs.OpenFlags
 	}{
-		{OpenIntent{}, false, 0},
-		{OpenIntent{Create: true}, false, vfs.OpenCreate},
-		{OpenIntent{Create: true, Exclusive: true}, false, vfs.OpenCreate | vfs.OpenExclusive},
-		{OpenIntent{Exclusive: true}, false, 0},
-		{OpenIntent{Truncate: true}, false, vfs.OpenTruncate},
-		{OpenIntent{Directory: true}, true, vfs.OpenDirectory | vfs.OpenTrailingSlash},
+		{OpenIntent{}, false, vfs.OpenDirectoryHandle},
+		{OpenIntent{Create: true}, false, vfs.OpenCreate | vfs.OpenDirectoryHandle},
+		{OpenIntent{Create: true, Exclusive: true}, false, vfs.OpenCreate | vfs.OpenExclusive | vfs.OpenDirectoryHandle},
+		{OpenIntent{Exclusive: true}, false, vfs.OpenDirectoryHandle},
+		{OpenIntent{Truncate: true}, false, vfs.OpenTruncate | vfs.OpenDirectoryHandle},
+		{OpenIntent{Directory: true}, true, vfs.OpenDirectory | vfs.OpenTrailingSlash | vfs.OpenDirectoryHandle},
 	} {
 		if got := test.intent.VFSOpenFlags(test.trailing); got != test.want {
 			t.Errorf("%+v trailing=%v: %#x, want %#x", test.intent, test.trailing, got, test.want)
@@ -190,6 +190,39 @@ func TestDirectoryDescriptionsAreBoundedAndOwned(t *testing.T) {
 	}
 	if _, found := DirectoryPath(0x1000, second); !found {
 		t.Fatal("releasing one process dropped another's description")
+	}
+	directorySlots = [MaxOpenDirectories]directorySlot{}
+}
+
+func TestDirectoryDescriptionRetainsLiveObjectHandle(t *testing.T) {
+	resetCompatibilityProcesses()
+	defer resetCompatibilityProcesses()
+	directorySlots = [MaxOpenDirectories]directorySlot{}
+	const root, object = uint64(0x5100), uint64(0x12345678)
+	if !InstallProcess(root, 61, linuxStartup(t, "/", [4]handle.ID{1, 2, 3, 4}), StandardStreams{Input: 1, Output: 2, Error: 3}, 0x600000, 0x4600000) {
+		t.Fatal("install failed")
+	}
+	state, _ := FindProcess(root)
+	fd, errno := InstallDirectoryObject(root, state.FamilyID, []byte("/moved"), OpenIntent{}, object)
+	if fd < 3 || errno != 0 {
+		t.Fatalf("install directory: fd=%d errno=%d", fd, errno)
+	}
+	description, found := DescriptionOf(root, uint64(fd))
+	if !found || description.Kind != FDVFSDirectory {
+		t.Fatalf("description: %#v", description)
+	}
+	if got, found := DirectoryObject(state.FamilyID, description.Object); !found || got != object {
+		t.Fatalf("retained object: %#x found=%v", got, found)
+	}
+	reference := description.Object
+	if _, _, errno := CloseFD(root, fd); errno != 0 {
+		t.Fatalf("close: %d", errno)
+	}
+	if got, ok := ReleaseDirectoryObject(state.FamilyID, reference); !ok || got != object {
+		t.Fatalf("released object: %#x ok=%v", got, ok)
+	}
+	if _, found := DirectoryPath(state.FamilyID, reference); found {
+		t.Fatal("released directory description survived")
 	}
 	directorySlots = [MaxOpenDirectories]directorySlot{}
 }

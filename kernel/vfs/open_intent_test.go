@@ -227,6 +227,9 @@ func TestOpenIntentDirectoryAndKindRules(t *testing.T) {
 	if handle, kind, status := namespace.OpenIntent(1, []byte("/dir"), Read, OpenDirectory); status != StatusOK || kind != ramfs.KindDirectory || handle != 0 {
 		t.Fatalf("directory: handle=%x kind=%d status=%d", handle, kind, status)
 	}
+	if handle, kind, status := namespace.OpenIntent(1, []byte("/dir"), Read, OpenDirectory|OpenDirectoryHandle); status != StatusOK || kind != ramfs.KindDirectory || handle == 0 {
+		t.Fatalf("live directory: handle=%x kind=%d status=%d", handle, kind, status)
+	}
 	for _, test := range []struct {
 		path   string
 		rights Rights

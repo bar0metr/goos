@@ -160,7 +160,7 @@ lookups and data operations instead of serving partial or guessed state.
 ## IPC
 
 `userspace/identityproto` defines `GIDNTY1`: `ProtocolID = 0x4749444e545931`,
-`Version = 2`. Version 2 adds the database epoch, the committed revision, and
+`Version = 4`. Version 2 adds the database epoch, the committed revision, and
 the account's supplementary group Unix GIDs to each record. Messages travel in
 the `kernel/ipc.Message` envelope, a 256-byte
 inline payload plus up to four attached handles. The codec encodes field by
@@ -172,7 +172,9 @@ The control channel carries two operations, each sent by PID 1 with one attached
 session handle:
 
 - `OpAddAdmin` opens an administration session.
-- `OpAddLookup` opens a lookup/authorization session.
+- `OpAddLookup` opens a lookup/authorization session. Version 4 adds
+  `LookupGetGroup` so local metadata commands resolve a group name without an
+  administration session; earlier versions fail decoding (ADR 0235).
 
 Administration operations run on the administration session: `AdminStatus`,
 `AdminProvision`, `AdminReset`, `AdminListAccounts`, `AdminListGroups`,
@@ -182,7 +184,7 @@ Administration operations run on the administration session: `AdminStatus`,
 `AdminDeleteGroup`, `AdminSetMembers`.
 
 Lookup operations run on the lookup session: `LookupAuthorizeKey`,
-`LookupGetAccount`.
+`LookupGetAccount`, `LookupAuthorizeAndResolve`, `LookupGetGroup`.
 
 Each get and list record carries the stable internal ID, the Unix UID and GID,
 name, home, enabled flag, key count, the 128-bit database epoch, the committed
@@ -236,11 +238,20 @@ outbound VFS request uses a bounded deadline.
 ## Commands
 
 `user` and `group` declare the `GrantIdentityAdmin` command grant
-(`commands.GrantIdentityAdmin`, value `0x8000`), which bumps the command index
-`IndexFormat` to 11. PID 1 maps the grant to one administration session over
-identityd's control channel and hands it to the command as the `identity` role.
-A command without the grant has no identity session and fails closed.
-Enforcement stays in PID 1, never in identityd.
+`commands.GrantIdentityAdmin`. PID 1 maps the grant to one administration
+session over identityd's control channel and hands it to the command as the
+`identity` role. A command without the grant has no identity session and fails
+closed. Enforcement stays in PID 1, never in identityd.
+
+`chmod`, `chown`, and `chgrp` are local metadata commands. `chmod` declares
+only `GrantVFS`. `chown` and `chgrp` additionally declare
+`GrantIdentityLookup` for name resolution and the independent
+`GrantMetadataAdmin`, which PID 1 turns into `Authority.MetadataAdmin` only
+for an indexed local command. Numeric IDs need no identity lookup, and
+neither grant implies identity administration. Command index format 13 adds
+the metadata-admin bit; `RemoteGrantAllowlist` excludes it and lookup, so
+remote account shells, descendants, and SFTP workers fail ownership changes
+closed. See [ADR 0235](../adr/0235-unix-metadata-mutation.md).
 
 ```text
 user status | provision | reset --confirm

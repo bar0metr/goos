@@ -90,11 +90,11 @@ func (handler *linuxCallHandler) duplicateOnto(request linuxcompat.Request, stat
 			return linuxErrno(linuxabi.EBADF)
 		}
 		if released, last, errno := linuxcompat.CloseFD(handler.root, int(target)); errno == 0 && last {
-			if handler.releaseDescription(released) {
-				if errno := handler.vfsBegin(request, nil, nil, released.Object); errno != 0 {
+			if object, closeObject := handler.releaseDescription(released); closeObject {
+				if errno := handler.vfsBegin(request, nil, nil, object); errno != 0 {
 					return linuxErrno(errno)
 				}
-				pending.Note, active = released.Object, true
+				pending.Note, active = object, true
 			}
 		}
 	}
@@ -118,18 +118,20 @@ func (handler *linuxCallHandler) duplicateOnto(request linuxcompat.Request, stat
 // releaseDescription gives up what the last descriptor of a description
 // held. It reports true when that is a VFS file, whose close is an exchange
 // the caller must run.
-func (handler *linuxCallHandler) releaseDescription(released linuxcompat.FileDescription) bool {
+func (handler *linuxCallHandler) releaseDescription(released linuxcompat.FileDescription) (uint64, bool) {
 	switch released.Kind {
 	case linuxcompat.FDStreamReader, linuxcompat.FDStreamWriter, linuxcompat.FDTerminal, linuxcompat.FDSocket, linuxcompat.FDEvent:
 		releaseLinuxDescriptionReference(released)
 	case linuxcompat.FDVFSDirectory:
 		if state, found := linuxcompat.FindProcess(handler.root); found {
-			linuxcompat.ReleaseDirectory(state.FamilyID, released.Object)
+			if object, ok := linuxcompat.ReleaseDirectoryObject(state.FamilyID, released.Object); ok && object != 0 {
+				return object, true
+			}
 		}
 	case linuxcompat.FDVFSFile:
-		return true
+		return released.Object, true
 	}
-	return false
+	return 0, false
 }
 
 // releaseLinuxDescriptionReference releases kernel objects owned by a shared

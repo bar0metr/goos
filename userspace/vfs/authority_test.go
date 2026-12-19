@@ -249,7 +249,7 @@ func TestConfinedSessionCanStageReplaceAndReadOnlyAuthorizedKeys(t *testing.T) {
 		vfs.Request{Operation: vfs.OperationCreate, Path: []byte("/tmp/outside")},
 		vfs.Request{Operation: vfs.OperationOpen, Path: []byte("/home/user/keys/authorized_keys"), Rights: vfs.Write},
 		vfs.Request{Operation: vfs.OperationTruncate, Path: []byte("/home/user/keys/authorized_keys")},
-		vfs.MetadataRequest(nil, auth, ramfs.MetadataChange{SetReadOnly: true, ReadOnly: true}),
+		vfs.MetadataRequest(nil, auth, ramfs.MetadataChange{Mask: ramfs.MetadataReadOnly, ReadOnly: true}),
 		vfs.Request{Operation: vfs.OperationRename, Path: []byte("/state/security/ssh/host"), Target: []byte("/tmp/escape")},
 		vfs.Request{Operation: vfs.OperationRename, Path: []byte("/state/security/ssh"), Target: []byte("/state/security/ssh/new-root")},
 	)
@@ -378,7 +378,7 @@ func TestOverlappingHostSubtreeDoesNotWidenAuthorizedKeysGrant(t *testing.T) {
 		vfs.Request{Operation: vfs.OperationOpen, Path: []byte("/state/security/ssh/authorized_keys"), Rights: vfs.Read, OpenFlags: vfs.OpenTruncate},
 		vfs.Request{Operation: vfs.OperationTruncate, Path: []byte("/state/security/ssh/authorized_keys")},
 		vfs.Request{Operation: vfs.OperationUnlink, Path: []byte("/state/security/ssh/authorized_keys")},
-		vfs.MetadataRequest(nil, file, ramfs.MetadataChange{SetReadOnly: true, ReadOnly: true}),
+		vfs.MetadataRequest(nil, file, ramfs.MetadataChange{Mask: ramfs.MetadataReadOnly, ReadOnly: true}),
 	)
 	remoteOK(t, service, vfs.Request{Operation: vfs.OperationClose, Handle: file})
 	remoteOK(t, service, vfs.Request{Operation: vfs.OperationTruncate, Path: []byte("/state/security/ssh/host")})

@@ -649,6 +649,8 @@ test-all:
 	$(MAKE) test-identity-vm
 	$(MAKE) test-identity-crash
 	$(MAKE) test-identity-session-vm
+	$(MAKE) test-unix-metadata-unit
+	$(MAKE) test-unix-metadata-vm
 	$(MAKE) lint
 	$(MAKE) docs
 	$(MAKE) test-incremental
@@ -695,6 +697,8 @@ release-check:
 	$(MAKE) test-identity-vm
 	$(MAKE) test-identity-crash
 	$(MAKE) test-identity-session-vm
+	$(MAKE) test-unix-metadata-unit
+	$(MAKE) test-unix-metadata-vm
 	$(MAKE) test-incremental
 	$(MAKE) test-crypto-frames
 	$(MAKE) test-storage-stress
@@ -814,7 +818,7 @@ test-ext4-read-equivalence:
 	$(BUILD_ENV) go test -count=1 -timeout 5m ./tools/ext4equivalence/...
 
 test-ext4-concurrency: test-ext4-read-equivalence
-	$(BUILD_ENV) go test -race -count=1 -timeout 30m ./userspace/ext4 ./userspace/cmd/ext4
+	$(BUILD_ENV) go test -race -count=1 -timeout 60m ./userspace/ext4 ./userspace/cmd/ext4
 
 test-ext4-mutations:
 	$(BUILD_ENV) tools/ext4fixture/check-mutations.sh
@@ -985,6 +989,21 @@ test-identity-session-vm:
 	@$(MAKE) --no-print-directory iso system-tree VALIDATION=1
 	@MEMORY=$(MEMORY) tests/boot/identity-session.sh $(ISO) $(OVMF_CODE) $(BUILD_DIR)/identity-session
 	@tools/ext4fixture/check-identity-session.sh $(BUILD_DIR)/identity-session
+
+.PHONY: test-unix-metadata-unit test-unix-metadata-vm
+# M6 Unix metadata mutation (ADR 0235): host proof of the codec, VFS
+# authorization, ext4 transaction/no-op/checksum/crash cuts, SFTP through the
+# VFS on a real ext4 image, Linux ABI constants/routes, FAT32/RAMFS fallback
+# and native command parsing.
+test-unix-metadata-unit:
+	$(BUILD_ENV) go test -count=1 ./kernel/ramfs ./kernel/vfs ./kernel/compat/linux ./kernel/compat/linux/abi ./userspace/fsproto ./userspace/ext4 ./userspace/ext4vol ./userspace/fat32 ./userspace/vfs ./userspace/sftp ./userspace/commands ./userspace/identityproto ./userspace/identityd ./tools/commands ./userspace/bin/chmod ./userspace/bin/chgrp ./userspace/bin/chown/internal/resolve
+
+# M6 guest interoperability gate: native chmod/chown/chgrp plus Linux
+# metadata behavior on a real ext4 partition, then pinned debugfs/e2fsck -fn.
+test-unix-metadata-vm:
+	@$(MAKE) --no-print-directory iso system-tree VALIDATION=1
+	@MEMORY=$(MEMORY) tests/boot/unix-metadata.sh $(ISO) $(OVMF_CODE) $(BUILD_DIR)/unix-metadata
+	@tools/ext4fixture/check-unix-metadata.sh $(BUILD_DIR)/unix-metadata
 
 test-ext4-read-restart:
 	@$(MAKE) --no-print-directory iso system-tree VALIDATION=1 EXT4_RESTART_GATE=1

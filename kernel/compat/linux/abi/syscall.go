@@ -79,6 +79,9 @@ const (
 	SysGetsid        Syscall = 124
 	SysChmod         Syscall = 90
 	SysFchmod        Syscall = 91
+	SysChown         Syscall = 92
+	SysFchown        Syscall = 93
+	SysLchown        Syscall = 94
 	SysGetgroups     Syscall = 115
 	SysArchPrctl     Syscall = 158
 	SysRtSigsuspend  Syscall = 130
@@ -98,6 +101,7 @@ const (
 	SysOpenat           Syscall = 257
 	SysMkdirat          Syscall = 258
 	SysNewfstatat       Syscall = 262
+	SysFchownat         Syscall = 260
 	SysUnlinkat         Syscall = 263
 	SysRenameat         Syscall = 264
 	SysLinkat           Syscall = 265
@@ -165,6 +169,9 @@ const (
 	AtSymlinkFollow = uint64(0x400)
 	AtNoAutomount   = uint64(0x800)
 	AtEmptyPath     = uint64(0x1000)
+	// OwnerUnchanged is the chown-family sentinel for an omitted uid or gid.
+	// It belongs to the syscall ABI only: stored ownership accepts every uint32.
+	OwnerUnchanged = ^uint32(0)
 	// UtimeNow and UtimeOmit are the tv_nsec values utimensat reads as "the
 	// current time" and "leave this time alone".
 	UtimeNow  = uint64(1<<30 - 1)
@@ -336,7 +343,7 @@ func (number Syscall) Known() bool {
 		SysClockGettime,
 		SysExitGroup, SysOpenat, SysNewfstatat, SysUnlinkat, SysReadlinkat, SysLink, SysSymlink, SysLinkat, SysSymlinkat,
 		SysSelect, SysPselect6, SysPpoll, SysSetRobustList, SysPipe2, SysPrlimit64, SysGetrandom,
-		SysStatx, SysChmod, SysFchmod, SysFchmodat, SysUtimensat, SysSchedGetaffinity, SysSchedSetaffinity, SysGetcpu:
+		SysStatx, SysChmod, SysFchmod, SysFchmodat, SysChown, SysFchown, SysLchown, SysFchownat, SysUtimensat, SysSchedGetaffinity, SysSchedSetaffinity, SysGetcpu:
 		return true
 	case SysSocket, SysConnect, SysAccept, SysSendto, SysRecvfrom, SysSendmsg, SysRecvmsg, SysShutdown, SysBind,
 		SysListen, SysGetsockname, SysGetpeername, SysSetsockopt, SysGetsockopt, SysAccept4:

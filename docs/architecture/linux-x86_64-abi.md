@@ -51,7 +51,7 @@ an errno; nothing is accepted and ignored.
 | `pread64(17)`, `pwrite64(18)` | implemented | files at an offset, position unchanged; three VFS exchanges; streams are `ESPIPE` |
 | `readv(19)`, `writev(20)` | implemented | streams and files; at most 16 elements and 64 KiB per call; a stream vector of at most 4096 bytes lands whole |
 | `pipe(22)`, `pipe2(293)` | partial | a native stream with an 8176-byte ring; `pipe2` takes `O_CLOEXEC`, other flags `EINVAL`; `EPIPE` and `SIGPIPE` with no reader |
-| `access(21)`, `faccessat(269)` | implemented | answers from the mode `stat` reports |
+| `access(21)`, `faccessat(269)` | partial | capability-scoped calls succeed or report `EACCES`/`EROFS` from the VFS session; stored owner, group, and mode bits do not add DAC checks (ADR 0235) |
 | `madvise(28)` | partial | `MADV_DONTNEED` on anonymous ranges |
 | `sched_yield(24)` | implemented | the return is a scheduling point: other runnable tasks on the processor run first |
 | `sched_setaffinity(203)` | implemented | TID 0, the caller's TID, or another thread of its thread group (ADR 0188); reads the first 64 bits and drops offline processors; `EINVAL` for a set under 8 bytes or a mask with no online processor, `EFAULT` for a bad pointer, `ESRCH` for another ID; threads and forked children inherit the mask |
@@ -72,7 +72,8 @@ an errno; nothing is accepted and ignored.
 | `exit(60)`, `exit_group(231)` | implemented | end the task, or every task of the process |
 | `uname(63)` | implemented | `Linux`, `goos`, `6.0.0-goos`, the GoOS release, `x86_64` |
 | `fcntl(72)` | partial | `F_DUPFD`, `F_DUPFD_CLOEXEC`, `F_GETFD`, `F_SETFD`, `F_GETFL`, `F_SETFL` for `O_APPEND` and `O_NONBLOCK`; others `EINVAL` |
-| `chmod(90)`, `fchmod(91)`, `fchmodat(268)` | partial | the write bits set or clear the read-only attribute; other mode bits accepted and not kept (ADR 0186) |
+| `chmod(90)`, `fchmod(91)`, `fchmodat(268)` | implemented | stores the low 12 mode bits on ext4; FAT32 and RAMFS have no Unix mode and return `EOPNOTSUPP` (ADR 0235) |
+| `chown(92)`, `fchown(93)`, `lchown(94)`, `fchownat(260)` | implemented | uint32 ownership with `UINT32_MAX` meaning omitted at the syscall boundary; requires the VFS metadata-admin authority inside the session scope, otherwise `EPERM`; no-change is an authorized no-op (ADR 0235) |
 | `getcwd(79)`, `chdir(80)` | implemented | the working directory; `chdir` requires an existing directory |
 | `rename(82)`, `renameat(264)`, `renameat2(316)` | partial | files replace an existing target, directories need a free name; `renameat2` takes no flags |
 | `mkdir(83)`, `mkdirat(258)` | implemented | the mode is ignored |
@@ -95,7 +96,7 @@ an errno; nothing is accepted and ignored.
 | `prlimit64(302)` | partial | reports fixed limits of the caller; a new limit is `EPERM` |
 | `set_robust_list(273)` | unsupported | `ENOSYS` for the 24-byte structure because thread exit lacks robust-futex owner-death handling; other lengths `EINVAL` (ADR 0179) |
 | `getrandom(318)` | partial | bytes from the kernel's ChaCha20 generator, seeded from RDRAND when present and from timing jitter (ADR 0185); at most 256 per call; never blocks |
-| `utimensat(280)` | partial | the modification time, `UTIME_NOW`, `UTIME_OMIT`; the access time accepted and not kept; a null path acts on the descriptor (ADR 0186) |
+| `utimensat(280)` | implemented | access and modification times independently, `UTIME_NOW`, `UTIME_OMIT`, nanosecond precision where the inode stores it, a null path and `AT_EMPTY_PATH` descriptor forms; stored on ext4, while FAT32 and RAMFS accept only modification time and reject access time with `EOPNOTSUPP` (ADR 0235) |
 | `statx(332)` | implemented | the status `stat` reports, as `struct statx`; `STATX_BTIME` when the filesystem has a creation time |
 | every other number | `ENOSYS` | counted and recorded; nothing is faked |
 
@@ -283,9 +284,10 @@ record table is `ENFILE`; a refused write open is `EROFS`.
 
 A descriptor names a stream, a VFS file, or a directory. Duplicated
 descriptors share one description with its position and status flags. A
-directory description keeps its canonical path; 32 exist system-wide. `*at`
-calls resolve a relative path from the directory their `dirfd` names. A
-fourth kind of descriptor names a device; see [Devices](#devices).
+directory description keeps its canonical path for `*at` relative resolution
+and the live VFS handle for `fstat` and metadata or truncation; 32 directory
+descriptions exist system-wide. A fourth kind of descriptor names a device;
+see [Devices](#devices).
 
 File bytes move through a 64 KiB memory object of the calling thread,
 charged to the process and released when the thread ends (ADR 0177). A read or write of more is a short transfer. Reading a write-only
@@ -354,14 +356,27 @@ moves the offset. Opening one for writing or with `O_CREAT` is `EACCES`.
 
 ## Metadata changes
 
-`chmod`, `fchmod`, `fchmodat`, and `utimensat` send one VFS
-`OperationSetMetadata` request (ADR 0186). A mode without any of the 0222
-bits makes a file read-only, any write bit makes it writable again, and
-`stat` shows the result in `st_mode`. A write to a read-only file is
-`EACCES`. `utimensat` sets the modification time, the one time `stat`
-reports; `UTIME_NOW` takes the realtime clock and changes nothing when the
-clock is unset. A change on a directory, a device, or a stream succeeds and
-keeps nothing.
+`chmod`, `fchmod`, `fchmodat`, `chown`, `fchown`, `lchown`, `fchownat`, and
+`utimensat` send one mask-based VFS `OperationSetMetadata` request
+(ADR 0235). `stat` reports the stored mode, ownership, and nanosecond times.
+Mode writes require the existing scoped VFS write policy. Ownership writes
+also require the separate metadata-admin authority, which a local Linux
+launch does not receive: changing or explicitly naming UID or GID fails
+`EPERM`, including UID zero. Both ownership sentinels form a no-op that still
+resolves the target and checks write authority. The sentinel exists only in
+the ABI; `0xffffffff` is a valid stored ID.
+
+Timestamps distinguish explicit values including epoch zero from omitted
+fields and `UTIME_NOW`. One realtime sample serves both `NOW` fields; an
+unavailable clock returns `EIO`. Both `UTIME_OMIT` values authorize and resolve
+without changing ctime. Unknown flags, invalid nanoseconds, bad user pointers,
+and values ext4 cannot represent fail before mutation.
+
+Regular-file and directory descriptors address the live VFS handle across
+rename and replacement. `fchmod`, `fchown`, descriptor `utimensat`, and
+`fstat` follow the original directory even after another directory takes its
+old name. A device, stream, or unsupported filesystem field returns an
+explicit error instead of pretending success.
 
 ## Directory listing
 
@@ -394,8 +409,8 @@ written out from the Linux x86_64 header (ADR 0142). `statx` fills the
 | `st_size`, `st_blocks`, `st_blksize` | the VFS size, that size in 512-byte units rounded up, 4096 |
 | `st_atime`, `st_mtime`, `st_ctime` | one time: modification, else creation, else zero |
 
-A file descriptor is stat-ed through its VFS handle, a directory descriptor by
-the path it keeps, a stream or a device without the VFS. `fstat` of a closed
+A file or directory descriptor is stat-ed through its live VFS handle; a
+stream or a device is described without the VFS. `fstat` of a closed
 descriptor is `EBADF`. A path that names a file and ends in a slash is
 `ENOTDIR`. An unwritable buffer is `EFAULT`, reported after the path errors
 as on Linux. An unknown `newfstatat` flag is `EINVAL`.
@@ -746,10 +761,10 @@ Results a correct Linux program can observe to differ:
 | random bytes | 256 bytes per call; seeded from jitter alone on a CPU without RDRAND | 32 MiB per call |
 | positioned I/O | three VFS exchanges per call | one atomic operation |
 | load address | a static PIE loads at a random aligned base in a 1 GiB window; the stack and anonymous maps are fixed | stack, mappings and PIE base randomized |
-| users | every file and process is 1000:1000; mode bits are presentation | enforced ownership and permissions |
+| users | account launches carry trusted credentials; identity-free launches report 1000:1000; stored ext4 ownership and mode are descriptive and grant no authority | enforced ownership and permissions |
 | directory listing | no `.` and `..`; a directory removed while open lists as empty | both entries; `ENOENT` |
 | link count | 1 for files and directories | directories count their subdirectories |
-| times | one time per file for all three fields | three times |
+| times | ext4 stores nanosecond access, modification, and generated change time; FAT32 and RAMFS keep supported modification time only; birth time is immutable | three times |
 | open files | removing or replacing a file some session holds open is `EBUSY` | allowed; the file lives until closed |
 | rename | a directory moves only onto a free name | an empty directory may be replaced |
 | append | three exchanges; two writers can interleave | atomic |

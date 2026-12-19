@@ -78,8 +78,17 @@ On a read-write mount you can create, write, truncate, rename, replace and
 remove files and directories, and make symbolic and hard links. New files
 get mode 0644 and new directories 0755, owned by user and group 0; GoOS
 grants nothing from those bits (ADR 0223). Marking a file read-only clears
-its write bits. Extended attributes stay as Linux left them, and GoOS
-cannot change owners or other mode bits.
+its write bits. The local `chmod`, `chown`, and `chgrp` commands store low
+12 mode bits and uint32 ownership, and Linux calls store mode, ownership, and
+nanosecond access and modification times through the same VFS metadata path
+(ADR 0235). Ownership changes need the metadata-admin right: local indexed
+commands receive it, account shells and SFTP workers do not. Content writes
+and ownership changes clear set-id bits. Changing a value to what it already
+holds leaves ctime and the pending transaction alone; unrepresentable
+timestamps and unsupported fields fail without partial change. Extended
+attributes stay as Linux left them until the separate writer card; permissions,
+ownership, and ACLs are descriptive and never grant GoOS authority or enforce
+DAC.
 
 Operations commit through the journal in ordered-data mode, in batches
 (ADR 0227). An operation that returned is durable once `fsync`, the shell's

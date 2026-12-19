@@ -59,3 +59,14 @@ func TestUnlinkOpenObjectIsRefusedUntilClose(t *testing.T) {
 		t.Fatalf("unlink closed=%v", status)
 	}
 }
+
+func TestRootDirectoryObjectHasStableIdentity(t *testing.T) {
+	_, volume := checkedVolume(t)
+	root, _ := volume.Root()
+	if object, status := volume.AcquireObject(root); status != ramfs.StatusOK || object != root {
+		t.Fatalf("acquire root: object=%d status=%v", object, status)
+	}
+	if released, status := volume.ReleaseObject(root); status != ramfs.StatusOK || released != root {
+		t.Fatalf("release root: object=%d status=%v", released, status)
+	}
+}

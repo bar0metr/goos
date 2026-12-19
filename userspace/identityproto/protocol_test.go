@@ -59,6 +59,7 @@ func requests() []Request {
 		{Opcode: LookupAuthorizeKey, Name: name, Key: key},
 		{Opcode: LookupGetAccount, Name: name},
 		{Opcode: LookupAuthorizeAndResolve, Name: name, Key: key},
+		{Opcode: LookupGetGroup, Name: []byte("wheel")},
 	}
 }
 
@@ -91,6 +92,7 @@ func replies() []Reply {
 		{Opcode: LookupAuthorizeKey, Result: ResultDenied},
 		{Opcode: LookupGetAccount, Result: ResultOK, Records: []Record{account}},
 		{Opcode: LookupAuthorizeAndResolve, Result: ResultOK, Records: []Record{account}},
+		{Opcode: LookupGetGroup, Result: ResultOK, Records: []Record{group}},
 	}
 }
 
@@ -613,7 +615,7 @@ func TestVersionRejects(t *testing.T) {
 	request := requests()[0]
 	var wire ipc.Message
 	EncodeRequest(&request, 1, &wire)
-	for _, version := range []uint16{0, 1, 2, 4} {
+	for _, version := range []uint16{0, 1, 2, 3, 5} {
 		message := wire
 		message.Version = version
 		var decoded Request
@@ -623,7 +625,7 @@ func TestVersionRejects(t *testing.T) {
 	}
 	reply := replies()[0]
 	EncodeReply(&reply, 1, &wire)
-	for _, version := range []uint16{0, 1, 2, 4} {
+	for _, version := range []uint16{0, 1, 2, 3, 5} {
 		message := wire
 		message.Version = version
 		var decoded Reply
@@ -632,7 +634,7 @@ func TestVersionRejects(t *testing.T) {
 		}
 	}
 	EncodeControlRequest(OpAddAdmin, 9, 1, &wire)
-	for _, version := range []uint16{0, 1, 2, 4} {
+	for _, version := range []uint16{0, 1, 2, 3, 5} {
 		message := wire
 		message.Version = version
 		if _, _, _, ok := DecodeControlRequest(&message); ok {
@@ -824,7 +826,7 @@ func TestIsLookupOpcode(t *testing.T) {
 	// be refused on an administration session, and vice versa. Admission calls
 	// LookupAuthorizeAndResolve on the persistent lookup session, so omitting
 	// it here silently breaks account admission.
-	for _, op := range []Opcode{LookupAuthorizeKey, LookupGetAccount, LookupAuthorizeAndResolve} {
+	for _, op := range []Opcode{LookupAuthorizeKey, LookupGetAccount, LookupAuthorizeAndResolve, LookupGetGroup} {
 		if !IsLookupOpcode(op) {
 			t.Fatalf("lookup opcode %d classified as administration", op)
 		}

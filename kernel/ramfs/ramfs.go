@@ -335,13 +335,16 @@ func (fs *FileSystem) SetMetadata(id NodeID, change MetadataChange) Status {
 	if !change.Valid() {
 		return StatusInvalidArgument
 	}
-	if change.SetReadOnly && entry.kind != KindFile {
+	if change.Mask&^(MetadataModified|MetadataReadOnly) != 0 {
+		return StatusUnsupported
+	}
+	if change.Mask&MetadataReadOnly != 0 && entry.kind != KindFile {
 		return StatusIsDirectory
 	}
-	if change.SetModified {
+	if change.Mask&MetadataModified != 0 {
 		entry.modified = change.Modified
 	}
-	if change.SetReadOnly {
+	if change.Mask&MetadataReadOnly != 0 {
 		entry.readOnly = change.ReadOnly
 	}
 	return StatusOK

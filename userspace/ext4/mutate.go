@@ -1,5 +1,12 @@
 package ext4
 
+// attributesUnchanged unwinds a SetAttributes transaction that found no
+// difference to stage. The caller sees success without a pending transaction
+// or a change time.
+type attributesUnchanged struct{}
+
+func (attributesUnchanged) Error() string { return "ext4: attributes unchanged" }
+
 // The mutation operations. Each one runs as one transaction, or as a
 // sequence of them when it moves more data or frees more blocks than one
 // holds: a write commits a prefix of its data, a truncate frees from the
@@ -752,6 +759,9 @@ func (fs *FS) WriteFile(file *Inode, offset uint64, data []byte) (int, error) {
 			if end := offset + uint64(done); end > inode.Size {
 				inode.Size = end
 			}
+			// Content changes clear both set-id bits. They are descriptive in
+			// GoOS, but retaining them across a write would disagree with Linux.
+			inode.Mode &^= 0o6000
 			fs.touch(inode, "mc")
 		}
 		return nil
@@ -804,6 +814,7 @@ func (fs *FS) Truncate(file *Inode, size uint64) error {
 				return err
 			}
 			inode.Size = size
+			inode.Mode &^= 0o6000
 			fs.touch(inode, "mc")
 			return nil
 		}
@@ -811,6 +822,7 @@ func (fs *FS) Truncate(file *Inode, size uint64) error {
 			return err
 		}
 		inode.Size = size
+		inode.Mode &^= 0o6000
 		fs.touch(inode, "mc")
 		// The orphan entry commits with the new size, so a crash part way
 		// through still frees the blocks past it.
@@ -819,28 +831,70 @@ func (fs *FS) Truncate(file *Inode, size uint64) error {
 	})
 }
 
-// AttributeChange names what SetAttributes changes: the permission bits,
-// the modification time, or both.
+// AttributeChange names one whole inode metadata update. Mode contains only
+// permission and special bits; SetAttributes preserves the file type.
 type AttributeChange struct {
-	SetMode   bool
-	Mode      uint16
-	SetModify bool
-	Modify    Timestamp
+	SetMode, SetUID, SetGID, SetAccess, SetModify bool
+	Mode                                          uint16
+	UID, GID                                      uint32
+	Access, Modify                                Timestamp
 }
 
-// SetAttributes applies change to inode and stamps its change time. It
-// keeps the file type: Mode contributes only its low twelve bits.
+func validAttributeTimestamp(stamp Timestamp) bool {
+	return stamp.Nanos < 1_000_000_000 && stamp.Seconds >= -1<<31 && stamp.Seconds <= (3<<32)+(1<<31)-1
+}
+
+func (change AttributeChange) valid() bool {
+	return (!change.SetMode || change.Mode&modeTypeMask == 0) &&
+		(!change.SetAccess || validAttributeTimestamp(change.Access)) &&
+		(!change.SetModify || validAttributeTimestamp(change.Modify))
+}
+
+func inodeCanStoreTimestamp(inode *Inode, stamp Timestamp, extraOffset int) bool {
+	hasExtra := goodOldIsize+int(inode.ExtraIsize) >= extraOffset+4
+	return validAttributeTimestamp(stamp) && (hasExtra || stamp.Nanos == 0 && stamp.Seconds >= -1<<31 && stamp.Seconds <= 1<<31-1)
+}
+
+// SetAttributes validates the whole change before applying it, preserves the
+// file type and birth time, and stamps ctime only for an actual change.
 func (fs *FS) SetAttributes(given *Inode, change AttributeChange) error {
-	return fs.mutate(func() error {
+	if !change.valid() {
+		return fail(KindInvalid, "invalid inode metadata")
+	}
+	err := fs.mutate(func() error {
 		inode, err := fs.liveMatch(given)
 		if err != nil {
 			return err
 		}
+		if change.SetAccess && !inodeCanStoreTimestamp(inode, change.Access, 0x8C) ||
+			change.SetModify && !inodeCanStoreTimestamp(inode, change.Modify, 0x88) {
+			return fail(KindInvalid, "timestamp is not representable by inode")
+		}
+		mode := inode.Mode
+		if change.SetMode {
+			mode = inode.Mode&modeTypeMask | change.Mode
+		}
+		uid, gid := inode.UID, inode.GID
+		if change.SetUID {
+			uid = change.UID
+		}
+		if change.SetGID {
+			gid = change.GID
+		}
+		if uid != inode.UID || gid != inode.GID {
+			mode &^= 0o6000
+		}
+		if mode == inode.Mode && uid == inode.UID && gid == inode.GID &&
+			(!change.SetAccess || change.Access == inode.Access) &&
+			(!change.SetModify || change.Modify == inode.Modify) {
+			return attributesUnchanged{}
+		}
 		if err := fs.checkMutable(inode); err != nil {
 			return err
 		}
-		if change.SetMode {
-			inode.Mode = inode.Mode&modeTypeMask | change.Mode&^modeTypeMask
+		inode.Mode, inode.UID, inode.GID = mode, uid, gid
+		if change.SetAccess {
+			inode.Access = change.Access
 		}
 		if change.SetModify {
 			inode.Modify = change.Modify
@@ -848,4 +902,8 @@ func (fs *FS) SetAttributes(given *Inode, change AttributeChange) error {
 		fs.touch(inode, "c")
 		return nil
 	})
+	if _, unchanged := err.(attributesUnchanged); unchanged {
+		return nil
+	}
+	return err
 }

@@ -69,8 +69,8 @@ echo 'PASS boot recovery assertion'
 		ready_step=$((ready_step + 1))
 		case $ready_step in
 		1) printf 'after-command\r\n' >>"$log" ;;
-		2) printf 'goos> \r\nSHELL_READY token=1\r\n' >>"$log" ;;
-		3) printf 'SHELL_READY token=2\r\n' >>"$log" ;;
+		2) printf 'SHELL_READY token=1\r\ngoos> \r\n' >>"$log" ;;
+		3) printf 'SHELL_READY token=2\r\ngoos> \r\n' >>"$log" ;;
 		*) exit 1 ;;
 		esac
 	}
@@ -84,7 +84,7 @@ echo 'PASS boot recovery assertion'
 		ready_step=$((ready_step + 1))
 		case $ready_step in
 		1) printf 'SHELL_READY token=3\r\n' >>"$log" ;;
-		2) printf 'after-command\r\n' >>"$log" ;;
+		2) printf 'after-command\r\ngoos> \r\n' >>"$log" ;;
 		*) exit 1 ;;
 		esac
 	}
@@ -95,7 +95,7 @@ echo 'PASS boot recovery assertion'
 	# Simulate that by writing them when the helper sends the command.
 	printf() {
 		command printf "$@"
-		command printf 'goos> \r\nCONFIG_RESTARTED_OK\r\nSHELL_READY token=4\r\n' >>"$log"
+		command printf 'CONFIG_RESTARTED_OK\r\nSHELL_READY token=4\r\ngoos> \r\n' >>"$log"
 	}
 	sleep() { exit 1; }
 	send_after_done 'fault config' 'CONFIG_RESTARTED_OK$' 3 >"$work/sent"
@@ -121,7 +121,7 @@ for missing in completion output fresh-output; do
 			if [ "$ready_step" -eq 1 ]; then
 				case $missing in
 				completion) printf 'after-command\r\ngoos> \r\n' >>"$log" ;;
-				*) printf 'SHELL_READY token=2\r\n' >>"$log" ;;
+				*) printf 'SHELL_READY token=2\r\ngoos> \r\n' >>"$log" ;;
 				esac
 			fi
 		}
@@ -140,3 +140,57 @@ for missing in completion output fresh-output; do
 done
 
 echo 'PASS boot shell-ready acknowledgement'
+
+# Validation markers can be preceded by terminal control output when the
+# prompt is redrawn, but not by ordinary text from an echoed command or an
+# unrelated line. Partial marker text is not a marker.
+(
+	. "$work/helpers"
+	markers=$work/markers
+	printf 'WRITE_PROCESS_OK\r\n' >"$markers"
+	printf 'goos> \033[KWRITE_PROCESS_OK\r\n' >>"$markers"
+	printf '\033[0m\033[2J\033[HGFM_EXIT_OK\r\n' >>"$markers"
+	printf 'goos> TTY_RESTARTED_OK\r\n' >>"$markers"
+	printf 'goos> echo WRITE_PROCESS_OK\r\n' >>"$markers"
+	printf 'goos> echo GFM_EXIT_OK\r\n' >>"$markers"
+	printf 'goos> WRITE_PROCESS_OK_EXTRA\r\n' >>"$markers"
+	printf 'goos> XWRITE_PROCESS_OK\r\n' >>"$markers"
+	[ "$(marker_count "$markers" 'WRITE_PROCESS_OK$')" -eq 2 ] || exit 1
+	[ "$(marker_count "$markers" 'GFM_EXIT_OK$')" -eq 1 ] || exit 1
+	[ "$(marker_count "$markers" 'TTY_RESTARTED_OK$')" -eq 1 ] || exit 1
+	# UI readiness strings are literal output from the viewer/editor/manager;
+	# counting a fresh baseline occurrence detects completion of rendering.
+	ui=$work/ui
+	printf '\033[24;1H/system/motd  size 16  offset 0  0%%\r\n' >"$ui"
+	printf '\033[24;1H/home/fm/note.txt  size 11  offset 0  0%%\r\n' >>"$ui"
+	printf '...└─ 1 entry ─┘\r\n' >>"$ui"
+	printf 'F2 Save  F3 Save As  F10 Quit\r\n' >>"$ui"
+	printf '/home/fm/note.txt [modified] 1:2\r\n' >>"$ui"
+	printf 'goos> echo F2 Save /system/motd  size 16 [modified]\r\n' >>"$ui"
+	[ "$(log_count "$ui" '/system/motd  size 16')" -eq 2 ] || exit 1
+	[ "$(log_count "$ui" '/home/fm/note.txt  size 11')" -eq 1 ] || exit 1
+	[ "$(log_count "$ui" '1 entry')" -eq 1 ] || exit 1
+	[ "$(log_count "$ui" 'F2 Save')" -eq 2 ] || exit 1
+	[ "$(log_count "$ui" '\[modified\]')" -eq 2 ] || exit 1
+) || { echo 'FAIL boot validation marker matching' >&2; exit 1; }
+
+echo 'PASS boot validation marker matching'
+
+# A prompt-looking line printed by a command (config get system.shell.prompt)
+# is stale output, not shell readiness. Only a prompt after the matching
+# SHELL_READY token releases the next command.
+(
+	. "$work/helpers"
+	shell_ready_limit=2
+	sleep() { :; }
+	stale=$work/stale-prompt
+	printf 'goos> config get system.shell.prompt\r\ngoos> \r\nCONFIG_GET_OK\r\nSHELL_READY token=3\r\n' >"$stale"
+	if ( wait_for_shell_prompt "$stale" 'SHELL_READY token=3' 2 ); then
+		echo 'accepted a prompt before the acknowledgement' >&2
+		exit 1
+	fi
+	printf 'goos> ' >>"$stale"
+	wait_for_shell_prompt "$stale" 'SHELL_READY token=3' 2
+) >"$work/prompt-result" 2>&1 || { cat "$work/prompt-result" >&2; echo 'FAIL boot prompt ownership' >&2; exit 1; }
+
+echo 'PASS boot prompt ownership'

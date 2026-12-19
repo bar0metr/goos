@@ -7,7 +7,7 @@ func TestSetMetadataTimeAndReadOnly(t *testing.T) {
 	root := fs.Init()
 	id, _ := fs.Create(root, []byte("f"))
 	stamp := Timestamp{Seconds: 42, Nanoseconds: 7, Available: true}
-	if status := fs.SetMetadata(id, MetadataChange{SetModified: true, Modified: stamp, SetReadOnly: true, ReadOnly: true}); status != StatusOK {
+	if status := fs.SetMetadata(id, MetadataChange{Mask: MetadataModified | MetadataReadOnly, Modified: stamp, ReadOnly: true}); status != StatusOK {
 		t.Fatal(status)
 	}
 	stat, _ := fs.Stat(id)
@@ -20,14 +20,17 @@ func TestSetMetadataTimeAndReadOnly(t *testing.T) {
 	if status := fs.Truncate(id, 0); status != StatusPermissionDenied {
 		t.Fatalf("truncate of read-only: %d", status)
 	}
-	fs.SetMetadata(id, MetadataChange{SetReadOnly: true})
+	fs.SetMetadata(id, MetadataChange{Mask: MetadataReadOnly})
 	if _, status := fs.Write(id, 0, []byte("x")); status != StatusOK {
 		t.Fatalf("write after clearing: %d", status)
 	}
-	if status := fs.SetMetadata(root, MetadataChange{SetReadOnly: true, ReadOnly: true}); status != StatusIsDirectory {
+	if status := fs.SetMetadata(root, MetadataChange{Mask: MetadataReadOnly, ReadOnly: true}); status != StatusIsDirectory {
 		t.Fatalf("read-only directory: %d", status)
 	}
-	if status := fs.SetMetadata(id, MetadataChange{SetModified: true, Modified: Timestamp{Seconds: 1, Nanoseconds: 2e9, Available: true}}); status != StatusInvalidArgument {
+	if status := fs.SetMetadata(id, MetadataChange{Mask: MetadataModified, Modified: Timestamp{Seconds: 1, Nanoseconds: 2e9, Available: true}}); status != StatusInvalidArgument {
 		t.Fatalf("bad nanoseconds: %d", status)
+	}
+	if status := fs.SetMetadata(id, MetadataChange{Mask: MetadataUID, UID: 7}); status != StatusUnsupported {
+		t.Fatalf("unsupported ownership: %d", status)
 	}
 }

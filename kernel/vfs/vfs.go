@@ -96,7 +96,10 @@ const (
 	OpenTruncate
 	OpenDirectory
 	OpenTrailingSlash
-	openFlagsMask = OpenCreate | OpenExclusive | OpenTruncate | OpenDirectory | OpenTrailingSlash
+	// OpenDirectoryHandle asks an existing directory's open to return a live
+	// VFS handle. It is ignored for regular files and never grants authority.
+	OpenDirectoryHandle
+	openFlagsMask = OpenCreate | OpenExclusive | OpenTruncate | OpenDirectory | OpenTrailingSlash | OpenDirectoryHandle
 )
 
 // Valid reports whether flags are a supported explicit open intent.
@@ -735,6 +738,17 @@ func (namespace *Namespace) OpenIntentMode(owner Owner, path []byte, rights Righ
 		if permission != StatusOK || !namespace.permits(owner, scopes, rights) {
 			return 0, stat.Kind, StatusPermissionDenied
 		}
+		if flags&OpenDirectoryHandle != 0 {
+			free, reserveStatus := namespace.reserveOpen(owner)
+			if reserveStatus != StatusOK {
+				return 0, stat.Kind, reserveStatus
+			}
+			handle, _, finishStatus := namespace.finishOpen(free, owner, mountIndex, node, protected, rights, flags, false, scopes)
+			if finishStatus != StatusOK {
+				return 0, stat.Kind, finishStatus
+			}
+			return handle, stat.Kind, StatusOK
+		}
 		return 0, stat.Kind, StatusOK
 	case ramfs.KindSymlink:
 		return 0, stat.Kind, StatusLoop
@@ -1287,18 +1301,42 @@ func (namespace *Namespace) Truncate(path []byte, size uint64) Status {
 	return mapStatus(namespace.mounts[mountIndex].backend.Truncate(node, size))
 }
 
-// SetMetadata applies change to the node at path. A protected node and a
-// pinned executable cannot change, as they cannot be truncated.
-func (namespace *Namespace) SetMetadata(path []byte, change ramfs.MetadataChange) Status {
+// TruncateOpen sets the size of the live object an open writable handle
+// names. Rename and replacement of its name do not redirect the operation.
+func (namespace *Namespace) TruncateOpen(owner Owner, handle Handle, size uint64) Status {
+	entry, status := namespace.file(owner, handle, Write)
+	if status != StatusOK {
+		return status
+	}
+	if entry.protected || namespace.executablePinned(entry.mount, entry.node) {
+		return StatusPermissionDenied
+	}
+	return mapStatus(namespace.mounts[entry.mount].backend.Truncate(entry.node, size))
+}
+
+// SetMetadata applies change to the node at path. Ownership changes require
+// the owner's separately trusted metadata-administration permission. A
+// protected node and a pinned executable cannot change, as they cannot be
+// truncated.
+func (namespace *Namespace) SetMetadata(owner Owner, path []byte, change ramfs.MetadataChange) Status {
+	if !change.Valid() {
+		return StatusInvalidArgument
+	}
 	mountIndex, node, protected, status := namespace.resolve(path)
 	if status != StatusOK {
 		return status
+	}
+	if change.Mask&(ramfs.MetadataUID|ramfs.MetadataGID) != 0 && !namespace.authority(owner).MetadataAdmin {
+		return StatusPermissionDenied
 	}
 	return namespace.setMetadata(mountIndex, node, protected, change)
 }
 
 // SetMetadataOpen applies change to an open file.
 func (namespace *Namespace) SetMetadataOpen(owner Owner, handle Handle, change ramfs.MetadataChange) Status {
+	if !change.Valid() {
+		return StatusInvalidArgument
+	}
 	entry, status := namespace.file(owner, handle, 0)
 	if status != StatusOK {
 		return status
@@ -1306,13 +1344,13 @@ func (namespace *Namespace) SetMetadataOpen(owner Owner, handle Handle, change r
 	if !namespace.permits(owner, entry.scopes, Write) {
 		return StatusPermissionDenied
 	}
+	if change.Mask&(ramfs.MetadataUID|ramfs.MetadataGID) != 0 && !namespace.authority(owner).MetadataAdmin {
+		return StatusPermissionDenied
+	}
 	return namespace.setMetadata(entry.mount, entry.node, entry.protected, change)
 }
 
 func (namespace *Namespace) setMetadata(mountIndex uint8, node ramfs.NodeID, protected bool, change ramfs.MetadataChange) Status {
-	if !change.Valid() {
-		return StatusInvalidArgument
-	}
 	if protected || namespace.executablePinned(mountIndex, node) {
 		return StatusPermissionDenied
 	}

@@ -112,6 +112,18 @@ filesystem that stores Unix metadata, ext4, adds a block with the mode,
 owner, link count, generation, device number and access and change times,
 marked available (ADR 0223). It describes the file and grants nothing.
 
+Metadata mutation uses one mask-based change model across native, Linux, and
+SFTP callers (ADR 0235). A validated change carries permission and special
+mode bits, uint32 ownership, access and modification timestamps, or the
+retained native read-only bit; a zero mask is an authorized no-op. VFS checks
+the session's scoped write policy, and ownership additionally needs the
+trusted `Authority.MetadataAdmin` right installed only through PID 1 session
+control. A partial refusal changes no field. ext4 applies the whole change,
+clears set-id bits on ownership or content changes, generates ctime, and
+commits through its single transaction owner. FAT32 and RAMFS keep their
+read-only and modification-time operations and explicitly answer unsupported
+for fields they cannot store.
+
 FAT32 translates its directory-entry fields in the filesystem service. RAMFS
 uses the native realtime clock for creation and modification events. The
 boot archive reports its read-only state and explicitly leaves timestamps

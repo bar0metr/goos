@@ -91,8 +91,8 @@ const (
 	attrKnown       = attrSize | attrUIDGID | attrPermissions | attrACModTime | attrExtended
 )
 
-// The file-type bits reported with the synthetic permissions. GoOS has no Unix
-// ownership or modes; these only tell a client what it is looking at.
+// The file-type bits reported when a backend has no Unix metadata. They only
+// tell a client what it is looking at and never grant native authority.
 const (
 	modeFile      = 0o100644
 	modeDirectory = 0o040755
@@ -113,6 +113,7 @@ type Attrs struct {
 	Size     uint64
 	Modified ramfs.Timestamp
 	Node     uint64
+	Unix     ramfs.Unix
 }
 
 // DirBatch reports one batched listing request. Records start target and use
@@ -129,6 +130,7 @@ type Files interface {
 	Stat(path []byte) (Attrs, vfs.Status)
 	StatOpen(file vfs.Handle) (Attrs, vfs.Status)
 	Open(path []byte, rights vfs.Rights) (vfs.Handle, vfs.Status)
+	OpenDirectory(path []byte) (vfs.Handle, vfs.Status)
 	Close(file vfs.Handle) vfs.Status
 	Seek(file vfs.Handle, offset uint64) vfs.Status
 	Read(file vfs.Handle, target []byte) (int, vfs.Status)
@@ -138,6 +140,8 @@ type Files interface {
 	Unlink(path []byte) vfs.Status
 	Rename(source, target []byte) vfs.Status
 	Truncate(path []byte, size uint64) vfs.Status
+	TruncateOpen(file vfs.Handle, size uint64) vfs.Status
+	SetMetadata(path []byte, file vfs.Handle, change ramfs.MetadataChange) vfs.Status
 	ReadDir(path []byte, cursor uint32, target []byte) (DirBatch, vfs.Status)
 }
 
@@ -274,7 +278,7 @@ func (server *Server) Step() ([]byte, error) {
 func (server *Server) Close() {
 	for index := range server.handles {
 		entry := &server.handles[index]
-		if entry.kind == kindFile && !server.lost {
+		if (entry.kind == kindFile || entry.kind == kindDirectory) && !server.lost {
 			server.files.Close(entry.file)
 		}
 		server.free(entry)
@@ -382,8 +386,12 @@ func (body *reader) bytes() []byte {
 
 // requestAttrs is the part of an ATTRS structure a request can change.
 type requestAttrs struct {
-	flags uint32
-	size  uint64
+	flags       uint32
+	size        uint64
+	uid, gid    uint32
+	permissions uint32
+	accessed    uint32
+	modified    uint32
 }
 
 func (body *reader) attrs() requestAttrs {
@@ -393,13 +401,13 @@ func (body *reader) attrs() requestAttrs {
 		attrs.size = body.uint64()
 	}
 	if attrs.flags&attrUIDGID != 0 {
-		body.uint64()
+		attrs.uid, attrs.gid = body.uint32(), body.uint32()
 	}
 	if attrs.flags&attrPermissions != 0 {
-		body.uint32()
+		attrs.permissions = body.uint32()
 	}
 	if attrs.flags&attrACModTime != 0 {
-		body.uint64()
+		attrs.accessed, attrs.modified = body.uint32(), body.uint32()
 	}
 	if attrs.flags&attrExtended != 0 {
 		// Each pair takes at least eight bytes, so the loop ends with the packet.
@@ -456,19 +464,29 @@ func (server *Server) putString(value string) {
 
 func (server *Server) putAttrs(attrs *Attrs) {
 	flags := uint32(attrSize | attrPermissions)
-	modified := attrs.Modified.Available && attrs.Modified.Seconds >= 0 && attrs.Modified.Seconds <= 0xffffffff
-	if modified {
+	permissions := uint32(modeFile)
+	if attrs.Kind == ramfs.KindDirectory {
+		permissions = modeDirectory
+	}
+	if attrs.Unix.Available {
+		flags |= attrUIDGID
+		permissions = uint32(attrs.Unix.Mode)
+	}
+	times := attrs.Unix.Available && attrs.Unix.Accessed.Available && attrs.Modified.Available &&
+		attrs.Unix.Accessed.Seconds >= 0 && attrs.Unix.Accessed.Seconds <= 0xffffffff &&
+		attrs.Modified.Seconds >= 0 && attrs.Modified.Seconds <= 0xffffffff
+	if times {
 		flags |= attrACModTime
 	}
 	server.putUint32(flags)
 	server.putUint64(attrs.Size)
-	if attrs.Kind == ramfs.KindDirectory {
-		server.putUint32(modeDirectory)
-	} else {
-		server.putUint32(modeFile)
+	if attrs.Unix.Available {
+		server.putUint32(attrs.Unix.UID)
+		server.putUint32(attrs.Unix.GID)
 	}
-	if modified {
-		server.putUint32(uint32(attrs.Modified.Seconds))
+	server.putUint32(permissions)
+	if times {
+		server.putUint32(uint32(attrs.Unix.Accessed.Seconds))
 		server.putUint32(uint32(attrs.Modified.Seconds))
 	}
 }
@@ -723,9 +741,7 @@ func (server *Server) closeHandle(id uint32, body *reader) {
 		return
 	}
 	status := vfs.StatusOK
-	if entry.kind == kindFile {
-		status = server.files.Close(entry.file)
-	}
+	status = server.files.Close(entry.file)
 	server.free(entry)
 	server.fail(id, status)
 }
@@ -875,11 +891,7 @@ func (server *Server) fstat(id uint32, body *reader) {
 	}
 	var attrs Attrs
 	var status vfs.Status
-	if entry.kind == kindFile {
-		attrs, status = server.files.StatOpen(entry.file)
-	} else {
-		attrs, status = server.files.Stat(entry.path)
-	}
+	attrs, status = server.files.StatOpen(entry.file)
 	if status != vfs.StatusOK {
 		server.fail(id, status)
 		return
@@ -887,23 +899,53 @@ func (server *Server) fstat(id uint32, body *reader) {
 	server.putAttrsReply(id, &attrs)
 }
 
-// changeAttrs applies a SETSTAT's attributes all or nothing. Only a size can
-// change; permissions, ownership and times have no native form that an SFTP
-// client may set, and chmod must not look as if it worked.
-func (server *Server) changeAttrs(id uint32, path []byte, attrs requestAttrs) {
+// metadataChange validates and translates the metadata part of one ATTRS.
+// SFTP v3 timestamps are unsigned seconds and therefore lose no precision on
+// input: nanoseconds are explicitly zero. File-type bits in permissions are
+// descriptive and do not replace the target's type.
+func metadataChange(attrs requestAttrs) (ramfs.MetadataChange, bool) {
+	var change ramfs.MetadataChange
+	if attrs.flags&attrPermissions != 0 {
+		if attrs.permissions&^uint32(0xffff) != 0 {
+			return change, false
+		}
+		change.Mask |= ramfs.MetadataMode
+		change.Mode = uint16(attrs.permissions) & ramfs.ModePermissions
+	}
+	if attrs.flags&attrUIDGID != 0 {
+		change.Mask |= ramfs.MetadataUID | ramfs.MetadataGID
+		change.UID, change.GID = attrs.uid, attrs.gid
+	}
+	if attrs.flags&attrACModTime != 0 {
+		change.Mask |= ramfs.MetadataAccessed | ramfs.MetadataModified
+		change.Accessed = ramfs.Timestamp{Seconds: int64(attrs.accessed), Available: true}
+		change.Modified = ramfs.Timestamp{Seconds: int64(attrs.modified), Available: true}
+	}
+	return change, change.Valid()
+}
+
+// changeAttrs applies one SETSTAT/FSETSTAT all or nothing. Size cannot yet be
+// combined atomically with metadata, so that combination is refused before
+// either operation starts.
+func (server *Server) changeAttrs(id uint32, path []byte, file vfs.Handle, attrs requestAttrs) {
 	if attrs.flags&^attrKnown != 0 {
 		server.status(id, fxBadMessage)
 		return
 	}
-	if attrs.flags&^attrSize != 0 {
+	if attrs.flags&attrExtended != 0 || attrs.flags&attrSize != 0 && attrs.flags&^attrSize != 0 {
 		server.status(id, fxOpUnsupported)
 		return
 	}
-	if attrs.flags&attrSize == 0 {
-		server.status(id, fxOK)
+	if attrs.flags&attrSize != 0 {
+		server.fail(id, server.files.Truncate(path, attrs.size))
 		return
 	}
-	server.fail(id, server.files.Truncate(path, attrs.size))
+	change, valid := metadataChange(attrs)
+	if !valid {
+		server.status(id, fxBadMessage)
+		return
+	}
+	server.fail(id, server.files.SetMetadata(path, file, change))
 }
 
 func (server *Server) setstat(id uint32, body *reader) {
@@ -921,7 +963,7 @@ func (server *Server) setstat(id uint32, body *reader) {
 		server.status(id, fxPermissionDenied)
 		return
 	}
-	server.changeAttrs(id, path, attrs)
+	server.changeAttrs(id, path, 0, attrs)
 }
 
 func (server *Server) fsetstat(id uint32, body *reader) {
@@ -943,24 +985,14 @@ func (server *Server) fsetstat(id uint32, body *reader) {
 			server.status(id, fxPermissionDenied)
 			return
 		}
-		// The native truncate takes a path. The open file may have been renamed
-		// since, and the name may now be someone else's.
-		open, status := server.files.StatOpen(entry.file)
-		if status != vfs.StatusOK {
-			server.fail(id, status)
-			return
-		}
-		named, status := server.files.Stat(entry.path)
-		if status != vfs.StatusOK {
-			server.fail(id, status)
-			return
-		}
-		if open.Node != named.Node {
-			server.status(id, fxFailure)
-			return
-		}
+		server.fail(id, server.files.TruncateOpen(entry.file, attrs.size))
+		return
 	}
-	server.changeAttrs(id, entry.path, attrs)
+	if attrs.flags&attrSize == 0 {
+		server.changeAttrs(id, nil, entry.file, attrs)
+		return
+	}
+	server.changeAttrs(id, entry.path, 0, attrs)
 }
 
 func (server *Server) opendir(id uint32, body *reader) {
@@ -982,11 +1014,18 @@ func (server *Server) opendir(id uint32, body *reader) {
 		server.status(id, fxFailure)
 		return
 	}
+	handle, status := server.files.OpenDirectory(path)
+	if status != vfs.StatusOK {
+		server.fail(id, status)
+		return
+	}
 	entry, index := server.allocate(kindDirectory, path)
 	if entry == nil {
+		server.files.Close(handle)
 		server.status(id, fxFailure)
 		return
 	}
+	entry.file = handle
 	server.putHandle(id, index)
 }
 
@@ -1071,7 +1110,7 @@ func (server *Server) readdir(id uint32, body *reader) {
 }
 
 func (server *Server) putRecord(record *ramfs.DirRecord) {
-	attrs := Attrs{Kind: record.Stat.Kind, Size: record.Stat.Size, Modified: record.Stat.Modified}
+	attrs := Attrs{Kind: record.Stat.Kind, Size: record.Stat.Size, Modified: record.Stat.Modified, Unix: record.Stat.Unix}
 	server.putBytes(record.Name)
 	prefix := appendLongPrefix(server.longPrefix[:0], &attrs)
 	server.putUint32(uint32(len(prefix) + len(record.Name)))

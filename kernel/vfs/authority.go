@@ -40,7 +40,11 @@ type PositivePath struct {
 // Positives name a bounded set of further paths such a session may reach, read
 // or read-write, without widening the root.
 type Authority struct {
-	Confined      bool
+	Confined bool
+	// MetadataAdmin permits ownership changes, but only where the session's
+	// ordinary Write authority also permits the request. It is installed only
+	// through the trusted session control protocol.
+	MetadataAdmin bool
 	Grants        [MaxScopes]Rights
 	Root          [MaxRootPath]byte
 	RootSize      uint8

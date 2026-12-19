@@ -963,10 +963,12 @@ static unsigned long long listed_inode(const char *path, const char *name)
 	return inode;
 }
 
-/* Sets the modification and access times of path to seconds. */
+/* Sets the modification time of path to seconds and omits the access time.
+ * FAT32/RAMFS keep modification time but cannot store access time, so a
+ * request that explicitly supplied one must instead be refused. */
 static int set_times(const char *path, long seconds, int flags)
 {
-	struct timespec times[2] = {{seconds, 0}, {seconds, 0}};
+	struct timespec times[2] = {{0, UTIME_OMIT}, {seconds, 0}};
 
 	return (int)syscall(SYS_utimensat, AT_FDCWD, path, times, flags);
 }
@@ -1190,6 +1192,254 @@ static int ext4_rw_test(const char *base)
 	if (failed_line)
 		printf("%s failed at line %d\n", "ext4 rw", failed_line);
 	return report("ext4 rw", ok);
+}
+
+/* metadata_test exercises Unix metadata mutation on a writable ext4 directory
+ * as a Linux program: exact mode bits, distinct nanosecond timestamps, omit
+ * and now intents, invalid values, live descriptors across rename, and the
+ * ownership denial of a process without the separate metadata-admin right.
+ * Unix UID zero has no privilege here. */
+static int metadata_test(const char *base)
+{
+	int failed_line = 0;
+	struct stat before, after;
+	struct timespec exact[2] = {{1000, 123456789}, {2000, 987654321}};
+	struct timespec epoch[2] = {{0, 0}, {0, 0}};
+	struct timespec omit_atime[2] = {{0, UTIME_OMIT}, {3000, 1}};
+	struct timespec omit_mtime[2] = {{4000, 2}, {0, UTIME_OMIT}};
+	struct timespec omit_both[2] = {{0, UTIME_OMIT}, {0, UTIME_OMIT}};
+	struct timespec now_times[2] = {{0, UTIME_NOW}, {0, UTIME_NOW}};
+	struct timespec link_times[2] = {{5000, 7}, {6000, 8}};
+	struct timespec dir_times[2] = {{7000, 9}, {8000, 10}};
+	struct timespec bad_time[2] = {{1, 1000000000}, {2, 0}};
+	int fd = -1, live = -1, dir = -1, liveDir = -1, replacement = -1, ok = chdir(base) == 0;
+
+	unlink("meta-file");
+	unlink("meta-live-old");
+	unlink("meta-live-new");
+	unlink("meta-link");
+	unlink("meta-dir/inside");
+	unlink("meta-kept");
+	rmdir("meta-dir");
+	rmdir("meta-dirfd-old");
+	rmdir("meta-dirfd-new");
+
+	ok = ok && (fd = open("meta-file", O_CREAT | O_RDWR | O_TRUNC, 0640)) >= 0 &&
+	     write(fd, "meta", 4) == 4 && probe_stat("meta-file", &before) == 0 &&
+	     S_ISREG(before.st_mode) && (before.st_mode & 07777) == 0640;
+	if (!ok && !failed_line)
+		failed_line = __LINE__;
+	ok = ok && syscall(SYS_chmod, "meta-file", 04755) == 0 && probe_stat("meta-file", &after) == 0 &&
+	     after.st_mode == (S_IFREG | 04755);
+	if (!ok && !failed_line)
+		failed_line = __LINE__;
+	ok = ok && syscall(SYS_fchmod, fd, 0600) == 0 && probe_stat("meta-file", &after) == 0 &&
+	     after.st_mode == (S_IFREG | 0600);
+	if (!ok && !failed_line)
+		failed_line = __LINE__;
+	ok = ok && syscall(SYS_fchmodat, AT_FDCWD, "meta-file", 0640, 0) == 0 &&
+	     probe_stat("meta-file", &after) == 0 && after.st_mode == (S_IFREG | 0640);
+	if (!ok && !failed_line)
+		failed_line = __LINE__;
+	ok = ok && syscall(SYS_mkdir, "meta-dir", 0755) == 0 &&
+	     (dir = open("meta-dir", O_RDONLY | O_DIRECTORY)) >= 0 &&
+	     (replacement = open("meta-dir/inside", O_CREAT | O_WRONLY, 0644)) >= 0 &&
+	     close(replacement) == 0 && (replacement = -1) &&
+	     syscall(SYS_fchmodat, dir, "inside", 0640, 0) == 0 &&
+	     probe_stat("meta-dir/inside", &after) == 0 && after.st_mode == (S_IFREG | 0640) &&
+	     syscall(SYS_fchmod, dir, 0750) == 0 && probe_stat("meta-dir", &after) == 0 && after.st_mode == (S_IFDIR | 0750);
+	if (!ok && !failed_line)
+		failed_line = __LINE__;
+
+	/* Stored timestamps keep nanoseconds, epoch zero, omitted fields and
+	 * UTIME_NOW independently. */
+	ok = ok && syscall(SYS_utimensat, AT_FDCWD, "meta-file", exact, 0) == 0 &&
+	     probe_stat("meta-file", &after) == 0 && after.st_atim.tv_sec == 1000 &&
+	     after.st_atim.tv_nsec == 123456789 && after.st_mtim.tv_sec == 2000 &&
+	     after.st_mtim.tv_nsec == 987654321;
+	if (!ok && !failed_line)
+		failed_line = __LINE__;
+	ok = ok && syscall(SYS_utimensat, AT_FDCWD, "meta-file", epoch, 0) == 0 &&
+	     probe_stat("meta-file", &after) == 0 && after.st_atim.tv_sec == 0 &&
+	     after.st_atim.tv_nsec == 0 && after.st_mtim.tv_sec == 0 && after.st_mtim.tv_nsec == 0;
+	if (!ok && !failed_line)
+		failed_line = __LINE__;
+	ok = ok && syscall(SYS_utimensat, AT_FDCWD, "meta-file", omit_atime, 0) == 0 &&
+	     probe_stat("meta-file", &after) == 0 && after.st_atim.tv_sec == 0 &&
+	     after.st_mtim.tv_sec == 3000 && after.st_mtim.tv_nsec == 1;
+	if (!ok && !failed_line)
+		failed_line = __LINE__;
+	ok = ok && syscall(SYS_utimensat, AT_FDCWD, "meta-file", omit_mtime, 0) == 0 &&
+	     probe_stat("meta-file", &after) == 0 && after.st_atim.tv_sec == 4000 &&
+	     after.st_atim.tv_nsec == 2 && after.st_mtim.tv_sec == 3000 && after.st_mtim.tv_nsec == 1;
+	if (!ok && !failed_line)
+		failed_line = __LINE__;
+	before = after;
+	ok = ok && syscall(SYS_utimensat, AT_FDCWD, "meta-file", omit_both, 0) == 0 &&
+	     probe_stat("meta-file", &after) == 0 && after.st_atim.tv_sec == before.st_atim.tv_sec &&
+	     after.st_atim.tv_nsec == before.st_atim.tv_nsec && after.st_mtim.tv_sec == before.st_mtim.tv_sec &&
+	     after.st_mtim.tv_nsec == before.st_mtim.tv_nsec && after.st_ctim.tv_sec == before.st_ctim.tv_sec &&
+	     after.st_ctim.tv_nsec == before.st_ctim.tv_nsec;
+	if (!ok && !failed_line)
+		failed_line = __LINE__;
+	ok = ok && fails(syscall(SYS_utimensat, AT_FDCWD, "meta-file", bad_time, 0), EINVAL) &&
+	     fails(syscall(SYS_utimensat, AT_FDCWD, "meta-file", (void *)1, 0), EFAULT) &&
+	     probe_stat("meta-file", &after) == 0 && after.st_atim.tv_sec == before.st_atim.tv_sec &&
+	     after.st_mtim.tv_sec == before.st_mtim.tv_sec;
+	if (!ok && !failed_line)
+		failed_line = __LINE__;
+	if (on_goos()) {
+		struct timespec huge[2] = {{1LL << 40, 0}, {3000, 1}};
+		ok = ok && fails(syscall(SYS_utimensat, AT_FDCWD, "meta-file", huge, 0), EINVAL) &&
+		     probe_stat("meta-file", &after) == 0 && after.st_atim.tv_sec == before.st_atim.tv_sec &&
+		     after.st_mtim.tv_sec == before.st_mtim.tv_sec;
+		if (!ok && !failed_line)
+			failed_line = __LINE__;
+	}
+	ok = ok && syscall(SYS_utimensat, AT_FDCWD, "meta-file", now_times, 0) == 0 &&
+	     probe_stat("meta-file", &after) == 0 && after.st_atim.tv_sec >= 1000000000 &&
+	     after.st_mtim.tv_sec >= 1000000000;
+	if (!ok && !failed_line)
+		failed_line = __LINE__;
+
+	/* A final symlink is followed by chmod but not by utimensat with
+	 * AT_SYMLINK_NOFOLLOW; a trailing slash on a file is ENOTDIR and mutates
+	 * nothing. */
+	ok = ok && symlink("meta-file", "meta-link") == 0 &&
+	     syscall(SYS_utimensat, AT_FDCWD, "meta-link", link_times, AT_SYMLINK_NOFOLLOW) == 0 &&
+	     probe_lstat("meta-link", &after) == 0 && S_ISLNK(after.st_mode) &&
+	     after.st_atim.tv_sec == 5000 && after.st_atim.tv_nsec == 7 &&
+	     after.st_mtim.tv_sec == 6000 && after.st_mtim.tv_nsec == 8;
+	if (!ok && !failed_line)
+		failed_line = __LINE__;
+	ok = ok && syscall(SYS_chmod, "meta-link", 0660) == 0 && probe_stat("meta-file", &after) == 0 &&
+	     after.st_mode == (S_IFREG | 0660);
+	if (!ok && !failed_line)
+		failed_line = __LINE__;
+	before = after;
+	ok = ok && fails(syscall(SYS_utimensat, AT_FDCWD, "meta-file/", omit_atime, 0), ENOTDIR) &&
+	     fails(syscall(SYS_chmod, "meta-file/", 0600), ENOTDIR) &&
+	     probe_stat("meta-file", &after) == 0 && after.st_mode == before.st_mode &&
+	     after.st_mtim.tv_sec == before.st_mtim.tv_sec;
+	if (!ok && !failed_line)
+		failed_line = __LINE__;
+
+	/* A directory descriptor names the original live directory. After rename
+	 * and a replacement at the old path, fchmod and descriptor utimensat
+	 * change only the original object. */
+	ok = ok && syscall(SYS_mkdir, "meta-dirfd-old", 0750) == 0 &&
+	     (liveDir = open("meta-dirfd-old", O_RDONLY | O_DIRECTORY)) >= 0 &&
+	     rename("meta-dirfd-old", "meta-dirfd-new") == 0 &&
+	     syscall(SYS_mkdir, "meta-dirfd-old", 0755) == 0 &&
+	     syscall(SYS_fchmod, liveDir, 0701) == 0 &&
+	     syscall(SYS_utimensat, liveDir, NULL, dir_times, 0) == 0 &&
+	     probe_stat("meta-dirfd-new", &after) == 0 && after.st_mode == (S_IFDIR | 0701) &&
+	     after.st_atim.tv_sec == 7000 && after.st_atim.tv_nsec == 9 &&
+	     after.st_mtim.tv_sec == 8000 && after.st_mtim.tv_nsec == 10 &&
+	     probe_stat("meta-dirfd-old", &after) == 0 && after.st_mode == (S_IFDIR | 0755) &&
+	     after.st_mtim.tv_sec != 8000;
+	if (!ok && !failed_line)
+		failed_line = __LINE__;
+
+	/* A live file descriptor follows the inode through rename; a new file at
+	 * the old name is not changed. Descriptor-form utimensat uses the same
+	 * handle. */
+	ok = ok && (live = open("meta-live-old", O_CREAT | O_RDWR | O_TRUNC, 0644)) >= 0 &&
+	     write(live, "live", 4) == 4 && rename("meta-live-old", "meta-live-new") == 0 &&
+	     (replacement = open("meta-live-old", O_CREAT | O_WRONLY, 0644)) >= 0 &&
+	     close(replacement) == 0 && (replacement = -1) &&
+	     syscall(SYS_fchmod, live, 0601) == 0 && probe_stat("meta-live-new", &after) == 0 &&
+	     after.st_mode == (S_IFREG | 0601) && probe_stat("meta-live-old", &after) == 0 &&
+	     after.st_mode == (S_IFREG | 0644) &&
+	     syscall(SYS_utimensat, AT_FDCWD, "meta-live-old", omit_atime, 0) == 0 &&
+	     syscall(SYS_utimensat, live, NULL, epoch, 0) == 0 &&
+	     probe_stat("meta-live-new", &after) == 0 && after.st_atim.tv_sec == 0 &&
+	     after.st_mtim.tv_sec == 0 && probe_stat("meta-live-old", &after) == 0 &&
+	     after.st_mtim.tv_sec != 0;
+	if (!ok && !failed_line)
+		failed_line = __LINE__;
+
+	/* Content changes clear set-id bits. */
+	if (on_goos()) {
+		ok = ok && syscall(SYS_chmod, "meta-live-new", 06755) == 0 && pwrite(live, "X", 1, 0) == 1 &&
+		     probe_stat("meta-live-new", &after) == 0 && after.st_mode == (S_IFREG | 0755);
+		if (!ok && !failed_line)
+			failed_line = __LINE__;
+	}
+
+	/* Ownership values are descriptive and need metadata-admin authority,
+	 * which a Linux launch does not receive. The sentinel means omitted, not
+	 * a stored ID, so both omitted is an authorized no-op. */
+	ok = ok && syscall(SYS_chmod, "meta-file", 06755) == 0 && probe_stat("meta-file", &before) == 0 &&
+	     before.st_mode == (S_IFREG | 06755);
+	if (!ok && !failed_line)
+		failed_line = __LINE__;
+	if (on_goos()) {
+		ok = ok && fails(syscall(SYS_chown, "meta-file", 1234, (uint32_t)-1), EPERM) &&
+		     fails(syscall(SYS_fchown, fd, (uint32_t)-1, 5678), EPERM) &&
+		     fails(syscall(SYS_lchown, "meta-link", 1234, 5678), EPERM) &&
+		     fails(syscall(SYS_fchownat, dir, "../meta-file", 1234, (uint32_t)-1, 0), EPERM) &&
+		     fails(syscall(SYS_fchownat, fd, "", (uint32_t)-1, 5678, AT_EMPTY_PATH), EPERM) &&
+		     fails(syscall(SYS_chown, "meta-file", 0, 0), EPERM);
+		if (!ok && !failed_line)
+			failed_line = __LINE__;
+	}
+	ok = ok && probe_stat("meta-file", &after) == 0 && after.st_uid == before.st_uid &&
+	     after.st_gid == before.st_gid && after.st_mode == before.st_mode &&
+	     after.st_ctim.tv_sec == before.st_ctim.tv_sec && after.st_ctim.tv_nsec == before.st_ctim.tv_nsec;
+	if (!ok && !failed_line)
+		failed_line = __LINE__;
+	ok = ok && syscall(SYS_chown, "meta-file", (uint32_t)-1, (uint32_t)-1) == 0 &&
+	     probe_stat("meta-file", &after) == 0 && after.st_uid == before.st_uid &&
+	     after.st_gid == before.st_gid &&
+	     (!on_goos() || after.st_mode == before.st_mode &&
+	     after.st_ctim.tv_sec == before.st_ctim.tv_sec && after.st_ctim.tv_nsec == before.st_ctim.tv_nsec);
+	if (!ok && !failed_line)
+		failed_line = __LINE__;
+	ok = ok && fails(syscall(SYS_fchownat, AT_FDCWD, "meta-file", 1234, 0, 0x4000), EINVAL) &&
+	     fails(syscall(SYS_utimensat, AT_FDCWD, "meta-file", exact, 0x4000), EINVAL);
+	if (!ok && !failed_line)
+		failed_line = __LINE__;
+
+	if (replacement >= 0)
+		close(replacement);
+	if (liveDir >= 0)
+		close(liveDir);
+	if (dir >= 0)
+		close(dir);
+	if (live >= 0)
+		close(live);
+	if (fd >= 0)
+		close(fd);
+	unlink("meta-link");
+	unlink("meta-file");
+	unlink("meta-dir/inside");
+	rmdir("meta-dir");
+	rmdir("meta-dirfd-old");
+	rmdir("meta-dirfd-new");
+	unlink("meta-live-old");
+	unlink("meta-live-new");
+	/* Leave one deterministic file for the host's independent debugfs and
+	 * e2fsck check. It is created by the identity-free local Linux launch
+	 * (stored ownership 0:0), mode 0640, with known nanosecond times. */
+	{
+		struct timespec kept[2] = {{111111111, 222222222}, {222222222, 333333333}};
+		int kept_fd = open("meta-kept", O_CREAT | O_RDWR | O_TRUNC, 0640);
+		ok = ok && kept_fd >= 0 && write(kept_fd, "kept", 4) == 4 &&
+		     syscall(SYS_fchmod, kept_fd, 0640) == 0 &&
+		     syscall(SYS_utimensat, AT_FDCWD, "meta-kept", kept, 0) == 0 &&
+		     probe_stat("meta-kept", &after) == 0 && after.st_mode == (S_IFREG | 0640) &&
+		     after.st_uid == 0 && after.st_gid == 0 &&
+		     after.st_atim.tv_sec == 111111111 && after.st_atim.tv_nsec == 222222222 &&
+		     after.st_mtim.tv_sec == 222222222 && after.st_mtim.tv_nsec == 333333333;
+		if (!ok && !failed_line)
+			failed_line = __LINE__;
+		if (kept_fd >= 0)
+			close(kept_fd);
+	}
+	if (failed_line)
+		printf("%s failed at line %d\n", "metadata", failed_line);
+	return report("metadata", ok);
 }
 
 /* ext4_links checks what Linux made in the links fixture as a Linux program
@@ -5250,6 +5500,8 @@ int main(int argc, char **argv)
 			return hold_test(argv[2], atoi(argv[3]));
 		if (!strcmp(argv[1], "ext4-rw") && argc >= 3)
 			return ext4_rw_test(argv[2]);
+		if (!strcmp(argv[1], "metadata") && argc >= 3)
+			return metadata_test(argv[2]);
 		if (!strcmp(argv[1], "ext4-links") && argc >= 4)
 			return ext4_links_test(argv[2], strtoull(argv[3], NULL, 10));
 		if (argc == 3 && !strcmp(argv[1], "credentials"))

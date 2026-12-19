@@ -296,10 +296,13 @@ func TestLongNamesTravelThroughTheNamePage(t *testing.T) {
 // Every metadata change reaches the service as it was sent.
 func TestMetadataRequestRoundTrip(t *testing.T) {
 	modified := ramfs.Timestamp{Seconds: 1_600_000_000, Nanoseconds: 9, Available: true}
+	accessed := ramfs.Timestamp{Seconds: 0, Nanoseconds: 4, Available: true}
 	for _, change := range []ramfs.MetadataChange{
-		{SetModified: true, Modified: modified, SetReadOnly: true, ReadOnly: true},
-		{SetReadOnly: true},
-		{SetModified: true, Modified: modified},
+		{Mask: ramfs.MetadataModified | ramfs.MetadataReadOnly, Modified: modified, ReadOnly: true},
+		{Mask: ramfs.MetadataReadOnly},
+		{Mask: ramfs.MetadataMode | ramfs.MetadataUID | ramfs.MetadataGID | ramfs.MetadataAccessed | ramfs.MetadataModified,
+			Mode: 0o6754, UID: ^uint32(0), GID: 0x80000000, Accessed: accessed, Modified: modified},
+		{},
 	} {
 		var message ipc.Message
 		if !EncodeRequest(MetadataRequest(7, change), 1, &message, nil) {
@@ -312,6 +315,14 @@ func TestMetadataRequestRoundTrip(t *testing.T) {
 		if decoded, valid := MetadataChangeOf(request); !valid || decoded != change || request.Node != 7 {
 			t.Fatalf("%+v: decoded %+v %v", change, decoded, valid)
 		}
+	}
+	var message ipc.Message
+	if !EncodeRequest(MetadataRequest(7, ramfs.MetadataChange{}), 1, &message, nil) {
+		t.Fatal("encode no-op")
+	}
+	message.Payload[86] = 8
+	if _, ok := DecodeRequest(&message, nil, nil); ok {
+		t.Fatal("unknown metadata flags accepted")
 	}
 }
 

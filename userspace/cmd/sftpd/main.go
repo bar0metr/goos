@@ -9,6 +9,7 @@ package main
 import (
 	"goos/kernel/handle"
 	"goos/kernel/kcall"
+	"goos/kernel/ramfs"
 	"goos/kernel/vfs"
 	syslog "goos/userspace/log"
 	"goos/userspace/runtime/arena"
@@ -26,7 +27,7 @@ var bulk utility.Bulk
 type nativeFiles struct{}
 
 func attrsOf(reply vfs.Reply) sftp.Attrs {
-	return sftp.Attrs{Kind: reply.Kind, Size: reply.Size, Modified: reply.Modified, Node: reply.Node}
+	return sftp.Attrs{Kind: reply.Kind, Size: reply.Size, Modified: reply.Modified, Node: reply.Node, Unix: reply.Unix}
 }
 
 func (nativeFiles) Stat(path []byte) (sftp.Attrs, vfs.Status) {
@@ -39,6 +40,11 @@ func (nativeFiles) StatOpen(file vfs.Handle) (sftp.Attrs, vfs.Status) {
 }
 func (nativeFiles) Open(path []byte, rights vfs.Rights) (vfs.Handle, vfs.Status) {
 	reply, status := utility.Request(vfs.Request{Operation: vfs.OperationOpen, Rights: rights, Path: path})
+	return reply.Handle, status
+}
+func (nativeFiles) OpenDirectory(path []byte) (vfs.Handle, vfs.Status) {
+	reply, status := utility.Request(vfs.Request{Operation: vfs.OperationOpen, Rights: vfs.Read,
+		OpenFlags: vfs.OpenDirectory | vfs.OpenDirectoryHandle, Path: path})
 	return reply.Handle, status
 }
 func (nativeFiles) Close(file vfs.Handle) vfs.Status {
@@ -78,6 +84,14 @@ func (nativeFiles) Rename(source, target []byte) vfs.Status {
 }
 func (nativeFiles) Truncate(path []byte, size uint64) vfs.Status {
 	_, status := utility.Request(vfs.Request{Operation: vfs.OperationTruncate, Path: path, Offset: size})
+	return status
+}
+func (nativeFiles) TruncateOpen(file vfs.Handle, size uint64) vfs.Status {
+	_, status := utility.Request(vfs.Request{Operation: vfs.OperationTruncate, Handle: file, Offset: size})
+	return status
+}
+func (nativeFiles) SetMetadata(path []byte, file vfs.Handle, change ramfs.MetadataChange) vfs.Status {
+	_, status := utility.Request(vfs.MetadataRequest(path, file, change))
 	return status
 }
 func (nativeFiles) ReadDir(path []byte, cursor uint32, target []byte) (sftp.DirBatch, vfs.Status) {
