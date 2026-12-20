@@ -149,6 +149,8 @@ run 'echo replacement > /mnt/w/meta-orig/child'
 run 'chmod 0666 /mnt/w/meta-orig/child'
 run 'echo go > /mnt/w/meta-renamed/go'
 await_marker 'dirfd independent ok'
+run '/system/linux/abi-probe handle-bit4 /mnt/w/meta-orig/child'
+expect '^handle bit4: 48 handle-only metadata changes ok$' 'ordinary handle-only metadata survives handle index bit 4'
 # A failed directory installation closes the handle the VFS already returned.
 # Repeating the bounded failure must leave fresh opens and the mount usable.
 run 'mkdir /mnt/w/meta-cleanup'

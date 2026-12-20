@@ -1201,14 +1201,17 @@ static int ext4_rw_test(const char *base)
 static int dirfd_rename(const char *original, const char *renamed)
 {
 	static const struct timespec exact[2] = {{1000, 123456789}, {2000, 987654321}};
-	char sentinel[400], originalChild[400], renamedChild[400];
+	char sentinel[400], originalChild[400], renamedChild[400], staleParent[400];
+	const char *base = strrchr(original, '/');
 	struct timespec pause = {0, 10000000};
 	struct stat after;
 	int dirfd, i;
 
-	if (snprintf(sentinel, sizeof sentinel, "%s/go", renamed) >= (int)sizeof sentinel ||
+	if (base == NULL ||
+	    snprintf(sentinel, sizeof sentinel, "%s/go", renamed) >= (int)sizeof sentinel ||
 	    snprintf(originalChild, sizeof originalChild, "%s/child", original) >= (int)sizeof originalChild ||
-	    snprintf(renamedChild, sizeof renamedChild, "%s/child", renamed) >= (int)sizeof renamedChild)
+	    snprintf(renamedChild, sizeof renamedChild, "%s/child", renamed) >= (int)sizeof renamedChild ||
+	    snprintf(staleParent, sizeof staleParent, "../%s/child", base + 1) >= (int)sizeof staleParent)
 		return 1;
 	dirfd = open(original, O_RDONLY | O_DIRECTORY);
 	if (dirfd < 0) {
@@ -1242,8 +1245,38 @@ static int dirfd_rename(const char *original, const char *renamed)
 		puts("dirfd rename: replacement child changed");
 		return 1;
 	}
+	errno = 0;
+	if (syscall(SYS_fchmodat, dirfd, staleParent, 0600, 0) != -1 || errno != EOPNOTSUPP ||
+	    probe_stat(originalChild, &after) != 0 || after.st_mode != (S_IFREG | 0666)) {
+		puts("dirfd rename: unsupported relative path fell back to stale name");
+		return 1;
+	}
 	close(dirfd);
 	puts("dirfd independent ok");
+	return 0;
+}
+
+/* handle_bit4 opens enough VFS objects for some handle indices to contain
+ * bit 4. Handle-only fchmod must still carry the complete handle in Note and
+ * never interpret those bits as a relative-path marker. */
+static int handle_bit4(const char *path)
+{
+	int fds[48], i;
+
+	for (i = 0; i < (int)(sizeof fds / sizeof fds[0]); i++) {
+		fds[i] = open(path, O_RDONLY);
+		if (fds[i] < 0) {
+			printf("handle bit4 open %d: errno=%d\n", i, errno);
+			return 1;
+		}
+	}
+	for (i = 0; i < (int)(sizeof fds / sizeof fds[0]); i++) {
+		if (syscall(SYS_fchmod, fds[i], 0640) != 0) {
+			printf("handle bit4 fchmod %d: errno=%d\n", i, errno);
+			return 1;
+		}
+	}
+	puts("handle bit4: 48 handle-only metadata changes ok");
 	return 0;
 }
 
@@ -1454,7 +1487,7 @@ static int metadata_test(const char *base)
 		ok = ok && fails(syscall(SYS_chown, "meta-file", 1234, (uint32_t)-1), EPERM) &&
 		     fails(syscall(SYS_fchown, fd, (uint32_t)-1, 5678), EPERM) &&
 		     fails(syscall(SYS_lchown, "meta-link", 1234, 5678), EPERM) &&
-		     fails(syscall(SYS_fchownat, dir, "../meta-file", 1234, (uint32_t)-1, 0), EPERM) &&
+		     fails(syscall(SYS_fchownat, dir, "../meta-file", 1234, (uint32_t)-1, 0), EOPNOTSUPP) &&
 		     fails(syscall(SYS_fchownat, fd, "", (uint32_t)-1, 5678, AT_EMPTY_PATH), EPERM) &&
 		     fails(syscall(SYS_chown, "meta-file", 0, 0), EPERM);
 		if (!ok && !failed_line)
@@ -5577,6 +5610,8 @@ int main(int argc, char **argv)
 			return dir_cleanup(argv[2]);
 		if (!strcmp(argv[1], "dirfd-rename") && argc >= 4)
 			return dirfd_rename(argv[2], argv[3]);
+		if (!strcmp(argv[1], "handle-bit4") && argc >= 3)
+			return handle_bit4(argv[2]);
 		if (!strcmp(argv[1], "session-timeout"))
 			return session_timeout();
 		if (!strcmp(argv[1], "open-timeout-existing"))

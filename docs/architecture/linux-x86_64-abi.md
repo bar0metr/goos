@@ -380,8 +380,10 @@ old name. For ordinary relative names, `fchmodat`, `fchownat`, and
 version 19, which walks from the directory node. The result follows the
 original directory even when another Linux family or a native process moves
 it and puts a replacement at the old path. Parent components and trailing
-slashes retain the pathname form; a followed link returns `ELOOP` from live
-traversal. A failed
+slashes return `EOPNOTSUPP` from a live directory descriptor, so unsupported
+forms never read the stale recorded name; a followed link returns `ELOOP`
+from live traversal. Handle-only metadata keeps the complete VFS handle and
+does not confuse any of its index bits with the relative request marker. A failed
 directory open closes the VFS handle it
 already received before returning the allocation errno. A device, stream, or
 unsupported filesystem field returns an explicit error instead of pretending

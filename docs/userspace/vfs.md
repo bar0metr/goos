@@ -98,8 +98,10 @@ checks match the path form, and a rename does not redirect it.
 When both `Path` and `Handle` are nonzero, `Path` is relative to that open
 directory and the VFS resolves it from the directory node. This preserves the
 original object's children across rename, replacement, or native moves by
-other processes. Parent components and trailing slashes retain the pathname
-form; a followed symbolic link returns `StatusLoop`.
+other processes. Linux rejects parent components and trailing slashes with
+`EOPNOTSUPP` rather than using a stale recorded pathname; a followed symbolic
+link returns `StatusLoop`. Handle-only metadata stores no relative path, so
+bits in a VFS handle index cannot select this form.
 `OperationOpen` with `OpenDirectoryHandle` returns a live handle for an
 existing directory in addition to the ordinary path-only directory open.
 Metadata, stat, truncation, and close through that handle follow the inode,

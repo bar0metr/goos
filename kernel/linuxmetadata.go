@@ -21,7 +21,7 @@ import (
 const noteRelativeMetadata = 1 << 4
 
 // liveMetadataPath reports whether raw can stay relative to a live directory
-// handle. Parent components and trailing slashes keep the pathname form.
+// handle. Parent components and trailing slashes are unsupported.
 func liveMetadataPath(raw []byte) bool {
 	if len(raw) == 0 || raw[0] == '/' || raw[len(raw)-1] == '/' {
 		return false
@@ -166,11 +166,17 @@ func (handler *linuxCallHandler) changeMetadata(request linuxcompat.Request, dir
 			} else {
 				path, trailing, errno := handler.resolvePath(state, dirfd, pathAddress, &local.linuxResolved)
 				live := false
-				if errno == 0 && dirfd != linuxabi.AtFDCWD && !trailing {
+				if errno == 0 && dirfd != linuxabi.AtFDCWD {
 					if description, open := state.FDs.Lookup(int(dirfd)); open && description.Kind == linuxcompat.FDVFSDirectory {
 						if object, found := linuxcompat.DirectoryObject(state.FamilyID, description.Object); found && object != 0 {
 							raw, copyErrno := handler.copyPath(pathAddress)
-							if copyErrno == 0 && liveMetadataPath(raw) {
+							if copyErrno != 0 {
+								return linuxErrno(copyErrno)
+							}
+							if len(raw) != 0 && raw[0] != '/' {
+								if !liveMetadataPath(raw) {
+									return linuxErrno(linuxabi.EOPNOTSUPP)
+								}
 								note := uint64(noteRelativeMetadata) | object<<8
 								if metadataNoFollow(request) {
 									note |= noteNoFollow
@@ -219,7 +225,7 @@ func (handler *linuxCallHandler) changeMetadata(request linuxcompat.Request, dir
 		return linuxErrno(linuxabi.EIO)
 	}
 	handle := vfs.Handle(0)
-	liveRelative := pending.Note&noteRelativeMetadata != 0
+	liveRelative := len(path) != 0 && pending.Note&noteRelativeMetadata != 0
 	if liveRelative {
 		handle = vfs.Handle(pending.Note >> 8)
 	} else if len(path) == 0 {

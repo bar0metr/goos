@@ -117,11 +117,14 @@ from the path recorded at open, so a rename by another process family or a
 native `mv` cannot redirect the call to a replacement at the original path.
 GVF1 version 19 defines this path-plus-handle form. The VFS checks write scope
 on the reached child and protection inherited from the opened directory;
-ownership still requires `MetadataAdmin`. Parent components and trailing
-slashes keep the pathname form anchored at the recorded canonical path.
-Live traversal refuses a followed symbolic link with `StatusLoop`; it does
-not resolve links through the stale pathname. Normal close, `dup2`, and
-close-on-exec release the VFS directory handle.
+ownership still requires `MetadataAdmin`. The relative marker in a pending
+call is interpreted only when a nonempty relative path was stored, so an
+ordinary handle-only request remains handle-only even when its VFS handle
+index contains bit 4. Linux refuses parent components and trailing slashes
+for a live directory descriptor with `EOPNOTSUPP`; they never fall back to
+the recorded pathname, which may now name a replacement. Live traversal
+refuses a followed symbolic link with `StatusLoop`. Normal close, `dup2`,
+and close-on-exec release the VFS directory handle.
 
 Directory installation can fail after VFS has already returned a live
 handle, when the bounded directory table or descriptor table is full. The
