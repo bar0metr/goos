@@ -84,7 +84,9 @@ FSETSTAT send permission and time changes to the common VFS metadata path;
 FSETSTAT on an open file or directory uses its live handle, including after a
 rename and replacement of its old path. Ownership requires the
 separate metadata-admin authority, which remote sessions do not receive, so
-chown fails closed. On the current FAT32 account homes mode and time changes
+chown fails closed. The separate xattr-admin authority is also absent from
+remote launches, so privileged xattr namespaces are hidden and refused;
+SFTP extended attributes remain unsupported (ADR 0236). On the current FAT32 account homes mode and time changes
 also report unsupported because FAT32 stores neither. Unknown flags are a bad
 message, EXTENDED attributes are unsupported, and a request combining SIZE
 with metadata is unsupported before any change. These fields are descriptive

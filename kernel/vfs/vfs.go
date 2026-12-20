@@ -76,7 +76,10 @@ const (
 	// StatusCrossDevice refuses a hard link between two filesystem
 	// instances.
 	StatusCrossDevice
-	lastStatus = StatusCrossDevice
+	// StatusNoAttr is a node that has no extended attribute of the requested
+	// name.
+	StatusNoAttr
+	lastStatus = StatusNoAttr
 )
 
 type Rights uint8
@@ -321,6 +324,9 @@ type Namespace struct {
 	// check could outlive.
 	dirBatch [MaxDirBatch]byte
 	dirEntry ramfs.Entry
+	// xattrList holds the names one extended attribute listing returned
+	// until each one is filtered by namespace policy.
+	xattrList [ramfs.MaxXattrList]byte
 	// scopeMembers answer repeated subtree checks without walking the backend,
 	// one per scope slot. Every change to a name, mount, or scope clears them
 	// through invalidate.
@@ -2056,6 +2062,8 @@ func mapStatus(status ramfs.Status) Status {
 		return StatusPeerDied
 	case ramfs.StatusUnsupported:
 		return StatusUnsupported
+	case ramfs.StatusNoAttr:
+		return StatusNoAttr
 	case ramfs.StatusIOError:
 		return StatusBackendError
 	default:

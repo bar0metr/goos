@@ -22,6 +22,7 @@ const (
 	KindNotEmpty
 	KindTooManyLinks
 	KindInternal
+	KindNoAttr
 )
 
 var kindNames = [...]string{
@@ -42,6 +43,7 @@ var kindNames = [...]string{
 	KindNotEmpty:      "directory not empty",
 	KindTooManyLinks:  "too many links",
 	KindInternal:      "internal error",
+	KindNoAttr:        "no attribute",
 }
 
 func (kind Kind) String() string {

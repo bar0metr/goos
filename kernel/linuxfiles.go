@@ -588,9 +588,13 @@ func (handler *linuxCallHandler) gatherWrite(request linuxcompat.Request, vector
 	return total, 0
 }
 
-// Filesystem routes the path and position calls, which share their decoding
-// more than they differ.
-func (handler *linuxCallHandler) Filesystem(request linuxcompat.Request) linuxcompat.Result {
+// filesystem routes the path and position calls, which share their decoding
+// more than they differ. Filesystem dispatches extended attributes before
+// this larger frame is entered, so their handler never shares the kernel
+// stack budget of every other filesystem call.
+//
+//go:noinline
+func (handler *linuxCallHandler) filesystem(request linuxcompat.Request) linuxcompat.Result {
 	arguments := &request.Arguments
 	switch request.Number {
 	case linuxabi.SysAccess:

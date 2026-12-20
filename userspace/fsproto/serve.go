@@ -26,6 +26,15 @@ type metadataVolume interface {
 	SetMetadata(id ramfs.NodeID, change ramfs.MetadataChange) ramfs.Status
 }
 
+// xattrVolume reads and writes extended attributes. A volume without it, such
+// as FAT32 or RAMFS, answers the xattr operations with StatusUnsupported.
+type xattrVolume interface {
+	GetXattr(id ramfs.NodeID, name []byte, target []byte) (int, ramfs.Status)
+	ListXattr(id ramfs.NodeID, target []byte) (int, ramfs.Status)
+	SetXattr(id ramfs.NodeID, name []byte, value []byte, flags ramfs.XattrFlags) ramfs.Status
+	RemoveXattr(id ramfs.NodeID, name []byte) ramfs.Status
+}
+
 // batchVolume lists many directory entries in one call. A volume without it
 // answers OperationReadDirBatch with StatusUnsupported.
 type batchVolume interface {
@@ -208,6 +217,65 @@ func Serve(volume Volume, request Request, cache []byte, name *[ramfs.MaxName]by
 			reply.Status = ramfs.StatusUnsupported
 		default:
 			reply.Status = metadata.SetMetadata(request.Node, change)
+		}
+	case OperationGetXattr, OperationListXattr, OperationSetXattr, OperationRemoveXattr:
+		if !validXattrRequest(request) {
+			reply.Status = ramfs.StatusInvalidArgument
+			break
+		}
+		xattrs, supported := volume.(xattrVolume)
+		if !supported {
+			reply.Status = ramfs.StatusUnsupported
+			break
+		}
+		switch request.Operation {
+		case OperationGetXattr, OperationListXattr:
+			capacity := int(request.Size)
+			var target []byte
+			if capacity != 0 {
+				var mapped bool
+				target, mapped = SlotBytes(cache, request)
+				if !mapped {
+					reply.Status = ramfs.StatusIOError
+					break
+				}
+			}
+			var required int
+			var status ramfs.Status
+			if request.Operation == OperationGetXattr {
+				required, status = xattrs.GetXattr(request.Node, request.Name, target)
+			} else {
+				required, status = xattrs.ListXattr(request.Node, target)
+			}
+			if status == ramfs.StatusOK && (required < 0 || required > ramfs.MaxXattrValue) {
+				required, status = 0, ramfs.StatusIOError
+			}
+			if status == ramfs.StatusOK && required > capacity {
+				// A short buffer receives the required length and none of the
+				// value. The backend must not have copied a partial value; the
+				// region is cleared so a stale cache byte is never mistaken for
+				// one.
+				for index := range target {
+					target[index] = 0
+				}
+			}
+			if status == ramfs.StatusOK {
+				reply.Value = uint64(required)
+			}
+			reply.Status = status
+		case OperationSetXattr:
+			value := []byte{}
+			if request.Size != 0 {
+				bytes, mapped := SlotBytes(cache, request)
+				if !mapped {
+					reply.Status = ramfs.StatusIOError
+					break
+				}
+				value = bytes
+			}
+			reply.Status = xattrs.SetXattr(request.Node, request.Name, value, request.XattrFlags)
+		default:
+			reply.Status = xattrs.RemoveXattr(request.Node, request.Name)
 		}
 	case OperationAcquire:
 		objects, ok := volume.(objectVolume)

@@ -191,7 +191,7 @@ func runOwner(pool *readPool, completionRead handle.ID) {
 		switch {
 		case !valid:
 			operation := fsproto.Operation(requestMessage.Payload[0])
-			if requestMessage.Correlation == 0 || operation < fsproto.OperationMount || operation > fsproto.OperationUnmount {
+			if requestMessage.Correlation == 0 || !fsproto.ValidOperation(operation) {
 				continue
 			}
 			reply = fsproto.Reply{Operation: operation, Status: ramfs.StatusInvalidArgument}

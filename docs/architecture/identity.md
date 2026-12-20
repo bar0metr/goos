@@ -253,6 +253,14 @@ the metadata-admin bit; `RemoteGrantAllowlist` excludes it and lookup, so
 remote account shells, descendants, and SFTP workers fail ownership changes
 closed. See [ADR 0235](../adr/0235-unix-metadata-mutation.md).
 
+The native `xattr` command declares `GrantVFS` and the independent
+`GrantXattrAdmin`, which PID 1 turns into `Authority.XattrAdmin` only for an
+indexed local launch. Command index format 14 adds the bit after
+metadata-admin. `RemoteGrantAllowlist` excludes it, so account shells,
+remote descendants, nested programs and SFTP workers cannot read or mutate
+privileged xattr namespaces. Attribute values, ACLs, ownership and UID zero
+never imply this right. See [ADR 0236](../adr/0236-extended-attribute-writer.md).
+
 ```text
 user status | provision | reset --confirm
 user list | show NAME | add NAME | disable NAME | enable NAME | delete NAME

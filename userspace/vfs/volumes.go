@@ -139,10 +139,26 @@ func (service *Service) VolumeMounted(slot uint8) bool {
 // vfsStatus carries a backend status across to the namespace's statuses.
 func vfsStatus(status ramfs.Status) vfs.Status {
 	switch status {
+	case ramfs.StatusOK:
+		return vfs.StatusOK
+	case ramfs.StatusAlreadyExists:
+		return vfs.StatusAlreadyExists
+	case ramfs.StatusNotDirectory:
+		return vfs.StatusNotDirectory
+	case ramfs.StatusIsDirectory:
+		return vfs.StatusIsDirectory
+	case ramfs.StatusNotEmpty:
+		return vfs.StatusNotEmpty
+	case ramfs.StatusResourceExhausted:
+		return vfs.StatusResourceExhausted
+	case ramfs.StatusNoSpace:
+		return vfs.StatusNoSpace
 	case ramfs.StatusCorrupt:
 		return vfs.StatusCorrupt
 	case ramfs.StatusUnsupported:
 		return vfs.StatusUnsupported
+	case ramfs.StatusNoAttr:
+		return vfs.StatusNoAttr
 	case ramfs.StatusTimeout:
 		return vfs.StatusTimeout
 	case ramfs.StatusPeerDied:

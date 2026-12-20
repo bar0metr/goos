@@ -74,6 +74,7 @@ an errno; nothing is accepted and ignored.
 | `fcntl(72)` | partial | `F_DUPFD`, `F_DUPFD_CLOEXEC`, `F_GETFD`, `F_SETFD`, `F_GETFL`, `F_SETFL` for `O_APPEND` and `O_NONBLOCK`; others `EINVAL` |
 | `chmod(90)`, `fchmod(91)`, `fchmodat(268)` | implemented | stores the low 12 mode bits on ext4; FAT32 and RAMFS have no Unix mode and return `EOPNOTSUPP` (ADR 0235) |
 | `chown(92)`, `fchown(93)`, `lchown(94)`, `fchownat(260)` | implemented | uint32 ownership with `UINT32_MAX` meaning omitted at the syscall boundary; requires the VFS metadata-admin authority inside the session scope, otherwise `EPERM`; no-change is an authorized no-op (ADR 0235) |
+| `setxattr(188)`, `lsetxattr(189)`, `fsetxattr(190)`, `getxattr(191)`, `lgetxattr(192)`, `fgetxattr(193)`, `listxattr(194)`, `llistxattr(195)`, `flistxattr(196)`, `removexattr(197)`, `lremovexattr(198)`, `fremovexattr(199)` | implemented | ext4 inode-body and external attributes with Linux create/replace flags, size queries, short-buffer `ERANGE`, missing `ENODATA`, `E2BIG` above 64 KiB values, no-follow and live descriptor forms; `user.*` follows scope, privileged namespaces need the trusted xattr-admin right, otherwise `EPERM` and hidden from list (ADR 0236) |
 | `getcwd(79)`, `chdir(80)` | implemented | the working directory; `chdir` requires an existing directory |
 | `rename(82)`, `renameat(264)`, `renameat2(316)` | partial | files replace an existing target, directories need a free name; `renameat2` takes no flags |
 | `mkdir(83)`, `mkdirat(258)` | implemented | the mode is ignored |
@@ -388,6 +389,41 @@ directory open closes the VFS handle it
 already received before returning the allocation errno. A device, stream, or
 unsupported filesystem field returns an explicit error instead of pretending
 success.
+
+## Extended attributes
+
+The twelve xattr calls (`setxattr`, `lsetxattr`, `fsetxattr`, `getxattr`,
+`lgetxattr`, `fgetxattr`, `listxattr`, `llistxattr`, `flistxattr`,
+`removexattr`, `lremovexattr`, `fremovexattr`) use `GVF1` version 20
+(ADR 0236). Path calls resolve through the session like other file calls;
+the `l*` forms set `NoFollow`, and the `f*` forms address the live open
+file or directory descriptor. A rename or replacement cannot redirect a
+held file descriptor, and relative directory descriptors walk from the live
+directory node. Values and buffers up to 64 KiB travel in a second
+attached memory object that the handler opens bounded by the requested
+size and closes after the exchange.
+
+The syscall boundary validates the name (1 to 255 bytes, no NUL), flags
+(only `XATTR_CREATE` and `XATTR_REPLACE`; unknown bits `EINVAL`), value
+length (at most 65536 bytes, otherwise `E2BIG`) and user pointers before
+any mutation. Both flags follow the Linux existence order: an existing name
+with create returns `EEXIST`, a missing name with replace returns `ENODATA`.
+A size-only get or list returns the required length; a short buffer returns
+`ERANGE` without writing past its size; an empty value is distinct from a
+missing attribute. Listing returns NUL-terminated names with a final NUL.
+
+`user.*` reads and writes within ordinary scope on regular files and
+directories; on a symbolic link or special file it reads as missing, is
+hidden from listing and refuses mutation with `EPERM`. `trusted.*`,
+`security.*`, `system.*` and POSIX or rich ACL entries require the separate
+xattr-admin right; without it list hides them and get, set and remove
+return `EPERM` for every process UID. This policy is stricter than the
+namespace-specific errors a Linux kernel returns for a process without
+`CAP_SYS_ADMIN`; GoOS never infers authority from UID, mode, ownership or
+attributes and never silently drops an entry it cannot address. Read-only
+or protected `user.*` mutations return `EROFS`; a backend without xattr
+support returns `EOPNOTSUPP`; on-disk corruption returns `EUCLEAN`; a bad
+descriptor returns `EBADF`. SFTP extended attributes remain unsupported.
 
 ## Directory listing
 

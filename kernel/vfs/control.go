@@ -16,7 +16,9 @@ const (
 	// session identity to AddSession (ADR 0234). Version 13 adds bounded
 	// positive read/read-write path grants to AddSession (ADR 0234). Version
 	// 14 adds the trusted metadata-administration permission to AddSession.
-	ControlVersion      = uint16(14)
+	// Version 15 adds the trusted extended attribute administration
+	// permission to AddSession.
+	ControlVersion      = uint16(15)
 	operationAddSession = byte(1)
 	operationSync       = byte(2)
 	// operationSetFilesystem hands the service the client end of a channel to

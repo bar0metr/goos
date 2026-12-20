@@ -174,6 +174,12 @@ const (
 	attachName
 	// attachExecutable lends the executable snapshot being filled.
 	attachExecutable
+	// attachXattrSource lends the I/O buffer holding an extended attribute
+	// value the VFS reads (set), and attachXattrSink lends it for the VFS to
+	// fill with a value or name list (get, list). The data object is attached
+	// after the path object when the request's paths do not fit the message.
+	attachXattrSource
+	attachXattrSink
 )
 
 // vfsExchange runs the exchange of the current stage. It sends operation
@@ -220,6 +226,9 @@ func (handler *linuxCallHandler) vfsWantsPeer(state *linuxcompat.ProcessState, o
 	if attachment == attachPaths && vfs.FitsInline(operation) {
 		return false
 	}
+	if (attachment == attachXattrSource || attachment == attachXattrSink) && operation.Size == 0 && vfs.FitsInline(operation) {
+		return false
+	}
 	_, channelID, side, reachable := handler.vfsEndpoint(state)
 	if !reachable {
 		return false
@@ -253,12 +262,17 @@ func (handler *linuxCallHandler) vfsIssue(stage uint8, operation vfs.Request, at
 	if !contextFound {
 		return handler.vfsFailed()
 	}
-	needsPeer := attachment != attachPaths || !vfs.FitsInline(operation)
+	needsPeer := true
+	if attachment == attachPaths {
+		needsPeer = !vfs.FitsInline(operation)
+	} else if attachment == attachXattrSource || attachment == attachXattrSink {
+		needsPeer = operation.Size != 0 || !vfs.FitsInline(operation)
+	}
 	correlation, fresh := context.Session.Next()
 	if !reachable || !fresh {
 		return handler.vfsFailed()
 	}
-	var transfers [1]ipc.Transfer
+	var transfers [2]ipc.Transfer
 	var peerHandles *handle.Table
 	attached := 0
 	if needsPeer {
@@ -276,9 +290,17 @@ func (handler *linuxCallHandler) vfsIssue(stage uint8, operation vfs.Request, at
 		case attachPaths:
 			object, granted = attachPath(owner, operation.Path, operation.Target)
 			operation.PathsAttached = true
+			if granted {
+				transfers[attached] = ipc.Transfer{Handle: object, Type: handle.TypeMemory, Rights: rights}
+				attached++
+			}
 		case attachSink:
 			rights |= capability.Write
 			object, granted = lendIOBuffer(handler.task, state, owner, rights)
+			if granted {
+				transfers[attached] = ipc.Transfer{Handle: object, Type: handle.TypeMemory, Rights: rights}
+				attached++
+			}
 		case attachName:
 			rights |= capability.Write
 			object, granted = lendIOBuffer(handler.task, state, owner, rights)
@@ -286,18 +308,57 @@ func (handler *linuxCallHandler) vfsIssue(stage uint8, operation vfs.Request, at
 				copyToObject(buffer, 0, operation.Path)
 				operation.PathsAttached = true
 			}
+			if granted {
+				transfers[attached] = ipc.Transfer{Handle: object, Type: handle.TypeMemory, Rights: rights}
+				attached++
+			}
 		case attachExecutable:
 			rights = capability.Write
 			object, granted = lendLinuxExecObject(handler.task, owner, rights)
+			if granted {
+				transfers[attached] = ipc.Transfer{Handle: object, Type: handle.TypeMemory, Rights: rights}
+				attached++
+			}
+		case attachXattrSource, attachXattrSink:
+			if !vfs.FitsInline(operation) {
+				pathObject, pathGranted := attachPath(owner, operation.Path, operation.Target)
+				if !pathGranted {
+					handler.vfsAbandon()
+					return linuxabi.ENOMEM
+				}
+				operation.PathsAttached = true
+				transfers[attached] = ipc.Transfer{Handle: pathObject, Type: handle.TypeMemory, Rights: capability.Read}
+				attached++
+			}
+			if operation.Size != 0 {
+				rights = capability.Read
+				if attachment == attachXattrSink {
+					rights |= capability.Write
+				}
+				object, granted = lendIOBuffer(handler.task, state, owner, rights)
+				if granted {
+					operation.XattrData = true
+					transfers[attached] = ipc.Transfer{Handle: object, Type: handle.TypeMemory, Rights: rights}
+					attached++
+				}
+			} else {
+				granted = true
+			}
 		default:
 			object, granted = lendIOBuffer(handler.task, state, owner, rights)
+			if granted {
+				transfers[attached] = ipc.Transfer{Handle: object, Type: handle.TypeMemory, Rights: rights}
+				attached++
+			}
 		}
 		if !granted {
+			for index := 0; index < attached; index++ {
+				nativeCallHandler{root: handler.root}.HandleClose(uint64(transfers[index].Handle))
+			}
 			handler.vfsAbandon()
 			return linuxabi.ENOMEM
 		}
-		transfers[0] = ipc.Transfer{Handle: object, Type: handle.TypeMemory, Rights: rights}
-		peerHandles, attached = peer.Handles(), 1
+		peerHandles = peer.Handles()
 	}
 	var encoded bool
 	local.linuxVFSMessage, encoded = vfs.EncodeRequest(operation, correlation)

@@ -995,3 +995,7 @@ CA-0178	goos/userspace/cmd/remoted-worker	authenticatedToken	process	owned	none
 CA-1227	goos/userspace/bin/chmod	manifest	process	immutable	none
 CA-1228	goos/userspace/bin/chown	manifest	process	immutable	none
 CA-1229	goos/userspace/bin/chgrp	manifest	process	immutable	none
+CA-1230	goos/userspace/bin/xattr	manifest	process	immutable	none
+CA-1231	goos/userspace/bin/xattr	dataBuffer	process	owned	none
+CA-1232	goos/userspace/bin/xattr	hexBuffer	process	owned	none
+CA-1233	goos/userspace/utility	xattrPage	process	lock	none

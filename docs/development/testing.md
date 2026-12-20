@@ -334,6 +334,17 @@ GoOS keeps fast host validation separate from the complete QEMU gate.
   the guest off. It then checks the two partitions with the GoOS reader and
   recovery and with the pinned `e2fsck` and `debugfs`, so it needs Docker
   as `test-ext4-mutations` does. `test-all` and `release-check` run it.
+- `make test-ext4-xattr-unit` runs the xattr planner, namespace, codec,
+  Linux ABI, native `xattr` command and fixture hash host tests (ADR 0236).
+- `make test-ext4-xattr-fixtures` checks the pinned `xattr-mixed` and
+  `xattr-shared` images in the pinned e2fsprogs container: `e2fsck -fn`,
+  raw block headers and values, and the Linux-created shared attribute block
+  with reference count 2. It needs Docker.
+- `make test-ext4-xattr-vm` boots validation images from those fixtures,
+  runs the native `xattr` command and `abi-probe xattr`, checks shared-block
+  copy-on-write, peer preservation and final free, and inspects the extracted
+  partitions with pinned `debugfs` and `e2fsck -fn`. It needs Docker and QEMU;
+  `test-all` and `release-check` run the unit, fixture and VM targets.
 - `make test-pve-ext4` runs `fsbench` three times under KVM on a 1 GiB
   ext4 partition mounted read-write beside the installed system;
   `tools/ext4fixture/linux-ext4-reference.sh` runs the same program on

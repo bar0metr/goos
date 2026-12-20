@@ -100,6 +100,19 @@ below without a rebuild.
    reports the process count without its limit. The VFS service has no
    status operation, so its open-file table stays invisible.
 
+### Extended attribute bounds
+
+ADR 0236 adds no queue or worker. One xattr request carries at most 255-byte
+names, 64 KiB values or lists, and 256 entries per attribute area. The ext4
+planner reserves at most four metadata credits per mutation (`xattrReserve`),
+stages one external block and updates an inode table block and superblock
+under the existing transaction headroom. `GVF1` attaches at most two memory
+objects per request: the path/name object and one 64 KiB xattr data object;
+the Linux compatibility layer reuses its 16-page I/O buffer and the native
+utility owns one 64 KiB xattr page per session. The new `xattr` command owns
+one 64 KiB value buffer and one 2 KiB hex buffer per process. All decode
+loops are bounded by those lengths and entry counts.
+
 ## Implementation artifacts
 
 These bounds have no justification beyond the current code. Each is a
@@ -249,6 +262,7 @@ records.
 | `kernel/ramfs.MaxNodes` | 65536 | profile | instance | 64-node chunks on demand | `StatusResourceExhausted` | `df` |
 | `kernel/ramfs.MaxFileSize` | about 4 GiB | protocol (index depth) | file | pages on write | `StatusResourceExhausted` | n/a |
 | `kernel/ramfs.MaxName`, `kernel/ramfs.MaxVolumeName`, `kernel/ramfs.MaxInlineData`, `kernel/ramfs.MaxDirBatch`, `kernel/ramfs.MaxDirRecord` | `NameMax`, 64, payload, 4096, record | protocol | n/a | n/a | refused | n/a |
+| `kernel/ramfs.MaxXattrName`, `kernel/ramfs.MaxXattrValue`, `kernel/ramfs.MaxXattrList` | 255, 64 KiB, 64 KiB | protocol (Linux `XATTR_NAME_MAX`, `XATTR_SIZE_MAX`, `XATTR_LIST_MAX`) | n/a | n/a | refused (`StatusInvalidArgument`, `StatusNameTooLong`) | n/a |
 | `kernel/ramfs.MaxLinkTarget` | `PathMax` − 1 | protocol (ADR 0223) | symbolic link | one page per RAMFS link | `StatusNameTooLong`, Linux `ENAMETOOLONG` | n/a |
 | `userspace/vfs.MaxReadWorkers` | 4 | profile | VFS service | one worker each | requests queue (`ReadQueueCapacity` 8) | none |
 | `userspace/cmd/ext4.maxReadWorkers` | 4 | profile | ext4 service | four read-worker goroutines; `jobs` and `results` each hold at most four jobs | owner stops read admission at four in flight; no request-rate growth | ADR 0232 |
@@ -359,6 +373,7 @@ fields from `OpStatus` and the TCP fields from `OpTCPStatus`.
 | `userspace/init.MaxRestarts` | 3 | policy | service | none | service stays failed | `services` |
 | `userspace/init.MaxName`, `userspace/init.MaxExecutable`, `userspace/init.MaxProcessName`, `userspace/init.MaxBootText` | 31, 127, 16, 64 | protocol | n/a | n/a | refused | n/a |
 | `userspace/ext4.MaxNameLength` | 255 | protocol (ext4 on-disk format) | n/a | n/a | lookup `KindNameTooLong`; longer stored names are corrupt | n/a |
+| `userspace/ext4.MaxXattrName`, `userspace/ext4.MaxXattrValue`, `userspace/ext4.MaxXattrList` | 255, 65536, 65536 | protocol (Linux xattr limits, ADR 0236) | n/a | at most one 64 KiB value or list per request; one 64 KiB static command buffer | `KindNameTooLong`, `KindInvalid`; Linux `ERANGE`, `E2BIG` | n/a |
 | `userspace/ext4.MaxReaddirPrefetchEntries`, `userspace/ext4.MaxReaddirPrefetchBlocks` | 256, 1024 | profile (ADR 0231) | ext4 service | 256 entries, 4 MiB of block buffers at 4 KiB blocks, static per mount | batch truncated, blocks evicted by LRU | none |
 | `kernel/vfs.MaxVolumes`, `kernel/vfs.MaxVolumePath` | 4, 64 | profile (ADR 0222) | system | VFS volume slots, block slots, PID 1 slots: static | mount refused, no slot | `mount` listing, `services` |
 | `userspace/exec.MaxVolumeArgument` | 120 | protocol | n/a | n/a | mount request refused | n/a |

@@ -39,6 +39,9 @@ type Volume struct {
 	// in the shared file cache.
 	source [ext4.MaxNameLength]byte
 	target [ramfs.MaxLinkTarget]byte
+	// xattrList holds the NUL-terminated extended attribute names one
+	// listing returns. Extended attribute operations are owner-serialized.
+	xattrList [ramfs.MaxXattrList]byte
 }
 
 // dirPrefetch holds the batch ReadDirBatch decodes: entries in cursor order
@@ -123,6 +126,13 @@ func statusOf(err error) ramfs.Status {
 		return ramfs.StatusAlreadyExists
 	case ext4.KindNotEmpty:
 		return ramfs.StatusNotEmpty
+	case ext4.KindNameTooLong:
+		// The native status set has no separate name-too-long value; the wire
+		// protocol rejects names over MaxXattrName before the backend, and the
+		// Linux handler maps that bound to ERANGE before calling the VFS.
+		return ramfs.StatusInvalidArgument
+	case ext4.KindNoAttr:
+		return ramfs.StatusNoAttr
 	case ext4.KindTooManyLinks:
 		return ramfs.StatusResourceExhausted
 	case ext4.KindInternal:

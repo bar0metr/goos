@@ -46,3 +46,15 @@ committed bytes of the others alone.
 | `hash-tea`, `hash-legacy` | writable profile, directory hash changed with `tune2fs -E hash_alg` | 1200 names, half with bytes above 0x7f |
 | `many` | writable profile, 4 KiB blocks, `metadata_csum`, `64bit` | one indexed directory of 10000 files with 16384 inodes, for the readdir prefetch regressions (ADR 0231) |
 | `blockmap-1k` | ext3-style: no extents, no `flex_bg`, 1 KiB blocks | a file reaching triple-indirect blocks, a 300-entry indexed directory |
+| `xattr-mixed` | writable profile, 4 KiB blocks, `metadata_csum`, `64bit` | inode-body and external attributes: empty, binary, large, trusted, security, system, POSIX ACL and an unknown valid `gnu.*` index; built by pinned e2fsprogs 1.47.2 `debugfs ea_set` |
+| `xattr-shared` | writable profile, 4 KiB blocks, `metadata_csum`, `64bit` | two inodes with identical large `user.*` attributes sharing one external attribute block with `h_refcount == 2`; written by Linux 6.12.115-0-virt (Alpine 3.22.8 netboot kernel and modloop, BusyBox 1.38.0) under QEMU TCG |
+
+`tools/ext4fixture/make-xattr-fixtures.sh` rebuilds the two xattr images.
+It pins and verifies the Alpine 3.22.8 `vmlinuz-virt` (sha256
+`8ce908a8cb28d55adcacf8a16609fa400e07a8826f0084ae5b13b8cb91b9ab`),
+`modloop-virt` (sha256
+`34e9118b3932de15962a35d3b9adc59982a577d74d25418575e1ec596f4ef969`) and the
+static BusyBox (sha256
+`9209cc9efa5840f06e0e61f78c1ca4b9a374eb6508ac0bd831cf53181a86f2db`). The
+generated `xattr-fixtures.txt` records the provenance and image hashes. The
+script leaves canonical and legacy bytes unchanged.

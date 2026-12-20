@@ -85,10 +85,25 @@ nanosecond access and modification times through the same VFS metadata path
 commands receive it, account shells and SFTP workers do not. Content writes
 and ownership changes clear set-id bits. Changing a value to what it already
 holds leaves ctime and the pending transaction alone; unrepresentable
-timestamps and unsupported fields fail without partial change. Extended
-attributes stay as Linux left them until the separate writer card; permissions,
-ownership, and ACLs are descriptive and never grant GoOS authority or enforce
-DAC.
+timestamps and unsupported fields fail without partial change.
+
+Extended attributes are readable and writable through the native `xattr`
+command (`xattr get`, `xattr list`, `xattr set`, `xattr remove`, with
+`-h` for no-follow, `-c`/`-r` for create/replace and `-e` for hex values)
+and through Linux `getxattr`, `lgetxattr`, `fgetxattr`, `listxattr`,
+`llistxattr`, `flistxattr`, `setxattr`, `lsetxattr`, `fsetxattr`,
+`removexattr`, `lremovexattr` and `fremovexattr` (ADR 0236). `user.*`
+attributes follow ordinary scoped read and write access. `trusted.*`,
+`security.*`, `system.*` and POSIX or rich ACL attributes need the separate
+xattr-admin right, which only local indexed commands receive; without it a
+listing hides those entries and direct calls fail with permission denied.
+Linux UID zero has no exemption. Unknown valid attribute namespaces and
+values remain on disk across every rewrite, but GoOS hides them and does not
+address them by name. ACL values round-trip without enforcement or
+inheritance. Shared attribute blocks are copied on write, and an attribute
+block is freed only when its last reference goes. Permissions, ownership,
+ACLs and attributes are descriptive and never grant GoOS authority or
+enforce DAC.
 
 Operations commit through the journal in ordered-data mode, in batches
 (ADR 0227). An operation that returned is durable once `fsync`, the shell's
@@ -122,3 +137,14 @@ checks each one with the pinned `e2fsck -fn` and `debugfs`, has `e2fsck`
 replay journals GoOS left after a simulated power cut, and has GoOS replay
 journals `debugfs` wrote; it needs Docker too, and `DOCKER_FLAGS` passes extra `docker run` options such as
 `--dns`.
+`make test-ext4-xattr-unit` runs the xattr planner, namespace, codec and
+Linux ABI host tests.
+`make test-ext4-xattr-vm` boots two real ext4 partitions from the pinned
+`xattr-mixed` and `xattr-shared` fixtures, runs the native `xattr` command
+and the Linux `abi-probe xattr` workload, checks shared-block copy-on-write
+and final free, and inspects the extracted partitions with pinned `debugfs`
+and `e2fsck -fn`. `xattr-shared` is written by a pinned Linux 6.12 guest so
+the shared block and its reference count come from the Linux kernel.
+`tools/ext4fixture/check-xattr-fixture.sh` checks the committed fixtures
+independently. `test-ext4-xattr-unit`, `test-ext4-xattr-vm` and
+`test-ext4-xattr-fixtures` are wired into `test-all` and `release-check`.

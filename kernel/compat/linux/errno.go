@@ -58,6 +58,8 @@ func VFSErrno(status vfs.Status, permission VFSPermissionContext, exhaustion abi
 		return abi.ETIMEDOUT
 	case vfs.StatusUnsupported:
 		return abi.EOPNOTSUPP
+	case vfs.StatusNoAttr:
+		return abi.ENODATA
 	case vfs.StatusLoop:
 		return abi.ELOOP
 	case vfs.StatusCrossDevice:

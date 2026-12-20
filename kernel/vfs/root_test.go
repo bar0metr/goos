@@ -232,7 +232,7 @@ func TestRootDoesNotExcludeMountBelowIt(t *testing.T) {
 }
 
 func TestAddSessionWireVersionAndShape(t *testing.T) {
-	if ControlVersion != 14 {
+	if ControlVersion != 15 {
 		t.Fatalf("control version %d", ControlVersion)
 	}
 	plain := Authority{Confined: true}

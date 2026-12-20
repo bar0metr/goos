@@ -189,7 +189,9 @@ func route(request Request, handler Handler) Result {
 			abi.SysReadlink, abi.SysReadlinkat, abi.SysChmod, abi.SysFchmod, abi.SysFchmodat,
 			abi.SysChown, abi.SysFchown, abi.SysLchown, abi.SysFchownat, abi.SysUtimensat,
 			abi.SysSymlink, abi.SysSymlinkat, abi.SysLink, abi.SysLinkat,
-			abi.SysFsync, abi.SysFdatasync:
+			abi.SysFsync, abi.SysFdatasync,
+			abi.SysSetxattr, abi.SysLsetxattr, abi.SysFsetxattr, abi.SysGetxattr, abi.SysLgetxattr, abi.SysFgetxattr,
+			abi.SysListxattr, abi.SysLlistxattr, abi.SysFlistxattr, abi.SysRemovexattr, abi.SysLremovexattr, abi.SysFremovexattr:
 			return handler.Filesystem(request)
 		case abi.SysBrk:
 			return handler.Brk(request)

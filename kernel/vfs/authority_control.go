@@ -13,6 +13,7 @@ const (
 	addSessionIdentity      = 2
 	addSessionPositive      = 4
 	addSessionMetadataAdmin = 8
+	addSessionXattrAdmin    = 16
 )
 
 // sessionIdentitySize is the fixed inline size of a SessionIdentity:
@@ -42,6 +43,9 @@ func addSessionRequest(server handle.ID, authority Authority, identity SessionId
 	}
 	if authority.MetadataAdmin {
 		message.Payload[1] |= addSessionMetadataAdmin
+	}
+	if authority.XattrAdmin {
+		message.Payload[1] |= addSessionXattrAdmin
 	}
 	for slot, rights := range authority.Grants {
 		message.Payload[2+slot] = byte(rights)
@@ -84,11 +88,12 @@ func DecodeAddSessionAuthority(message ipc.Message) (handle.ID, Authority, Sessi
 	if message.PayloadSize == 1 {
 		return message.Handles[0], authority, identity, message.Payload[1] == 0
 	}
-	if message.PayloadSize < 2+MaxScopes+1 || message.Payload[1]&^(addSessionConfined|addSessionIdentity|addSessionPositive|addSessionMetadataAdmin) != 0 {
+	if message.PayloadSize < 2+MaxScopes+1 || message.Payload[1]&^(addSessionConfined|addSessionIdentity|addSessionPositive|addSessionMetadataAdmin|addSessionXattrAdmin) != 0 {
 		return 0, authority, identity, false
 	}
 	authority.Confined = message.Payload[1]&addSessionConfined != 0
 	authority.MetadataAdmin = message.Payload[1]&addSessionMetadataAdmin != 0
+	authority.XattrAdmin = message.Payload[1]&addSessionXattrAdmin != 0
 	for slot := range authority.Grants {
 		authority.Grants[slot] = Rights(message.Payload[2+slot])
 	}

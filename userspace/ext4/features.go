@@ -114,7 +114,7 @@ var Features = [...]Feature{
 	{"dir_prealloc", Compat, compatDirPrealloc, ReadWrite, "allocation hint; never acted on"},
 	{"imagic_inodes", Compat, compatImagicInodes, ReadOnly, "AFS inodes are not maintained"},
 	{"has_journal", Compat, compatHasJournal, ReadWrite, "internal journal only; required for read-write"},
-	{"ext_attr", Compat, compatExtAttr, ReadWrite, "existing attributes are preserved"},
+	{"ext_attr", Compat, compatExtAttr, ReadWrite, "inode-body and external attributes are written; unknown valid entries are preserved (ADR 0236)"},
 	{"resize_inode", Compat, compatResizeInode, ReadWrite, "reserved descriptor blocks are left untouched"},
 	{"dir_index", Compat, compatDirIndex, ReadWrite, "hash-indexed directories"},
 	{"lazy_bg", Compat, compatLazyBG, ReadOnly, "obsolete lazy group initialization"},
