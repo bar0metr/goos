@@ -80,10 +80,12 @@ func hasPrefix(value []byte, prefix string) bool {
 }
 
 // xattrNode validates one named operation on node. It returns the backend to
-// use and the node's kind. A backend without XattrBackend is Unsupported.
-// Privileged names require XattrAdmin and the ordinary scope. A mutated
-// protected node or pinned executable is refused. user.* on a kind other
-// than a regular file or directory is missing for reads and refused for
+// use and the node's kind. The name's namespace is checked first; then a
+// backend without XattrBackend is Unsupported before any authority,
+// protection or scope check, because the operation itself is unavailable
+// there. Privileged names require XattrAdmin and the ordinary scope. A
+// mutated protected node or pinned executable is refused. user.* on a kind
+// other than a regular file or directory is missing for reads and refused for
 // mutations, as Linux's user namespace handler behaves.
 func (namespace *Namespace) xattrNode(owner Owner, mountIndex uint8, node ramfs.NodeID, protected bool, name []byte, mutate bool) (XattrBackend, ramfs.Kind, Status) {
 	mounted := &namespace.mounts[mountIndex]
@@ -92,15 +94,15 @@ func (namespace *Namespace) xattrNode(owner Owner, mountIndex uint8, node ramfs.
 	if status != StatusOK {
 		return nil, 0, status
 	}
+	xattrs, supported := backend.(XattrBackend)
+	if !supported {
+		return nil, 0, StatusUnsupported
+	}
 	if class == xattrPrivilegedNamespace && !namespace.authority(owner).XattrAdmin {
 		return nil, 0, StatusPermissionDenied
 	}
 	if mutate && (protected || namespace.executablePinned(mountIndex, node)) {
 		return nil, 0, StatusPermissionDenied
-	}
-	xattrs, supported := backend.(XattrBackend)
-	if !supported {
-		return nil, 0, StatusUnsupported
 	}
 	stat, backendStatus := backend.Stat(node)
 	if backendStatus != ramfs.StatusOK {

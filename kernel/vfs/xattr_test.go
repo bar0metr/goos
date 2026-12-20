@@ -506,22 +506,82 @@ func TestXattrOpenAndAtAndScopes(t *testing.T) {
 func TestXattrUnsupportedBackend(t *testing.T) {
 	namespace, fs := mountedNamespace(t)
 	owner := Owner(1)
-	if status := namespace.CreateAs(owner, []byte("/f"), false, 0o644); status != StatusOK {
+	if status := namespace.CreateAs(owner, []byte("/d"), true, 0o755); status != StatusOK {
 		t.Fatal(status)
 	}
-	if _, status := namespace.GetXattr(owner, []byte("/f"), []byte("user.a"), nil); status != StatusUnsupported {
-		t.Fatalf("get = %d", status)
+	if status := namespace.CreateAs(owner, []byte("/d/f"), false, 0o644); status != StatusOK {
+		t.Fatal(status)
 	}
-	if _, status := namespace.ListXattr(owner, []byte("/f"), nil); status != StatusUnsupported {
+	path := []byte("/d/f")
+	// A backend without XattrBackend answers Unsupported for user.* and for
+	// every privileged name, before authority, scope or protection is asked.
+	for _, name := range []string{"user.a", "trusted.a", "security.a", "system.a", "system.posix_acl_access", "system.richacl"} {
+		if _, status := namespace.GetXattr(owner, path, []byte(name), nil); status != StatusUnsupported {
+			t.Fatalf("%s get = %d", name, status)
+		}
+		if status := namespace.SetXattr(owner, path, []byte(name), []byte("v"), 0); status != StatusUnsupported {
+			t.Fatalf("%s set = %d", name, status)
+		}
+		if status := namespace.RemoveXattr(owner, path, []byte(name)); status != StatusUnsupported {
+			t.Fatalf("%s remove = %d", name, status)
+		}
+	}
+	if _, status := namespace.ListXattr(owner, path, nil); status != StatusUnsupported {
 		t.Fatalf("list = %d", status)
 	}
-	if status := namespace.SetXattr(owner, []byte("/f"), []byte("user.a"), []byte("v"), 0); status != StatusUnsupported {
-		t.Fatalf("set = %d", status)
+	// Name validation runs first, even on a backend with no xattr support.
+	if status := namespace.SetXattr(owner, path, []byte("user."), []byte("v"), 0); status != StatusInvalidArgument {
+		t.Fatalf("malformed name = %d", status)
 	}
-	if status := namespace.RemoveXattr(owner, []byte("/f"), []byte("user.a")); status != StatusUnsupported {
-		t.Fatalf("remove = %d", status)
+	long := make([]byte, ramfs.MaxXattrName+1)
+	copy(long, "user.")
+	if status := namespace.SetXattr(owner, path, long, []byte("v"), 0); status != StatusNameTooLong {
+		t.Fatalf("long name = %d", status)
 	}
-	_ = fs
+	// A pinned executable is refused for mutations on a supporting backend;
+	// on an unsupported backend the method is still Unsupported first. Open
+	// before installing the scope, whose denied mask limits later opens.
+	file, status := namespace.Open(owner, path, Read)
+	if status != StatusOK {
+		t.Fatal(status)
+	}
+	if status := namespace.PrepareExecutable(owner, file); status != StatusOK {
+		t.Fatalf("prepare = %d", status)
+	}
+	if status := namespace.SetXattr(owner, path, []byte("user.a"), []byte("v"), 0); status != StatusUnsupported {
+		t.Fatalf("pinned set = %d", status)
+	}
+	namespace.Close(owner, file)
+	// Backend support is checked before scope denial: a confined owner with no
+	// scope grant still learns that the method is unsupported, not denied.
+	if status := namespace.InstallScope(0, []byte("/d"), true, Read|Write); status != StatusOK {
+		t.Fatalf("scope = %d", status)
+	}
+	if status := namespace.SetAuthority(Owner(2), Authority{Confined: true}); status != StatusOK {
+		t.Fatalf("authority = %d", status)
+	}
+	if _, status := namespace.GetXattr(Owner(2), path, []byte("user.a"), nil); status != StatusUnsupported {
+		t.Fatalf("ungranted get = %d", status)
+	}
+	if status := namespace.SetXattr(Owner(2), path, []byte("trusted.a"), []byte("v"), 0); status != StatusUnsupported {
+		t.Fatalf("ungranted privileged set = %d", status)
+	}
+	// Backend support is checked before protection too: a protected node on
+	// a backend that cannot hold xattrs reports Unsupported.
+	_, node, status := namespace.Resolve(path)
+	if status != StatusOK {
+		t.Fatal(status)
+	}
+	if status := namespace.Protect(fs, node); status != StatusOK {
+		t.Fatalf("protect = %d", status)
+	}
+	if status := namespace.SetXattr(owner, path, []byte("user.a"), []byte("v"), 0); status != StatusUnsupported {
+		t.Fatalf("protected set = %d", status)
+	}
+	if status := namespace.RemoveXattr(owner, path, []byte("trusted.a")); status != StatusUnsupported {
+		t.Fatalf("protected remove = %d", status)
+	}
+	namespace.Unprotect()
 	// Map status completeness: every sentinel status has its VFS value.
 	if mapStatus(ramfs.StatusNoAttr) != StatusNoAttr || mapStatus(ramfs.StatusNoSpace) != StatusNoSpace ||
 		mapStatus(ramfs.StatusAlreadyExists) != StatusAlreadyExists || mapStatus(ramfs.StatusCorrupt) != StatusCorrupt {

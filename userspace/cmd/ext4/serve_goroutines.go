@@ -94,15 +94,6 @@ func (pool *readPool) drainAndReply() {
 	}
 }
 
-// readOnly reports whether the operation may run on a worker.
-func readOnly(operation fsproto.Operation) bool {
-	switch operation {
-	case fsproto.OperationStat, fsproto.OperationOpen, fsproto.OperationRead, fsproto.OperationFilesystemInfo:
-		return true
-	}
-	return false
-}
-
 // bridgeReadCompletions is no longer used: workers write the wake stream
 // directly, so there is no extra goroutine hop between a finished read and
 // the owner's wait.

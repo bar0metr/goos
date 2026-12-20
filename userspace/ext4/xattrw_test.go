@@ -1468,6 +1468,9 @@ func xattrExpectCorruptRead(t *testing.T, device *scratchDevice) {
 	if _, err := fs.XattrGet(inode, xattrMustName(t, "user.big1")); KindOf(err) != KindCorrupt {
 		t.Fatalf("XattrGet: got %v, want corrupt", err)
 	}
+	if _, err := fs.Xattrs(inode); KindOf(err) != KindCorrupt {
+		t.Fatalf("legacy Xattrs: got %v, want corrupt", err)
+	}
 }
 
 func xattrExpectCorruptMutation(t *testing.T, device *scratchDevice) {
@@ -1565,6 +1568,84 @@ func TestXattrCorruptCases(t *testing.T) {
 	}
 }
 
+// TestXattrACLSuffixFailClosed checks malformed ACL/richacl entries whose
+// on-disk suffix is non-empty. They must fail closed as corrupt on every
+// read path (new and legacy) and on every mutation, without rewriting or
+// preserving the malformed entry. Valid ACL entries with empty suffixes are
+// still accepted.
+func TestXattrACLSuffixFailClosed(t *testing.T) {
+	fixture := newXattrCorruptFixture(t)
+	for _, tc := range []struct {
+		name  string
+		where string
+		index byte
+		edit  func(*testing.T, *xattrCorruptFixture, *scratchDevice)
+	}{
+		{"body-index-2", "body", 2, func(t *testing.T, f *xattrCorruptFixture, d *scratchDevice) {
+			f.editInode(t, d, func(raw []byte) { raw[f.bodyStart+4+1] = 2 })
+		}},
+		{"body-index-3", "body", 3, func(t *testing.T, f *xattrCorruptFixture, d *scratchDevice) {
+			f.editInode(t, d, func(raw []byte) { raw[f.bodyStart+4+1] = 3 })
+		}},
+		{"body-index-8", "body", 8, func(t *testing.T, f *xattrCorruptFixture, d *scratchDevice) {
+			f.editInode(t, d, func(raw []byte) { raw[f.bodyStart+4+1] = 8 })
+		}},
+		{"block-index-2", "block", 2, func(t *testing.T, f *xattrCorruptFixture, d *scratchDevice) {
+			f.editBlock(t, d, func(data []byte) { data[32+1] = 2 })
+		}},
+		{"block-index-3", "block", 3, func(t *testing.T, f *xattrCorruptFixture, d *scratchDevice) {
+			f.editBlock(t, d, func(data []byte) { data[32+1] = 3 })
+		}},
+		{"block-index-8", "block", 8, func(t *testing.T, f *xattrCorruptFixture, d *scratchDevice) {
+			f.editBlock(t, d, func(data []byte) { data[52+1] = 8 })
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			device := fixture.device()
+			tc.edit(t, fixture, device)
+			xattrExpectCorruptRead(t, device)
+			if err := verifyVolume(device); err == nil {
+				t.Fatalf("verifyVolume accepted malformed ACL suffix in %s", tc.where)
+			}
+			xattrExpectCorruptMutation(t, device)
+		})
+	}
+	t.Run("empty-acl-suffix-still-valid", func(t *testing.T) {
+		fs, device := scratch(t, "canonical")
+		inode := xattrNewFile(t, fs, "valid-acl")
+		for _, pair := range []struct {
+			index byte
+			value []byte
+		}{
+			{2, []byte{1, 0, 0, 0, 0xff, 0xff, 0xff, 0xff}},
+			{3, []byte{2, 0, 0, 0}},
+			{8, []byte{8, 7, 6, 5}},
+		} {
+			name := XattrName{Index: pair.index}
+			if err := fs.XattrSet(inode, name, pair.value, 0); err != nil {
+				t.Fatalf("set valid ACL index %d: %v", pair.index, err)
+			}
+			current := xattrReload(t, fs, inode)
+			if got, err := fs.XattrGet(current, name); err != nil || !bytes.Equal(got, pair.value) {
+				t.Fatalf("get valid ACL index %d: %x %v", pair.index, got, err)
+			}
+		}
+		current := xattrReload(t, fs, inode)
+		names, err := fs.XattrList(current)
+		if err != nil || len(names) != 3 || names[0].Index != 2 || len(names[0].Suffix) != 0 ||
+			names[1].Index != 3 || len(names[1].Suffix) != 0 || names[2].Index != 8 || len(names[2].Suffix) != 0 {
+			t.Fatalf("valid ACL list: %+v %v", names, err)
+		}
+		if legacy, err := fs.Xattrs(current); err != nil || len(legacy) != 3 {
+			t.Fatalf("valid ACL legacy list: %d %v", len(legacy), err)
+		}
+		if err := fs.Sync(); err != nil {
+			t.Fatal(err)
+		}
+		checkVolume(t, device)
+	})
+}
+
 func TestXattrVerifyVolumeCatchesDamage(t *testing.T) {
 	fixture := newXattrCorruptFixture(t)
 	if err := verifyVolume(fixture.device()); err != nil {
@@ -1593,6 +1674,12 @@ func TestXattrVerifyVolumeCatchesDamage(t *testing.T) {
 				copy(data[32:52], data[52:72])
 				copy(data[52:72], first[:])
 			})
+		}},
+		{"body-acl-suffix", func(t *testing.T, f *xattrCorruptFixture, d *scratchDevice) {
+			f.editInode(t, d, func(raw []byte) { raw[f.bodyStart+4+1] = 2 })
+		}},
+		{"block-acl-suffix", func(t *testing.T, f *xattrCorruptFixture, d *scratchDevice) {
+			f.editBlock(t, d, func(data []byte) { data[32+1] = 8 })
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1700,6 +1787,14 @@ func TestXattrParserLimits(t *testing.T) {
 	records, err := parseXattrEntries(aclEmpty, aclEmpty, 0, xattrWhereInode)
 	if err != nil || len(records) != 1 || len(records[0].suffix) != 0 {
 		t.Fatalf("empty ACL name: %+v %v", records, err)
+	}
+	for _, index := range []byte{2, 3, 8} {
+		aclWithSuffix := make([]byte, 64)
+		end = build(aclWithSuffix, 0, index, []byte("x"), 0, 0)
+		putLE32(aclWithSuffix[end:], 0)
+		if _, err := parseXattrEntries(aclWithSuffix, aclWithSuffix, 0, xattrWhereInode); KindOf(err) != KindCorrupt {
+			t.Fatalf("ACL index %d with suffix: %v", index, err)
+		}
 	}
 	unknownValid := make([]byte, 64)
 	end = build(unknownValid, 0, 99, []byte("opaque"), 0, 0)
@@ -1912,6 +2007,388 @@ func TestXattrAllocatorFailureRollsBackPending(t *testing.T) {
 	if got, err := fs.XattrGet(xattrReload(t, fs, a), name); err != nil || !bytes.Equal(got, newValue) {
 		t.Fatalf("retry value: %x %v", got, err)
 	}
+}
+
+// xattrPickFreeBlocks returns free blocks that are not in the pending
+// transaction, so a test can stage metadata blocks without touching the
+// allocation bitmaps.
+func xattrPickFreeBlocks(t *testing.T, fs *FS, want int) []uint64 {
+	t.Helper()
+	if want <= 0 {
+		return nil
+	}
+	selected := map[uint64]bool{}
+	if fs.pending != nil {
+		for block := range fs.pending.blocks {
+			selected[block] = true
+		}
+		for _, run := range fs.pending.freed {
+			for index := uint64(0); index < run.count; index++ {
+				selected[run.start+index] = true
+			}
+		}
+	}
+	var out []uint64
+	for group := fs.groups; group > 0 && len(out) < want; {
+		group--
+		desc, err := fs.group(uint32(group))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if desc.Flags&groupBlockUninit != 0 {
+			continue
+		}
+		data, unlock, err := fs.cache.get(desc.BlockBitmap)
+		if err != nil {
+			t.Fatal(err)
+		}
+		bitmap := append([]byte(nil), data...)
+		unlock()
+		start, count := fs.groupStart(uint32(group)), fs.groupBlocks(uint32(group))
+		for bit := uint64(0); bit < count && len(out) < want; bit++ {
+			if testBit(bitmap, bit) {
+				continue
+			}
+			block := start + bit
+			if block <= uint64(fs.sb.FirstDataBlock) || selected[block] {
+				continue
+			}
+			selected[block] = true
+			out = append(out, block)
+		}
+	}
+	if len(out) < want {
+		t.Fatalf("only %d free blocks, want %d", len(out), want)
+	}
+	return out
+}
+
+// xattrFillPending stages extra metadata blocks into the pending batch
+// through the production transaction layer, so reserve's credit boundary
+// can be exercised near maxTxnCredits without allocating anything.
+func xattrFillPending(t *testing.T, fs *FS, targetMeta int) {
+	t.Helper()
+	if targetMeta < 0 || targetMeta > maxTxnCredits {
+		t.Fatalf("target pending meta %d outside [0,%d]", targetMeta, maxTxnCredits)
+	}
+	have := 0
+	if fs.pending != nil {
+		have = fs.pending.meta
+	}
+	if targetMeta < have {
+		t.Fatalf("pending already holds %d meta blocks, above target %d", have, targetMeta)
+	}
+	need := targetMeta - have
+	if need == 0 {
+		return
+	}
+	blocks := xattrPickFreeBlocks(t, fs, need)
+	if err := fs.begin(); err != nil {
+		t.Fatalf("begin pending fill: %v", err)
+	}
+	for _, block := range blocks {
+		if _, err := fs.stageZero(block, true); err != nil {
+			fs.abort()
+			t.Fatalf("stage pending metadata block %d: %v", block, err)
+		}
+	}
+	if err := fs.fold(); err != nil {
+		fs.abort()
+		t.Fatalf("fold pending fill: %v", err)
+	}
+	if fs.txn != nil {
+		t.Fatal("pending fill left an open transaction")
+	}
+	if fs.pending == nil || fs.pending.meta != targetMeta {
+		got := 0
+		if fs.pending != nil {
+			got = fs.pending.meta
+		}
+		t.Fatalf("pending meta = %d, want %d", got, targetMeta)
+	}
+}
+
+// TestXattrCreditLimitAndStepRollback covers R-06d: near maxTxnCredits the
+// xattr reserve either commits the previous pending batch first or refuses
+// after reserve with the pending batch intact. It also checks the
+// step-credit guard aborts the xattr transaction layer without partial
+// staging.
+func TestXattrCreditLimitAndStepRollback(t *testing.T) {
+	shared := xattrMustName(t, "user.shared")
+	oldValue := bytes.Repeat([]byte{'S'}, 700)
+	newValue := bytes.Repeat([]byte{'N'}, 700)
+
+	t.Run("reserve-commits-pending-at-limit", func(t *testing.T) {
+		fs, device := scratch(t, "xattr-shared")
+		a := resolve(t, fs, "/share-a")
+		b := resolve(t, fs, "/share-b")
+		if err := fs.SetAttributes(b, AttributeChange{SetMode: true, Mode: 0o640}); err != nil {
+			t.Fatalf("pending semantic change: %v", err)
+		}
+		if !fs.Pending() {
+			t.Fatal("expected a pending batch after SetAttributes")
+		}
+		xattrFillPending(t, fs, 245) // 245+4 > 248 forces reserve to commit first
+		if fs.pending.meta != 245 || fs.pendingBlocks() < 245 {
+			t.Fatalf("pending fill: meta %d blocks %d", fs.pending.meta, fs.pendingBlocks())
+		}
+		beforeBlocks := fs.pendingBlocks()
+		beforeCommits := fs.commits
+		saved := append([]byte(nil), device.data...)
+		if err := fs.XattrSet(a, shared, newValue, 0); err != nil {
+			t.Fatalf("credit-boundary xattr set: %v", err)
+		}
+		if fs.commits <= beforeCommits {
+			t.Fatal("reserve did not commit the pending batch at the credit boundary")
+		}
+		if bytes.Equal(device.data, saved) {
+			t.Fatal("reserve committed pending batch without writing the device")
+		}
+		if fs.txn != nil {
+			t.Fatal("xattr set left an open transaction")
+		}
+		if fs.pending == nil || fs.pending.meta == 0 || fs.pending.meta > maxTxnCredits-txnHeadroom {
+			t.Fatalf("fresh xattr pending batch: meta %v", fs.pending)
+		}
+		if fs.pendingBlocks() >= beforeBlocks {
+			t.Fatalf("old pending batch not committed: %d -> %d blocks", beforeBlocks, fs.pendingBlocks())
+		}
+		if got, err := fs.XattrGet(resolve(t, fs, "/share-a"), shared); err != nil || !bytes.Equal(got, newValue) {
+			t.Fatalf("new value before sync: %x %v", got, err)
+		}
+		if got, err := fs.XattrGet(resolve(t, fs, "/share-b"), shared); err != nil || !bytes.Equal(got, oldValue) {
+			t.Fatalf("peer value before sync: %x %v", got, err)
+		}
+		if err := fs.Sync(); err != nil {
+			t.Fatal(err)
+		}
+		if fs.Pending() {
+			t.Fatal("sync left pending state")
+		}
+		checkVolume(t, device)
+		afterB := resolve(t, fs, "/share-b")
+		if afterB.Mode&0o777 != 0o640 {
+			t.Fatalf("committed pending semantic change lost: mode %o", afterB.Mode&0o777)
+		}
+		if got, err := fs.XattrGet(resolve(t, fs, "/share-a"), shared); err != nil || !bytes.Equal(got, newValue) {
+			t.Fatalf("new value after sync: %x %v", got, err)
+		}
+		if got, err := fs.XattrGet(afterB, shared); err != nil || !bytes.Equal(got, oldValue) {
+			t.Fatalf("peer value after sync: %x %v", got, err)
+		}
+		if err := fs.Unmount(); err != nil {
+			t.Fatal(err)
+		}
+		checkVolume(t, device)
+	})
+
+	t.Run("alloc-failure-at-credit-limit-keeps-pending", func(t *testing.T) {
+		fs, device := scratch(t, "xattr-shared")
+		a := resolve(t, fs, "/share-a")
+		b := resolve(t, fs, "/share-b")
+		if err := fs.SetAttributes(b, AttributeChange{SetMode: true, Mode: 0o640}); err != nil {
+			t.Fatalf("pending semantic change: %v", err)
+		}
+		xattrFillPending(t, fs, 240) // 240+4 <= 248 fits without committing
+		pendingBlocks := fs.pendingBlocks()
+		pendingMeta := fs.pending.meta
+		saved := append([]byte(nil), device.data...)
+		changeBefore := xattrReload(t, fs, a).Change
+		oldBlock := a.FileACL
+		oldSectors := a.Blocks512
+		if oldBlock == 0 {
+			t.Fatal("fixture share-a has no shared block")
+		}
+		blockBefore := xattrReadBlock(t, device, oldBlock, int(fs.blockSize))
+		freeBefore, _ := fs.freeCounts()
+		reserved := fs.sb.ReservedBlocks
+		fs.sb.ReservedBlocks = uint64(freeBefore)
+		err := fs.XattrSet(a, shared, newValue, 0)
+		fs.sb.ReservedBlocks = reserved
+		wantKind(t, err, KindNoSpace)
+		if fs.txn != nil {
+			t.Fatal("failed COW left an open transaction")
+		}
+		if !fs.Pending() || fs.pending.meta != pendingMeta || fs.pendingBlocks() != pendingBlocks {
+			t.Fatal("failed COW dropped or changed the near-limit pending batch")
+		}
+		if !bytes.Equal(device.data, saved) {
+			t.Fatal("failed COW wrote the device")
+		}
+		afterA := xattrReload(t, fs, a)
+		if afterA.Change != changeBefore || afterA.FileACL != oldBlock || afterA.Blocks512 != oldSectors {
+			t.Fatalf("failed COW changed share-a: %+v", afterA)
+		}
+		if got, err := fs.XattrGet(afterA, shared); err != nil || !bytes.Equal(got, oldValue) {
+			t.Fatalf("value after failed COW: %x %v", got, err)
+		}
+		if freeAfter, _ := fs.freeCounts(); freeAfter != freeBefore {
+			t.Fatalf("failed COW changed free blocks: %d -> %d", freeBefore, freeAfter)
+		}
+		blockAfter := xattrReadBlock(t, device, oldBlock, int(fs.blockSize))
+		xattrBlockUnchangedExceptRefs(t, blockBefore, blockAfter, fs.sb.HasMetadataCsum())
+		checkVolume(t, device)
+		// Retry with the allocator available: the same pending batch fits,
+		// the COW succeeds, and the batch threshold commits everything.
+		if err := fs.XattrSet(a, shared, newValue, 0); err != nil {
+			t.Fatalf("COW retry: %v", err)
+		}
+		if fs.Pending() {
+			t.Fatal("retry did not commit the batch above batchMeta")
+		}
+		if err := fs.Sync(); err != nil {
+			t.Fatal(err)
+		}
+		checkVolume(t, device)
+		afterA = resolve(t, fs, "/share-a")
+		afterB := resolve(t, fs, "/share-b")
+		if afterA.FileACL == 0 || afterA.FileACL == oldBlock || afterA.Blocks512 != oldSectors {
+			t.Fatalf("retry COW layout: acl %d/%d sectors %d, old block %d", afterA.FileACL, oldSectors, afterA.Blocks512, oldBlock)
+		}
+		if got, err := fs.XattrGet(afterA, shared); err != nil || !bytes.Equal(got, newValue) {
+			t.Fatalf("retry value: %x %v", got, err)
+		}
+		if afterB.Mode&0o777 != 0o640 {
+			t.Fatalf("pending semantic change lost on retry: mode %o", afterB.Mode&0o777)
+		}
+		if afterB.FileACL != oldBlock {
+			t.Fatalf("peer moved off old block: %d != %d", afterB.FileACL, oldBlock)
+		}
+		if got, err := fs.XattrGet(afterB, shared); err != nil || !bytes.Equal(got, oldValue) {
+			t.Fatalf("peer value after retry: %x %v", got, err)
+		}
+		if freeAfter, _ := fs.freeCounts(); freeAfter != freeBefore-1 {
+			t.Fatalf("free blocks after COW: %d, want %d", freeAfter, freeBefore-1)
+		}
+		oldAfter := xattrReadBlock(t, device, oldBlock, int(fs.blockSize))
+		if le32(oldAfter, 4) != 1 {
+			t.Fatalf("old shared block refcount %d, want 1", le32(oldAfter, 4))
+		}
+		xattrBlockUnchangedExceptRefs(t, blockBefore, oldAfter, fs.sb.HasMetadataCsum())
+		if err := fs.Unmount(); err != nil {
+			t.Fatal(err)
+		}
+		checkVolume(t, device)
+	})
+
+	t.Run("credit-boundary-remove-commits-pending", func(t *testing.T) {
+		fs, device := scratch(t, "xattr-shared")
+		a := resolve(t, fs, "/share-a")
+		b := resolve(t, fs, "/share-b")
+		if err := fs.SetAttributes(b, AttributeChange{SetMode: true, Mode: 0o640}); err != nil {
+			t.Fatalf("pending semantic change: %v", err)
+		}
+		xattrFillPending(t, fs, 245)
+		beforeBlocks := fs.pendingBlocks()
+		beforeCommits := fs.commits
+		saved := append([]byte(nil), device.data...)
+		oldBlock := a.FileACL
+		oldSectors := a.Blocks512
+		freeBefore, _ := fs.freeCounts()
+		blockBefore := xattrReadBlock(t, device, oldBlock, int(fs.blockSize))
+		if err := fs.XattrRemove(a, shared); err != nil {
+			t.Fatalf("credit-boundary xattr remove: %v", err)
+		}
+		if fs.commits <= beforeCommits {
+			t.Fatal("remove did not commit the pending batch at the credit boundary")
+		}
+		if bytes.Equal(device.data, saved) {
+			t.Fatal("remove committed pending batch without writing the device")
+		}
+		if fs.txn != nil || fs.pending == nil || fs.pending.meta > maxTxnCredits-txnHeadroom {
+			t.Fatalf("remove pending state invalid: txn %v pending %+v", fs.txn, fs.pending)
+		}
+		if fs.pendingBlocks() >= beforeBlocks {
+			t.Fatalf("old pending batch not committed by remove: %d -> %d blocks", beforeBlocks, fs.pendingBlocks())
+		}
+		afterA := resolve(t, fs, "/share-a")
+		if afterA.FileACL != 0 || afterA.Blocks512+uint64(fs.blockSize/512) != oldSectors {
+			t.Fatalf("remove release accounting: acl %d sectors %d, old %d", afterA.FileACL, afterA.Blocks512, oldSectors)
+		}
+		if _, err := fs.XattrGet(afterA, shared); KindOf(err) != KindNoAttr {
+			t.Fatalf("removed shared attribute still visible: %v", err)
+		}
+		if got, err := fs.XattrGet(afterA, xattrMustName(t, "user.shared2")); err != nil || string(got) != "shared-two" {
+			t.Fatalf("body attribute after remove: %q %v", got, err)
+		}
+		afterB := resolve(t, fs, "/share-b")
+		if afterB.FileACL != oldBlock {
+			t.Fatalf("peer lost shared block reference: %d != %d", afterB.FileACL, oldBlock)
+		}
+		if got, err := fs.XattrGet(afterB, shared); err != nil || !bytes.Equal(got, oldValue) {
+			t.Fatalf("peer value after remove: %x %v", got, err)
+		}
+		if err := fs.Sync(); err != nil {
+			t.Fatal(err)
+		}
+		checkVolume(t, device)
+		afterB = resolve(t, fs, "/share-b")
+		if afterB.Mode&0o777 != 0o640 {
+			t.Fatalf("pending semantic change lost after remove: mode %o", afterB.Mode&0o777)
+		}
+		if got, err := fs.XattrGet(resolve(t, fs, "/share-b"), shared); err != nil || !bytes.Equal(got, oldValue) {
+			t.Fatalf("peer value after sync: %x %v", got, err)
+		}
+		oldAfter := xattrReadBlock(t, device, oldBlock, int(fs.blockSize))
+		if le32(oldAfter, 4) != 1 {
+			t.Fatalf("shared block refcount after remove: %d, want 1", le32(oldAfter, 4))
+		}
+		xattrBlockUnchangedExceptRefs(t, blockBefore, oldAfter, fs.sb.HasMetadataCsum())
+		if freeAfter, _ := fs.freeCounts(); freeAfter != freeBefore {
+			t.Fatalf("remove decrement changed free blocks: %d -> %d", freeBefore, freeAfter)
+		}
+		if err := fs.Unmount(); err != nil {
+			t.Fatal(err)
+		}
+		checkVolume(t, device)
+	})
+
+	t.Run("step-exceeded-aborts-without-touching-pending", func(t *testing.T) {
+		fs, device := scratch(t, "xattr-shared")
+		b := resolve(t, fs, "/share-b")
+		if err := fs.SetAttributes(b, AttributeChange{SetMode: true, Mode: 0o640}); err != nil {
+			t.Fatalf("pending semantic change: %v", err)
+		}
+		if !fs.Pending() {
+			t.Fatal("expected a pending batch")
+		}
+		saved := append([]byte(nil), device.data...)
+		pendingMeta := fs.pending.meta
+		pendingBlocks := fs.pendingBlocks()
+		blocks := xattrPickFreeBlocks(t, fs, 2)
+		err := fs.mutate(func() error {
+			if _, err := fs.reserve(1, 0); err != nil {
+				return err
+			}
+			if _, err := fs.stageZero(blocks[0], true); err != nil {
+				return err
+			}
+			if _, err := fs.stageZero(blocks[1], true); err != nil {
+				return err
+			}
+			return nil
+		})
+		if KindOf(err) != KindInternal || !strings.Contains(err.Error(), "credits") {
+			t.Fatalf("step overflow: got %v, want internal credit refusal", err)
+		}
+		if fs.txn != nil {
+			t.Fatal("step refusal left an open transaction")
+		}
+		if !fs.Pending() || fs.pending.meta != pendingMeta || fs.pendingBlocks() != pendingBlocks {
+			t.Fatal("step refusal changed or lost the pending batch")
+		}
+		if !bytes.Equal(device.data, saved) {
+			t.Fatal("step refusal wrote the device")
+		}
+		checkVolume(t, device)
+		if err := fs.Sync(); err != nil {
+			t.Fatal(err)
+		}
+		checkVolume(t, device)
+		if after := resolve(t, fs, "/share-b"); after.Mode&0o777 != 0o640 {
+			t.Fatalf("pending semantic change lost after step refusal: mode %o", after.Mode&0o777)
+		}
+	})
 }
 
 // resolveErr walks a path without failing the test.

@@ -356,8 +356,13 @@ func parseXattrEntries(entries []byte, base []byte, entryStart int, where xattrW
 		if index == 0 {
 			return nil, corrupt("attribute index zero")
 		}
-		if nameLen == 0 && index != uint8(xattrIndexACLAccess) &&
-			index != uint8(xattrIndexACLDefault) && index != uint8(xattrIndexRichACL) {
+		isACL := index == uint8(xattrIndexACLAccess) ||
+			index == uint8(xattrIndexACLDefault) || index == uint8(xattrIndexRichACL)
+		if isACL {
+			if nameLen != 0 {
+				return nil, corrupt("ACL attribute name has a suffix")
+			}
+		} else if nameLen == 0 {
 			return nil, corrupt("empty attribute name for non-ACL index")
 		}
 		suffix := entries[offset+xattrEntryHeader : offset+xattrEntryHeader+nameLen]

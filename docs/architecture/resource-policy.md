@@ -109,9 +109,12 @@ stages one external block and updates an inode table block and superblock
 under the existing transaction headroom. `GVF1` attaches at most two memory
 objects per request: the path/name object and one 64 KiB xattr data object;
 the Linux compatibility layer reuses its 16-page I/O buffer and the native
-utility owns one 64 KiB xattr page per session. The new `xattr` command owns
-one 64 KiB value buffer and one 2 KiB hex buffer per process. All decode
-loops are bounded by those lengths and entry counts.
+utility owns one 64 KiB xattr page per session. Each `ext4vol.Volume` owns
+one fixed 64 KiB `xattrList` buffer for filtering a listing, and each
+`vfs.Namespace` owns one fixed 64 KiB `xattrList` buffer (the kernel
+validation `bootVFS` instance accounts for one more in BSS). The new `xattr`
+command owns one 64 KiB value buffer and one 2 KiB hex buffer per process.
+All decode loops are bounded by those lengths and entry counts.
 
 ## Implementation artifacts
 

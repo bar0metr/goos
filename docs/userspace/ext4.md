@@ -137,14 +137,19 @@ checks each one with the pinned `e2fsck -fn` and `debugfs`, has `e2fsck`
 replay journals GoOS left after a simulated power cut, and has GoOS replay
 journals `debugfs` wrote; it needs Docker too, and `DOCKER_FLAGS` passes extra `docker run` options such as
 `--dns`.
-`make test-ext4-xattr-unit` runs the xattr planner, namespace, codec and
-Linux ABI host tests.
+`make test-ext4-xattr-unit` runs the xattr planner, namespace, codec,
+Linux ABI and native command host tests.
 `make test-ext4-xattr-vm` boots two real ext4 partitions from the pinned
 `xattr-mixed` and `xattr-shared` fixtures, runs the native `xattr` command
 and the Linux `abi-probe xattr` workload, checks shared-block copy-on-write
 and final free, and inspects the extracted partitions with pinned `debugfs`
 and `e2fsck -fn`. `xattr-shared` is written by a pinned Linux 6.12 guest so
 the shared block and its reference count come from the Linux kernel.
-`tools/ext4fixture/check-xattr-fixture.sh` checks the committed fixtures
-independently. `test-ext4-xattr-unit`, `test-ext4-xattr-vm` and
-`test-ext4-xattr-fixtures` are wired into `test-all` and `release-check`.
+`make test-ext4-xattr-mutations` exports five clean xattr-mutated images
+and eleven deterministic crash cuts and checks them with pinned `e2fsck` and
+`debugfs`, including GoOS recovered images and repeated replay.
+`make test-ext4-xattr-roundtrip` runs GoOS, a real Linux 6.12 guest and GoOS
+again on the mixed and shared partitions, checking `e2fsck -fn` and `debugfs`
+at every clean handoff. `tools/ext4fixture/check-xattr-fixture.sh` checks the
+committed fixtures independently. All five `test-ext4-xattr-*` targets are
+wired into `test-all` and `release-check`.

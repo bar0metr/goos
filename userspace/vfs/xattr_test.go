@@ -173,8 +173,12 @@ func TestXattrOnUnsupportedAndProtectedPaths(t *testing.T) {
 	if reply, _ := xattrList(service, testSession, []byte("/tmp"), 0, small[:], false); reply.Status != vfs.StatusUnsupported {
 		t.Fatalf("ramfs list = %+v", reply)
 	}
-	// The protected system directory refuses mutations and allows reads; its
-	// backend is FAT32 here, so the read reports Unsupported after protection.
+	// The FAT32 service wrapper (Remote) implements XattrBackend for every
+	// volume, so the VFS checks protection before calling it and refuses with
+	// PermissionDenied; the remote then reports Unsupported only for an
+	// xattr-capable interface whose volume lacks the on-disk feature.
+	// Unsupported-before-policy is exercised on a backend without the
+	// interface (RAMFS here and kernel/vfs xattr tests).
 	if reply := xattrSet(service, testSession, []byte("/persist/system/bin/ls"), 0, []byte("user.a"), []byte("v"), 0, false); reply.Status != vfs.StatusPermissionDenied {
 		t.Fatalf("protected set = %+v", reply)
 	}

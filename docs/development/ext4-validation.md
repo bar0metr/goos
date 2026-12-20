@@ -22,12 +22,13 @@ KVM on the same node.
 | `make -j3 test-ext4-read-restart` | four reader processes, a synchronized active-worker fault, descriptor revocation, replacement and correct reads after recovery; guest images pass recovery and `e2fsck` | TCG, Docker |
 | `make test-pve-ext4` | `fsbench` five times on a 1 GiB read-write volume with the settled page count after each, 10000 names in one directory, the volume filled to `ENOSPC` and written again, then RAMFS and FAT32 for comparison | KVM |
 | `tools/ext4fixture/linux-ext4-reference.sh` | the same `fsbench` on Linux 6.12 | KVM |
-
 | `make test-ext4-xattr-unit` | xattr name/flag rules, inode-body/external placement, repack, hashes and checksums, shared-block copy-on-write, reference decrement/free, ENOSPC rollback, crash cuts, namespace policy, fsproto and GVF1 codecs, Linux ABI translation and native `xattr` command (ADR 0236) | host |
 | `make test-ext4-xattr-fixtures` | `xattr-mixed` and `xattr-shared` fixtures: `e2fsck -fn`, raw headers and values, Linux-created shared block with reference count 2 | host, Docker |
 | `make test-ext4-xattr-vm` | native `xattr` command and Linux `abi-probe xattr` on writable ext4 partitions, shared COW and peer preservation, final free, extracted images checked by `debugfs` and `e2fsck -fn` | TCG, Docker |
+| `make test-ext4-xattr-mutations` | five clean xattr-mutated images and eleven deterministic crash cuts (torn primary included) checked by pinned `e2fsck` and `debugfs`, with GoOS recovered images and repeated replay | host, Docker |
+| `make test-ext4-xattr-roundtrip` | real Linux 6.12 guest reads and modifies GoOS-written attributes on mixed and shared partitions; second GoOS boot verifies Linux changes and copies the Linux-created shared block; pinned `e2fsck -fn`/`debugfs` at each clean handoff | TCG, Docker |
 
-`test-all` and `release-check` run the three `test-ext4-xattr-*` gates.
+`test-all` and `release-check` run the five `test-ext4-xattr-*` gates: unit, fixtures, VM, mutations and roundtrip.
 `test-all` and `release-check` run `test-ext4-concurrency`, including its
 `test-ext4-read-equivalence` prerequisite, alongside the pre-M3 host and TCG
 gates. `release-check` also runs `test-ext4-read-restart` after `test-ext4-rw`.
