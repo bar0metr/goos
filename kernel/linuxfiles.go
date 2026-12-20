@@ -699,17 +699,46 @@ func (handler *linuxCallHandler) filesystemMutations(request linuxcompat.Request
 func (handler *linuxCallHandler) filesystemPosition(request linuxcompat.Request) linuxcompat.Result {
 	switch request.Number {
 	case linuxabi.SysGetdents64:
-		return handler.getdents(request)
+		return handler.filesystemGetdents(request)
 	case linuxabi.SysLseek:
-		return handler.seek(request)
+		return handler.filesystemSeek(request)
 	case linuxabi.SysGetcwd:
-		return handler.getcwd(request)
+		return handler.filesystemGetcwd(request)
 	case linuxabi.SysChdir:
-		return handler.chdir(request)
+		return handler.filesystemChdir(request)
 	case linuxabi.SysFsync, linuxabi.SysFdatasync:
-		return handler.sync(request)
+		return handler.filesystemSync(request)
 	}
 	return linuxErrno(linuxabi.ENOSYS)
+}
+
+// The position and sync calls are small and inline into their caller when
+// one function holds them all. Each leaf below is out of line so their locals
+// stay separate and are not added to every other position call.
+//
+//go:noinline
+func (handler *linuxCallHandler) filesystemGetdents(request linuxcompat.Request) linuxcompat.Result {
+	return handler.getdents(request)
+}
+
+//go:noinline
+func (handler *linuxCallHandler) filesystemSeek(request linuxcompat.Request) linuxcompat.Result {
+	return handler.seek(request)
+}
+
+//go:noinline
+func (handler *linuxCallHandler) filesystemGetcwd(request linuxcompat.Request) linuxcompat.Result {
+	return handler.getcwd(request)
+}
+
+//go:noinline
+func (handler *linuxCallHandler) filesystemChdir(request linuxcompat.Request) linuxcompat.Result {
+	return handler.chdir(request)
+}
+
+//go:noinline
+func (handler *linuxCallHandler) filesystemSync(request linuxcompat.Request) linuxcompat.Result {
+	return handler.sync(request)
 }
 
 //go:noinline

@@ -267,27 +267,60 @@ func routeMemory(request Request, handler Handler) Result {
 func routeProcess(request Request, handler Handler) Result {
 	switch request.Number {
 	case abi.SysExecve:
-		return handler.Execve(request)
+		return routeExec(request, handler)
 	case abi.SysFork, abi.SysVfork, abi.SysClone:
-		return handler.Fork(request)
+		return routeFork(request, handler)
 	case abi.SysWait4:
-		return handler.Wait4(request)
+		return routeWait(request, handler)
 	case abi.SysPipe, abi.SysPipe2:
-		return handler.Pipe(request)
+		return routePipe(request, handler)
 	case abi.SysRtSigreturn:
-		return handler.SigReturn(request)
+		return routeSigReturn(request, handler)
 	case abi.SysRtSigsuspend, abi.SysPause:
-		return handler.SigSuspend(request)
+		return routeSigSuspend(request, handler)
 	case abi.SysKill, abi.SysTkill, abi.SysTgkill:
-		return handler.Kill(request)
+		return routeKill(request, handler)
 	case abi.SysPoll, abi.SysPpoll, abi.SysSelect, abi.SysPselect6:
-		return handler.Poll(request)
+		return routePoll(request, handler)
 	case abi.SysExit:
-		return handler.Exit(request, false)
+		return routeExit(request, handler, false)
 	case abi.SysExitGroup:
-		return handler.Exit(request, true)
+		return routeExit(request, handler, true)
 	}
 	return Result{Errno: abi.ENOSYS}
+}
+
+// The process calls are separate out-of-line leaves: whole-program
+// devirtualization can inline their implementations, and keeping each leaf
+// apart bounds the frame of one process syscall.
+//
+//go:noinline
+func routeExec(request Request, handler Handler) Result { return handler.Execve(request) }
+
+//go:noinline
+func routeFork(request Request, handler Handler) Result { return handler.Fork(request) }
+
+//go:noinline
+func routeWait(request Request, handler Handler) Result { return handler.Wait4(request) }
+
+//go:noinline
+func routePipe(request Request, handler Handler) Result { return handler.Pipe(request) }
+
+//go:noinline
+func routeSigReturn(request Request, handler Handler) Result { return handler.SigReturn(request) }
+
+//go:noinline
+func routeSigSuspend(request Request, handler Handler) Result { return handler.SigSuspend(request) }
+
+//go:noinline
+func routeKill(request Request, handler Handler) Result { return handler.Kill(request) }
+
+//go:noinline
+func routePoll(request Request, handler Handler) Result { return handler.Poll(request) }
+
+//go:noinline
+func routeExit(request Request, handler Handler, group bool) Result {
+	return handler.Exit(request, group)
 }
 
 //go:noinline
