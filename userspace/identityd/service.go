@@ -210,7 +210,7 @@ func (s *Service) HandleRequest(r *identityproto.Request) identityproto.Reply {
 			reply.Result = identityproto.ResultOK
 			reply.Records = []identityproto.Record{s.accountRecord(account)}
 		}
-	case identityproto.AdminGetGroup:
+	case identityproto.AdminGetGroup, identityproto.LookupGetGroup:
 		group, err := s.store.GroupByName(string(r.Name))
 		if err != nil {
 			reply.Result = resultFor(err)

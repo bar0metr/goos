@@ -299,6 +299,9 @@ func (fs *FileSystem) SetMetadata(id ramfs.NodeID, change ramfs.MetadataChange) 
 	if !change.Valid() {
 		return ramfs.StatusInvalidArgument
 	}
+	if change.Mask&^(ramfs.MetadataModified|ramfs.MetadataReadOnly) != 0 {
+		return ramfs.StatusUnsupported
+	}
 	if status := fs.mutable(); status != ramfs.StatusOK {
 		return status
 	}
@@ -309,17 +312,20 @@ func (fs *FileSystem) SetMetadata(id ramfs.NodeID, change ramfs.MetadataChange) 
 	if status != ramfs.StatusOK {
 		return status
 	}
-	if change.SetReadOnly && isDirectory(entry) {
+	if change.Mask&ramfs.MetadataReadOnly != 0 && isDirectory(entry) {
 		return ramfs.StatusIsDirectory
 	}
-	if change.SetModified {
+	if change.Mask == 0 {
+		return ramfs.StatusOK
+	}
+	if change.Mask&ramfs.MetadataModified != 0 {
 		stamp := encodeTime(change.Modified.Seconds*nanosPerSecond + int64(change.Modified.Nanoseconds))
 		put16(entry[fieldWriteTime:], stamp.time)
 		put16(entry[fieldWriteDate:], stamp.date)
 	}
-	if change.SetReadOnly && change.ReadOnly {
+	if change.Mask&ramfs.MetadataReadOnly != 0 && change.ReadOnly {
 		entry[11] |= attrReadOnly
-	} else if change.SetReadOnly {
+	} else if change.Mask&ramfs.MetadataReadOnly != 0 {
 		entry[11] &^= attrReadOnly
 	}
 	if status = fs.writeEntry(&dir, index, entry); status != ramfs.StatusOK {

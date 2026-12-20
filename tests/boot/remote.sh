@@ -997,6 +997,8 @@ try:
         require("sftp.security-denied." + command.split()[0], sftp_failed(result, "-" + command, "denied"), f"{command}: permission denied")
     require("sftp.security-unsupported", sftp_failed(result, "-symlink admin-lines.txt link", "unsupported") and
             sftp_failed(result, "-chmod 777 admin-lines.txt", "unsupported"), "symlink and chmod are refused as unsupported")
+    require("sftp.ownership-denied", sftp_failed(result, "-chown 0 admin-lines.txt", "denied"),
+            "ownership is denied without the metadata-admin authority")
     # M5-F03: after cutover the legacy authorized_keys file inside the account
     # home is ordinary account data. Absent, malformed or legacy-only content
     # never blocks a reload, never changes an account key, and authorizes no one.

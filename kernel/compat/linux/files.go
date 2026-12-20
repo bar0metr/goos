@@ -48,6 +48,9 @@ func (intent OpenIntent) VFSOpenFlags(trailing bool) vfs.OpenFlags {
 	if trailing {
 		flags |= vfs.OpenTrailingSlash
 	}
+	// Linux keeps a live VFS handle for an open directory so metadata and
+	// truncation on a descriptor follow its inode through rename.
+	flags |= vfs.OpenDirectoryHandle
 	return flags
 }
 

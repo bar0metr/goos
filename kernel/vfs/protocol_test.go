@@ -80,6 +80,8 @@ func TestAtomicOpenIntentProtocol(t *testing.T) {
 		OpenCreate | OpenExclusive,
 		OpenTruncate,
 		OpenDirectory,
+		OpenDirectory | OpenDirectoryHandle,
+		OpenDirectory | OpenTrailingSlash | OpenDirectoryHandle,
 		OpenTrailingSlash,
 		OpenCreate | OpenTruncate | OpenTrailingSlash,
 	}
@@ -121,6 +123,17 @@ func TestAtomicOpenIntentProtocol(t *testing.T) {
 	decoded, decodedOK := DecodeRequest(message)
 	if !ok || !decodedOK || decoded.OpenFlags != OpenCreate || !decoded.PathsAttached {
 		t.Fatal("attached atomic open intent did not round trip")
+	}
+}
+
+func TestDirectoryOpenReplyCarriesLiveHandle(t *testing.T) {
+	message, ok := EncodeReply(Reply{Operation: OperationOpen, Status: StatusOK, Kind: ramfs.KindDirectory, Handle: 0x1234}, 7)
+	if !ok {
+		t.Fatal("encode directory open reply")
+	}
+	reply, valid := DecodeReply(message)
+	if !valid || reply.Kind != ramfs.KindDirectory || reply.Handle != 0x1234 {
+		t.Fatalf("decode directory open reply: %+v valid=%v", reply, valid)
 	}
 }
 

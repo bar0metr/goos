@@ -48,6 +48,19 @@ func TestNativeAdministrationIndexAgreement(t *testing.T) {
 				t.Fatal("native help/runtime missing", test.name, err)
 			}
 		}
+		for _, test := range []struct {
+			name  string
+			grant commands.Grant
+		}{
+			{"chmod", commands.GrantVFS},
+			{"chown", commands.GrantVFS | commands.GrantIdentityLookup | commands.GrantMetadataAdmin},
+			{"chgrp", commands.GrantVFS | commands.GrantIdentityLookup | commands.GrantMetadataAdmin},
+		} {
+			entry, found := commands.Lookup(index, []byte(test.name))
+			if !found || entry.Grants != test.grant || entry.Grants&commands.GrantIdentityAdmin != 0 {
+				t.Fatal("metadata command manifest", test.name, entry)
+			}
+		}
 	}
 }
 

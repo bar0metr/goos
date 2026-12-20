@@ -29,6 +29,10 @@ type memFiles struct {
 	batches      int
 	calls        int
 	batchLimit   int
+	metadata     map[string]ramfs.Unix
+	lastChange   ramfs.MetadataChange
+	lastFile     vfs.Handle
+	metadataFail vfs.Status
 }
 
 type memOpen struct {
@@ -38,7 +42,7 @@ type memOpen struct {
 }
 
 func newMem() *memFiles {
-	return &memFiles{files: map[string][]byte{}, dirs: map[string]bool{testRoot: true}, denied: map[string]bool{}, hidden: map[string]bool{}, open: map[vfs.Handle]*memOpen{}, batchLimit: vfs.MaxDirBatch}
+	return &memFiles{files: map[string][]byte{}, dirs: map[string]bool{testRoot: true}, denied: map[string]bool{}, hidden: map[string]bool{}, open: map[vfs.Handle]*memOpen{}, metadata: map[string]ramfs.Unix{}, batchLimit: vfs.MaxDirBatch}
 }
 
 func (m *memFiles) Stat(path []byte) (Attrs, vfs.Status) {
@@ -51,13 +55,13 @@ func (m *memFiles) Stat(path []byte) (Attrs, vfs.Status) {
 		return Attrs{}, vfs.StatusPermissionDenied
 	}
 	if m.dirs[name] {
-		return Attrs{Kind: ramfs.KindDirectory, Node: nodeOf(name)}, vfs.StatusOK
+		return Attrs{Kind: ramfs.KindDirectory, Node: nodeOf(name), Unix: m.metadata[name]}, vfs.StatusOK
 	}
 	data, ok := m.files[name]
 	if !ok {
 		return Attrs{}, vfs.StatusNotFound
 	}
-	return Attrs{Kind: ramfs.KindFile, Size: uint64(len(data)), Node: nodeOf(name), Modified: ramfs.Timestamp{Seconds: 1700000000, Available: true}}, vfs.StatusOK
+	return Attrs{Kind: ramfs.KindFile, Size: uint64(len(data)), Node: nodeOf(name), Modified: ramfs.Timestamp{Seconds: 1700000000, Available: true}, Unix: m.metadata[name]}, vfs.StatusOK
 }
 func nodeOf(name string) uint64 {
 	var value uint64
@@ -85,6 +89,20 @@ func (m *memFiles) Open(path []byte, rights vfs.Rights) (vfs.Handle, vfs.Status)
 	}
 	m.next++
 	m.open[m.next] = &memOpen{path: string(path), rights: rights}
+	return m.next, vfs.StatusOK
+}
+func (m *memFiles) OpenDirectory(path []byte) (vfs.Handle, vfs.Status) {
+	if m.dead {
+		return 0, vfs.StatusPeerDied
+	}
+	if m.denied[string(path)] {
+		return 0, vfs.StatusPermissionDenied
+	}
+	if !m.dirs[string(path)] {
+		return 0, vfs.StatusNotDirectory
+	}
+	m.next++
+	m.open[m.next] = &memOpen{path: string(path), rights: vfs.Read}
 	return m.next, vfs.StatusOK
 }
 func (m *memFiles) Close(file vfs.Handle) vfs.Status {
@@ -186,6 +204,61 @@ func (m *memFiles) Truncate(path []byte, size uint64) vfs.Status {
 	} else {
 		m.files[string(path)] = append(data, make([]byte, size-uint64(len(data)))...)
 	}
+	return vfs.StatusOK
+}
+func (m *memFiles) TruncateOpen(file vfs.Handle, size uint64) vfs.Status {
+	entry, ok := m.open[file]
+	if !ok {
+		return vfs.StatusBackendError
+	}
+	return m.Truncate([]byte(entry.path), size)
+}
+func (m *memFiles) SetMetadata(path []byte, file vfs.Handle, change ramfs.MetadataChange) vfs.Status {
+	m.lastChange, m.lastFile = change, file
+	if m.dead {
+		return vfs.StatusPeerDied
+	}
+	if m.metadataFail != 0 {
+		return m.metadataFail
+	}
+	name := string(path)
+	if file != 0 {
+		entry, ok := m.open[file]
+		if !ok {
+			return vfs.StatusBackendError
+		}
+		name = entry.path
+	}
+	_, isFile := m.files[name]
+	_, isDir := m.dirs[name]
+	if !isFile && !isDir {
+		return vfs.StatusNotFound
+	}
+	if m.denied[name] {
+		return vfs.StatusPermissionDenied
+	}
+	unix := m.metadata[name]
+	if !unix.Available {
+		unix = ramfs.Unix{Available: true, Accessed: ramfs.Timestamp{Seconds: 1700000000, Available: true}}
+		if isDir {
+			unix.Mode = ramfs.ModeDirectory | 0o755
+		} else {
+			unix.Mode = ramfs.ModeRegular | 0o644
+		}
+	}
+	if change.Mask&ramfs.MetadataMode != 0 {
+		unix.Mode = unix.Mode&ramfs.ModeTypeMask | change.Mode
+	}
+	if change.Mask&ramfs.MetadataUID != 0 {
+		unix.UID = change.UID
+	}
+	if change.Mask&ramfs.MetadataGID != 0 {
+		unix.GID = change.GID
+	}
+	if change.Mask&ramfs.MetadataAccessed != 0 {
+		unix.Accessed = change.Accessed
+	}
+	m.metadata[name] = unix
 	return vfs.StatusOK
 }
 func (m *memFiles) ReadDir(path []byte, cursor uint32, target []byte) (DirBatch, vfs.Status) {
@@ -741,13 +814,24 @@ func TestSetstat(t *testing.T) {
 	reader := s.openFile("/f", fxfRead)
 	s.wantStatus(fxPermissionDenied, fxpFsetstat, func(p *packet) { p.bytes(reader).u32(attrSize).u64(0) })
 	s.wantStatus(fxOK, fxpSetstat, func(p *packet) { p.str("/f").u32(0) })
-	for _, flags := range []uint32{attrUIDGID, attrPermissions, attrACModTime} {
-		s.wantStatus(fxOpUnsupported, fxpSetstat, func(p *packet) {
-			p.str("/f").u32(flags).u32(0)
-			if flags != attrPermissions {
-				p.u32(0)
-			}
-		})
+	s.wantStatus(fxOK, fxpSetstat, func(p *packet) {
+		p.str("/f").u32(attrUIDGID | attrPermissions | attrACModTime).u32(0x80000001).u32(0xfffffffe).u32(0o106755).u32(17).u32(23)
+	})
+	if got := s.mem.metadata[path]; got.UID != 0x80000001 || got.GID != 0xfffffffe || got.Mode != ramfs.ModeRegular|0o6755 ||
+		!got.Available {
+		t.Fatalf("setstat metadata %+v", got)
+	}
+	// Extended attributes and invalid modes are explicit failures before the
+	// common metadata path is called.
+	s.wantStatus(fxOpUnsupported, fxpSetstat, func(p *packet) {
+		p.str("/f").u32(attrExtended).u32(0)
+	})
+	s.mem.lastChange = ramfs.MetadataChange{}
+	s.wantStatus(fxBadMessage, fxpSetstat, func(p *packet) {
+		p.str("/f").u32(attrPermissions).u32(0x10000)
+	})
+	if s.mem.lastChange != (ramfs.MetadataChange{}) {
+		t.Fatalf("invalid attributes reached metadata backend: %+v", s.mem.lastChange)
 	}
 	// Nothing is applied when part of a request cannot be.
 	s.wantStatus(fxOpUnsupported, fxpSetstat, func(p *packet) { p.str("/f").u32(attrSize | attrPermissions).u64(0).u32(0o777) })
@@ -762,9 +846,50 @@ func TestSetstat(t *testing.T) {
 	moved := s.openFile("/g", fxfWrite)
 	s.mem.open[s.server.handles[moved[1]].file].path = testRoot + "/moved"
 	s.mem.files[testRoot+"/moved"] = []byte("mine")
-	s.wantStatus(fxFailure, fxpFsetstat, func(p *packet) { p.bytes(moved).u32(attrSize).u64(0) })
+	s.wantStatus(fxOK, fxpFsetstat, func(p *packet) { p.bytes(moved).u32(attrSize).u64(0) })
 	if string(s.mem.files[testRoot+"/g"]) != "other" {
 		t.Fatal("truncated the file now at the old name")
+	}
+	if string(s.mem.files[testRoot+"/moved"]) != "" {
+		t.Fatalf("truncated file not the moved inode: %q", s.mem.files[testRoot+"/moved"])
+	}
+	// Metadata FSETSTAT addresses the live handle, so after the rename it
+	// changes the moved inode and leaves a replacement at the old name alone.
+	s.mem.metadata[testRoot+"/moved"] = ramfs.Unix{Available: true, Mode: ramfs.ModeRegular | 0o644}
+	s.mem.metadata[testRoot+"/g"] = ramfs.Unix{Available: true, Mode: ramfs.ModeRegular | 0o640}
+	s.wantStatus(fxOK, fxpFsetstat, func(p *packet) { p.bytes(moved).u32(attrPermissions).u32(0o100600) })
+	if got := s.mem.metadata[testRoot+"/moved"]; got.Mode != ramfs.ModeRegular|0o600 {
+		t.Fatalf("handle metadata mode %o", got.Mode)
+	}
+	if got := s.mem.metadata[testRoot+"/g"]; got.Mode != ramfs.ModeRegular|0o640 {
+		t.Fatalf("metadata changed the old name's replacement: %o", got.Mode)
+	}
+	// A directory handle also carries the live VFS object, so metadata
+	// FSETSTAT and no-op metadata reach that object.
+	directory := s.openDir("/")
+	s.wantStatus(fxOK, fxpFsetstat, func(p *packet) { p.bytes(directory).u32(attrPermissions).u32(0o040700) })
+	if got := s.mem.metadata[testRoot]; got.Mode != ramfs.ModeDirectory|0o700 || !got.Available {
+		t.Fatalf("directory handle metadata %+v", got)
+	}
+	s.wantStatus(fxOK, fxpFsetstat, func(p *packet) { p.bytes(directory).u32(0) })
+	s.wantStatus(fxOK, fxpClose, func(p *packet) { p.bytes(directory) })
+	// Ownership is translated and sent to the common path, never dropped by
+	// the protocol layer. The VFS decides whether this session may perform it.
+	s.mem.metadataFail = vfs.StatusPermissionDenied
+	s.wantStatus(fxPermissionDenied, fxpSetstat, func(p *packet) {
+		p.str("/f").u32(attrUIDGID).u32(0x80000001).u32(0xfffffffe)
+	})
+	if s.mem.lastChange.Mask != ramfs.MetadataUID|ramfs.MetadataGID || s.mem.lastChange.UID != 0x80000001 || s.mem.lastChange.GID != 0xfffffffe {
+		t.Fatalf("ownership request not forwarded: %+v", s.mem.lastChange)
+	}
+	s.mem.metadataFail = vfs.StatusUnsupported
+	s.wantStatus(fxOpUnsupported, fxpSetstat, func(p *packet) { p.str("/f").u32(attrPermissions).u32(0o100644) })
+	s.mem.metadataFail = 0
+	// A read-only open permits metadata mutation: the session's VFS authority,
+	// not the handle's read/write mode, decides it.
+	s.wantStatus(fxOK, fxpFsetstat, func(p *packet) { p.bytes(reader).u32(attrPermissions).u32(0o100640) })
+	if got := s.mem.metadata[path]; got.Mode != ramfs.ModeRegular|0o640 {
+		t.Fatalf("read-only handle metadata %o", got.Mode)
 	}
 }
 
@@ -775,8 +900,12 @@ func attrsReply(t *testing.T, reply []byte) (flags uint32, size uint64, mode uin
 	}
 	flags = binary.BigEndian.Uint32(reply[5:])
 	size = binary.BigEndian.Uint64(reply[9:])
-	mode = binary.BigEndian.Uint32(reply[17:])
-	return flags, size, mode, reply[21:]
+	offset := 17
+	if flags&attrUIDGID != 0 {
+		offset += 8
+	}
+	mode = binary.BigEndian.Uint32(reply[offset:])
+	return flags, size, mode, reply[offset+4:]
 }
 
 func TestAttributes(t *testing.T) {
@@ -784,7 +913,7 @@ func TestAttributes(t *testing.T) {
 	s.mem.files[testRoot+"/f"] = []byte("data")
 	for _, kind := range []byte{fxpStat, fxpLstat} {
 		flags, size, mode, rest := attrsReply(t, s.call(kind, func(p *packet) { p.str("/f") }))
-		if flags != attrSize|attrPermissions|attrACModTime || size != 4 || mode != 0o100644 || binary.BigEndian.Uint32(rest[4:]) != 1700000000 {
+		if flags != attrSize|attrPermissions || size != 4 || mode != 0o100644 || len(rest) != 0 {
 			t.Fatalf("file attrs %x %d %o %x", flags, size, mode, rest)
 		}
 	}
@@ -800,9 +929,52 @@ func TestAttributes(t *testing.T) {
 	if _, _, mode, _ := attrsReply(t, s.call(fxpFstat, func(p *packet) { p.bytes(dir) })); mode != 0o040755 {
 		t.Fatalf("fstat dir mode %o", mode)
 	}
+	// A backend with Unix metadata reports its stored values, including high
+	// unsigned IDs and distinct second-precision access/modification times.
+	s.mem.metadata[testRoot+"/u"] = ramfs.Unix{Available: true, Mode: ramfs.ModeRegular | 0o6754,
+		UID: 0x80000001, GID: 0xfffffffe, Accessed: ramfs.Timestamp{Seconds: 17, Available: true}}
+	s.mem.files[testRoot+"/u"] = []byte("xy")
+	reply := s.call(fxpStat, func(p *packet) { p.str("/u") })
+	flags, size, mode, rest := attrsReply(t, reply)
+	if flags != attrSize|attrUIDGID|attrPermissions|attrACModTime || size != 2 || mode != ramfs.ModeRegular|0o6754 {
+		t.Fatalf("unix attrs %x %d %o %x", flags, size, mode, rest)
+	}
+	if len(rest) != 8 || binary.BigEndian.Uint32(reply[17:]) != 0x80000001 || binary.BigEndian.Uint32(reply[21:]) != 0xfffffffe ||
+		binary.BigEndian.Uint32(rest[0:]) != 17 || binary.BigEndian.Uint32(rest[4:]) != 1700000000 {
+		t.Fatalf("unix attrs payload %x", rest)
+	}
 	s.wantStatus(fxNoSuchFile, fxpStat, func(p *packet) { p.str("/missing") })
 	s.mem.denied[testRoot+"/no"] = true
 	s.wantStatus(fxPermissionDenied, fxpStat, func(p *packet) { p.str("/no") })
+}
+
+func TestSFTPMetadataTimestampRange(t *testing.T) {
+	s := newSession(t)
+	path := testRoot + "/times"
+	s.mem.files[path] = []byte("x")
+	for _, test := range []struct {
+		accessed int64
+		flags    uint32
+		want     uint32
+	}{
+		{0, attrSize | attrUIDGID | attrPermissions | attrACModTime, 0},
+		{0xffffffff, attrSize | attrUIDGID | attrPermissions | attrACModTime, 0xffffffff},
+		{-1, attrSize | attrUIDGID | attrPermissions, 0},
+		{0x100000000, attrSize | attrUIDGID | attrPermissions, 0},
+	} {
+		s.mem.metadata[path] = ramfs.Unix{Available: true, Mode: ramfs.ModeRegular | 0o644,
+			Accessed: ramfs.Timestamp{Seconds: test.accessed, Available: true}}
+		flags, _, _, rest := attrsReply(t, s.call(fxpStat, func(p *packet) { p.str("/times") }))
+		if flags != test.flags {
+			t.Fatalf("access %d: flags %#x, want %#x", test.accessed, flags, test.flags)
+		}
+		if test.flags&attrACModTime != 0 && (len(rest) != 8 || binary.BigEndian.Uint32(rest[0:]) != test.want) {
+			t.Fatalf("access %d: time payload %x", test.accessed, rest)
+		}
+		if test.flags&attrACModTime == 0 && len(rest) != 0 {
+			t.Fatalf("access %d: fabricated time payload %x", test.accessed, rest)
+		}
+	}
 }
 
 func decodeNames(t *testing.T, reply []byte) (names, longs []string) {

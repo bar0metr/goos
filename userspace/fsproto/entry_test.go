@@ -77,17 +77,17 @@ func TestUnmount(t *testing.T) {
 	}
 }
 
-// A version 14 request is refused: version 15 added the resolved creation
-// context.
-func TestRequestRefusesVersion14(t *testing.T) {
+// A version 15 request is refused: version 16 added the mask-based metadata
+// change.
+func TestRequestRefusesVersion15(t *testing.T) {
 	cache := make([]byte, CacheSize)
 	var message ipc.Message
 	var name [ramfs.MaxName]byte
-	if !EncodeRequest(Request{Operation: OperationUnmount}, 1, &message, cache) || message.Version != 15 {
+	if !EncodeRequest(Request{Operation: OperationUnmount}, 1, &message, cache) || message.Version != 16 {
 		t.Fatalf("encoded version %d", message.Version)
 	}
-	message.Version = 14
+	message.Version = 15
 	if _, ok := DecodeRequest(&message, cache, &name); ok {
-		t.Fatal("version 14 request accepted")
+		t.Fatal("version 15 request accepted")
 	}
 }

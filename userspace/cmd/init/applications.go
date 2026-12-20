@@ -65,6 +65,38 @@ func openVFSSession() (handle.ID, string) {
 	return handle.ID(pair[0]), ""
 }
 
+// openMetadataAdminVFSSession asks VFS for a local session whose ordinary
+// path/scope policy is unchanged but which may additionally change numeric
+// ownership. Only a trusted installed command manifest reaches this path.
+func openMetadataAdminVFSSession() (handle.ID, string) {
+	var pair [2]uint64
+	if !createChannel(&pair) {
+		return 0, "APP_CHANNEL_CREATE_FAILED"
+	}
+	correlation++
+	control, ok := vfs.AddSessionWithAuthorityRequest(handle.ID(pair[1]), vfs.Authority{MetadataAdmin: true}, correlation)
+	if !ok {
+		closePair(pair)
+		return 0, "APP_VFS_REQUEST_FAILED"
+	}
+	vfsStatus, status, sent := filesystemRequests.Control(handle.ID(vfsControlHandle), &control, vfsSessionDeadline)
+	if !sent {
+		closePair(pair)
+		return 0, "APP_VFS_REQUEST_FAILED"
+	}
+	if status != ipc.StatusOK || vfsStatus != vfs.StatusOK {
+		sys.HandleClose(handle.ID(pair[0]))
+		if status == kcall.StatusCorruptData {
+			return 0, "APP_VFS_REPLY_INVALID"
+		}
+		if status != ipc.StatusOK {
+			return 0, "APP_VFS_RECEIVE_STATUS"
+		}
+		return 0, "APP_VFS_RESOURCE_EXHAUSTED"
+	}
+	return handle.ID(pair[0]), ""
+}
+
 // diskCommandSeen records that an installed command has been launched.
 var diskCommandSeen bool
 
@@ -134,6 +166,8 @@ func launchExecutable(accountSession *terminalSession, executable supervisor.Exe
 	if grantable && !linuxProcess {
 		grantsRequested = granted
 	}
+	localLaunch := accountSession == nil || !accountSession.principalBound
+	useMetadataAdmin := grantable && localLaunch && grantsRequested&commands.GrantMetadataAdmin != 0
 	useVFS := linuxProcess || grantable && grantsRequested&commands.GrantVFS != 0
 	remoteAdmin := handle.ID(0)
 	if grantable && grantsRequested&commands.GrantRemote != 0 {
@@ -261,6 +295,8 @@ func launchExecutable(accountSession *terminalSession, executable supervisor.Exe
 				return 0, 0, supervisor.LaunchCapabilityInstallFailed
 			}
 			session, reason = openAccountSession(authority, principalSessionIdentity(principal))
+		} else if useMetadataAdmin {
+			session, reason = openMetadataAdminVFSSession()
 		} else {
 			session, reason = openVFSSession()
 		}

@@ -10,10 +10,18 @@ type liveObject struct {
 }
 
 func (fs *FileSystem) AcquireObject(id ramfs.NodeID) (ramfs.NodeID, ramfs.Status) {
+	// The root directory has a stable synthetic identity for its whole mount
+	// and has no directory entry to pin or move.
+	if id == rootNode {
+		if !fs.mounted {
+			return 0, ramfs.StatusNotFound
+		}
+		return id, ramfs.StatusOK
+	}
 	if uint64(id)&liveObjectFlag != 0 {
 		return 0, ramfs.StatusInvalidArgument
 	}
-	if _, _, _, status := fs.fileNode(id); status != ramfs.StatusOK {
+	if _, _, _, status := fs.node(id); status != ramfs.StatusOK {
 		return 0, status
 	}
 	for index := range fs.objects {
@@ -41,6 +49,12 @@ func (fs *FileSystem) AcquireObject(id ramfs.NodeID) (ramfs.NodeID, ramfs.Status
 }
 
 func (fs *FileSystem) ReleaseObject(id ramfs.NodeID) (ramfs.NodeID, ramfs.Status) {
+	if id == rootNode {
+		if !fs.mounted {
+			return 0, ramfs.StatusNotFound
+		}
+		return id, ramfs.StatusOK
+	}
 	index, generation, ok := decodeObject(id)
 	if !ok {
 		return 0, ramfs.StatusNotFound

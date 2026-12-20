@@ -150,7 +150,10 @@ held_fault() {
 	[ "$(grep -c "$4" "$log" || true)" -gt "$injected" ] || fail "fault $1 not injected"
 	await_content "$2" "$3" "$2 after fault $1"
 	finished=
-	for attempt in $(seq 1 120); do
+	# Under TCG a 40-second in-guest nanosleep can take several minutes of
+	# host time when the emulated CPU is heavily loaded. The bounded wait
+	# covers that slowdown without changing the descriptor-fault assertion.
+	for attempt in $(seq 1 900); do
 		[ "$(grep -c 'hold reopened\|hold stale accepted\|hold reopen failed\|hold failed' "$log" || true)" -gt "$settled" ] && finished=1 && break
 		sleep 0.5
 	done

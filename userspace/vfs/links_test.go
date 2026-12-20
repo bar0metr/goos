@@ -335,7 +335,7 @@ func TestNoFollowMetadataChangesTheLink(t *testing.T) {
 	dispatchOK(t, service, vfs.Request{Operation: vfs.OperationSymlink, Path: []byte("/tmp/link"), Target: []byte("target")})
 	dispatchOK(t, service, vfs.Request{Operation: vfs.OperationSymlink, Path: []byte("/tmp/gone"), Target: []byte("missing")})
 	stamp := func(seconds int64) ramfs.MetadataChange {
-		return ramfs.MetadataChange{SetModified: true, Modified: ramfs.Timestamp{Seconds: seconds, Available: true}}
+		return ramfs.MetadataChange{Mask: ramfs.MetadataModified, Modified: ramfs.Timestamp{Seconds: seconds, Available: true}}
 	}
 	change := func(path string, rights vfs.Rights, seconds int64) vfs.Status {
 		request := vfs.MetadataRequest([]byte(path), 0, stamp(seconds))

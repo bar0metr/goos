@@ -8,7 +8,7 @@ import (
 )
 
 func TestAuthoritySessionControlRoundTrip(t *testing.T) {
-	authority := Authority{Confined: true}
+	authority := Authority{Confined: true, MetadataAdmin: true}
 	authority.Grants[0], authority.Grants[3] = Read|Write, Read
 	message, ok := AddSessionWithAuthorityRequest(7, authority, 9)
 	if !ok {
@@ -31,8 +31,13 @@ func TestAuthoritySessionControlRoundTrip(t *testing.T) {
 		func(m *ipc.Message) { m.HandleCount = 0 },
 		func(m *ipc.Message) { m.Handles[0] = 0 },
 		func(m *ipc.Message) { m.PayloadSize-- },
-		func(m *ipc.Message) { m.Payload[1] = 2 },
+		func(m *ipc.Message) { m.Payload[1] = 1 << 7 },
 		func(m *ipc.Message) { m.Payload[2] = byte(Write << 1) },
+	}
+	old := message
+	old.Version--
+	if _, _, _, ok := DecodeAddSessionAuthority(old); ok {
+		t.Fatal("accepted old GVFSCTL1 version")
 	}
 	for index, mutate := range mutations {
 		corrupt := message

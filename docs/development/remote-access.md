@@ -73,11 +73,27 @@ if another session moves it elsewhere. If the session's worker or the VFS dies, 
 session ends and PID 1 reclaims it; after a VFS restart, reconnect. A legacy
 `authorized_keys` file inside the account home is ordinary account data and
 cannot authorize a connection. `symlink`,
-`chmod`, `chown` and `put -p` report an unsupported operation. Listed modes are
-fixed at 0644 and 0755 and grant nothing. A session holds at most 32 open handles,
-and a transfer block is at most 32 KiB. `sftpd` logs byte and request counts when a
-session ends; read them with `log --component sftpd`. See
-[ADR 0209](../adr/0209-native-sftp-service.md).
+SFTP reports the stored mode, uint32 UID/GID and second-precision access and
+modification time when the backing filesystem keeps Unix metadata. SFTP v3
+carries one unsigned 32-bit time pair, so attributes report times only when
+both fit 1970-01-01 through 2106-02-07 06:28:15 UTC; nanoseconds are not
+representable. A filesystem without Unix metadata keeps synthetic type and
+permission presentation, never claims stored ownership, and omits the
+access/modification pair rather than inventing access time. SETSTAT and
+FSETSTAT send permission and time changes to the common VFS metadata path;
+FSETSTAT on an open file or directory uses its live handle, including after a
+rename and replacement of its old path. Ownership requires the
+separate metadata-admin authority, which remote sessions do not receive, so
+chown fails closed. On the current FAT32 account homes mode and time changes
+also report unsupported because FAT32 stores neither. Unknown flags are a bad
+message, EXTENDED attributes are unsupported, and a request combining SIZE
+with metadata is unsupported before any change. These fields are descriptive
+metadata and grant nothing; Unix DAC and ACL enforcement remain deferred.
+
+A session holds at most 32 open handles, and a transfer block is at most 32 KiB.
+`sftpd` logs byte and request counts when a session ends; read them with
+`log --component sftpd`. See [ADR 0209](../adr/0209-native-sftp-service.md)
+and [ADR 0235](../adr/0235-unix-metadata-mutation.md).
 
 ## Algorithms
 

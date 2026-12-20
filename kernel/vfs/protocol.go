@@ -26,8 +26,11 @@ const (
 	// and cross-device statuses, and Unix metadata in a stat reply
 	// (ADR 0223); version 16 makes open/create/truncate intent one serialized
 	// VFS operation; version 17 adds the requested creation mode to open,
-	// create, and mkdir requests (ADR 0234).
-	ProtocolVersion = uint16(17)
+	// create, and mkdir requests (ADR 0234). Version 18 carries an explicit
+	// mask-based Unix metadata change record; version 19 gives a nonempty
+	// metadata Path with a nonzero Handle relative meaning under that open
+	// directory (ADR 0235).
+	ProtocolVersion = uint16(19)
 	protocolHeader  = 42
 	// MaxProtocolData is the most write data one inline request carries.
 	MaxProtocolData = ipc.MaxPayload - protocolHeader
@@ -43,13 +46,14 @@ const (
 	flagPathsAttached = 1
 	// flagNameReturn lets a directory listing return a name too long for the
 	// message in the attached object, at its start.
-	flagNameReturn        = 2
-	flagOpenCreate        = uint32(1 << 8)
-	flagOpenExclusive     = uint32(1 << 9)
-	flagOpenTruncate      = uint32(1 << 10)
-	flagOpenDirectory     = uint32(1 << 11)
-	flagOpenTrailingSlash = uint32(1 << 12)
-	flagOpenMask          = flagOpenCreate | flagOpenExclusive | flagOpenTruncate | flagOpenDirectory | flagOpenTrailingSlash
+	flagNameReturn          = 2
+	flagOpenCreate          = uint32(1 << 8)
+	flagOpenExclusive       = uint32(1 << 9)
+	flagOpenTruncate        = uint32(1 << 10)
+	flagOpenDirectory       = uint32(1 << 11)
+	flagOpenTrailingSlash   = uint32(1 << 12)
+	flagOpenDirectoryHandle = uint32(1 << 13)
+	flagOpenMask            = flagOpenCreate | flagOpenExclusive | flagOpenTruncate | flagOpenDirectory | flagOpenTrailingSlash | flagOpenDirectoryHandle
 	// flagMode marks a request whose creation Mode field is authoritative. A
 	// request without it uses the documented default mode (ADR 0234).
 	flagMode = uint32(1 << 2)
@@ -95,10 +99,9 @@ const (
 	// OperationReplace moves the regular file Path onto Target, removing the
 	// file Target named in the same step, or renames it when there was none.
 	OperationReplace
-	// OperationSetMetadata changes the modification time, the read-only
-	// attribute, or both, of Path, or of the open file Handle when Path is
-	// empty. Rights carries the Metadata flags; Offset and Size are the new
-	// time's seconds and nanoseconds.
+	// OperationSetMetadata applies the fixed metadata record in Data to Path,
+	// to the open file Handle when Path is empty, or to relative Path below
+	// the open directory Handle when both are present.
 	OperationSetMetadata
 	// OperationSync makes the open file Handle durable, or, with no handle,
 	// the file or directory Path. Only the filesystem that holds the object
@@ -142,44 +145,48 @@ func (operation Operation) listsNames() bool {
 	return operation == OperationReadDir || operation == OperationReadMount || operation == OperationReadDirBatch || operation == OperationReadLink
 }
 
-// The flags of OperationSetMetadata, in the request's Rights field.
-const (
-	MetadataModified Rights = 1 << iota
-	MetadataReadOnly
-	MetadataWritable
-)
+const metadataChangeSize = 40
 
-// MetadataRequest builds the request that applies change to path, or to the
-// open file handle when path is empty.
+// MetadataRequest applies change to path, to the open file handle when path
+// is empty, or to a relative name below the open directory handle when both
+// are present.
 func MetadataRequest(path []byte, handle Handle, change ramfs.MetadataChange) Request {
-	request := Request{Operation: OperationSetMetadata, Path: path, Handle: handle}
-	if change.SetModified {
-		request.Rights |= MetadataModified
-		request.Offset, request.Size = uint64(change.Modified.Seconds), change.Modified.Nanoseconds
+	record := make([]byte, metadataChangeSize)
+	binary.LittleEndian.PutUint16(record[0:], uint16(change.Mask))
+	binary.LittleEndian.PutUint16(record[2:], change.Mode)
+	binary.LittleEndian.PutUint32(record[4:], change.UID)
+	binary.LittleEndian.PutUint32(record[8:], change.GID)
+	binary.LittleEndian.PutUint64(record[12:], uint64(change.Accessed.Seconds))
+	binary.LittleEndian.PutUint32(record[20:], change.Accessed.Nanoseconds)
+	binary.LittleEndian.PutUint64(record[24:], uint64(change.Modified.Seconds))
+	binary.LittleEndian.PutUint32(record[32:], change.Modified.Nanoseconds)
+	if change.ReadOnly {
+		record[36] = 1
 	}
-	if change.SetReadOnly && change.ReadOnly {
-		request.Rights |= MetadataReadOnly
-	} else if change.SetReadOnly {
-		request.Rights |= MetadataWritable
-	}
-	return request
+	return Request{Operation: OperationSetMetadata, Path: path, Handle: handle, Data: record}
 }
 
 // MetadataChangeOf decodes what an OperationSetMetadata request changes.
 func MetadataChangeOf(request Request) (ramfs.MetadataChange, bool) {
 	var change ramfs.MetadataChange
-	if request.Rights&^(MetadataModified|MetadataReadOnly|MetadataWritable|NoFollow) != 0 ||
-		request.Rights&MetadataReadOnly != 0 && request.Rights&MetadataWritable != 0 {
+	if request.Operation != OperationSetMetadata || len(request.Data) != metadataChangeSize || request.Rights&^NoFollow != 0 ||
+		request.Offset != 0 || request.Size != 0 || request.Data[36] > 1 || request.Data[37] != 0 || request.Data[38] != 0 || request.Data[39] != 0 {
 		return change, false
 	}
-	if request.Rights&MetadataModified != 0 {
-		change.SetModified = true
-		change.Modified = ramfs.Timestamp{Seconds: int64(request.Offset), Nanoseconds: request.Size, Available: true}
-	}
-	if request.Rights&(MetadataReadOnly|MetadataWritable) != 0 {
-		change.SetReadOnly, change.ReadOnly = true, request.Rights&MetadataReadOnly != 0
-	}
+	change.Mask = ramfs.MetadataMask(binary.LittleEndian.Uint16(request.Data[0:]))
+	change.Mode = binary.LittleEndian.Uint16(request.Data[2:])
+	change.UID = binary.LittleEndian.Uint32(request.Data[4:])
+	change.GID = binary.LittleEndian.Uint32(request.Data[8:])
+	change.Accessed = ramfs.Timestamp{Seconds: int64(binary.LittleEndian.Uint64(request.Data[12:])), Nanoseconds: binary.LittleEndian.Uint32(request.Data[20:]), Available: change.Mask&ramfs.MetadataAccessed != 0}
+	change.Modified = ramfs.Timestamp{Seconds: int64(binary.LittleEndian.Uint64(request.Data[24:])), Nanoseconds: binary.LittleEndian.Uint32(request.Data[32:]), Available: change.Mask&ramfs.MetadataModified != 0}
+	change.ReadOnly = request.Data[36] != 0
 	return change, change.Valid()
+}
+
+// MetadataOwnership reports whether request changes either descriptive owner
+// field. The request must already have passed MetadataChangeOf.
+func MetadataOwnership(request Request) bool {
+	return ramfs.MetadataMask(binary.LittleEndian.Uint16(request.Data[0:]))&(ramfs.MetadataUID|ramfs.MetadataGID) != 0
 }
 
 // describesNode reports whether a reply to the operation carries a node's
@@ -451,6 +458,11 @@ func EncodeRequest(request Request, correlation uint64) (ipc.Message, bool) {
 		request.ModeSet && request.Operation != OperationOpen && request.Operation != OperationCreate && request.Operation != OperationMkdir {
 		return ipc.Message{}, false
 	}
+	if request.Operation == OperationSetMetadata {
+		if _, ok := MetadataChangeOf(request); !ok {
+			return ipc.Message{}, false
+		}
+	}
 	inline := len(request.Path) + len(request.Target)
 	flags := uint32(0)
 	if request.PathsAttached {
@@ -536,6 +548,11 @@ func DecodeRequest(message ipc.Message) (Request, bool) {
 		request.Path = message.Payload[protocolHeader : protocolHeader+pathSize]
 		request.Target = message.Payload[protocolHeader+pathSize : protocolHeader+inline]
 	}
+	if request.Operation == OperationSetMetadata {
+		if _, ok := MetadataChangeOf(request); !ok {
+			return Request{}, false
+		}
+	}
 	return request, true
 }
 
@@ -544,7 +561,7 @@ func DecodeRequest(message ipc.Message) (Request, bool) {
 func allowedRights(operation Operation) Rights {
 	switch operation {
 	case OperationSetMetadata:
-		return MetadataModified | MetadataReadOnly | MetadataWritable | NoFollow
+		return NoFollow
 	case OperationOpen, OperationStat, OperationLink, OperationCreate:
 		return Read | Write | NoFollow
 	}

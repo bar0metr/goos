@@ -264,9 +264,17 @@ func (state *ProcessState) closeOnExecVFSHeld(target []uint64) int {
 		if !valid || slot.marks == 0 {
 			continue
 		}
-		if slot.description.Kind == FDVFSFile && slot.marks == slot.description.References && count < len(target) {
-			target[count] = slot.description.Object
-			count++
+		if slot.marks == slot.description.References && count < len(target) {
+			switch slot.description.Kind {
+			case FDVFSFile:
+				target[count] = slot.description.Object
+				count++
+			case FDVFSDirectory:
+				if object, found := directoryObjectHeld(state.FamilyID, slot.description.Object); found && object != 0 {
+					target[count] = object
+					count++
+				}
+			}
 		}
 		slot.marks = 0
 	}

@@ -151,8 +151,8 @@ func TestWritableVolumeOperations(t *testing.T) {
 		t.Fatalf("released file %d", status)
 	}
 
-	must(t, volume.SetMetadata(file, ramfs.MetadataChange{SetReadOnly: true, ReadOnly: true,
-		SetModified: true, Modified: ramfs.Timestamp{Seconds: 1600000000, Available: true}}))
+	must(t, volume.SetMetadata(file, ramfs.MetadataChange{Mask: ramfs.MetadataReadOnly | ramfs.MetadataModified, ReadOnly: true,
+		Modified: ramfs.Timestamp{Seconds: 1600000000, Available: true}}))
 	if stat, _ := volume.Stat(file); stat.Unix.Mode&0o222 != 0 || stat.Modified.Seconds != 1600000000 {
 		t.Fatalf("metadata mode %o modified %d", stat.Unix.Mode, stat.Modified.Seconds)
 	}

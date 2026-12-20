@@ -584,12 +584,18 @@ func (service *Service) Dispatch(owner vfs.Owner, request vfs.Request) vfs.Reply
 		}
 		reply.Status = service.namespace.Link(request.Path, request.Target)
 	case vfs.OperationTruncate:
-		reply.Status = service.namespace.Truncate(request.Path, request.Offset)
+		if len(request.Path) == 0 {
+			reply.Status = service.namespace.TruncateOpen(owner, request.Handle, request.Offset)
+		} else {
+			reply.Status = service.namespace.Truncate(request.Path, request.Offset)
+		}
 	case vfs.OperationSetMetadata:
 		change, valid := vfs.MetadataChangeOf(request)
 		switch {
 		case !valid:
 			reply.Status = vfs.StatusInvalidArgument
+		case len(request.Path) != 0 && request.Handle != 0:
+			reply.Status = service.namespace.SetMetadataAt(owner, request.Handle, request.Path, change, request.Rights&vfs.NoFollow != 0)
 		case len(request.Path) != 0 && service.onImage(request.Path):
 			// The archive keeps no times or attributes to change; this is
 			// the refusal a write open gets, which reads as read-only.
@@ -597,7 +603,7 @@ func (service *Service) Dispatch(owner vfs.Owner, request vfs.Request) vfs.Reply
 		case len(request.Path) == 0 && request.Handle != 0:
 			reply.Status = service.namespace.SetMetadataOpen(owner, request.Handle, change)
 		default:
-			reply.Status = service.namespace.SetMetadata(request.Path, change)
+			reply.Status = service.namespace.SetMetadata(owner, request.Path, change)
 		}
 	case vfs.OperationSync:
 		// The handle must be one of the owner's open files; a path must be
@@ -705,9 +711,15 @@ func (service *Service) authorize(owner vfs.Owner, request vfs.Request) vfs.Stat
 	case vfs.OperationMkdir:
 		return service.namespace.AuthorizeDirectory(owner, request.Path, false)
 	case vfs.OperationCreate, vfs.OperationTruncate:
+		if request.Operation == vfs.OperationTruncate && len(request.Path) == 0 {
+			return vfs.StatusOK
+		}
 		rights = vfs.Write
 	case vfs.OperationSetMetadata:
-		if len(request.Path) == 0 {
+		if _, valid := vfs.MetadataChangeOf(request); !valid {
+			return vfs.StatusInvalidArgument
+		}
+		if len(request.Path) == 0 || request.Handle != 0 {
 			return vfs.StatusOK
 		}
 		rights = vfs.Write

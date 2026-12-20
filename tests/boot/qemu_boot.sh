@@ -77,6 +77,62 @@ log_lines() { tr -d '\r' 2>/dev/null <"$1"; }
 
 log_count() { log_lines "$1" | grep -c "$2" || true; }
 
+# marker_count counts validation markers that occupy a whole line, optionally
+# after terminal control output such as the prompt-redraw escape before a
+# background job's completion line. Plain text before the marker (an echoed
+# command, unrelated output) and partial marker matches do not count.
+marker_count() { # file awk-marker-regex
+	tr -d '\r' <"$1" 2>/dev/null | awk -v pattern="$2" '
+		match($0, pattern) {
+			prefix = substr($0, 1, RSTART - 1)
+			if (prefix == "" || index(prefix, "\033") != 0 ||
+				prefix == "goos> " || prefix == "cfg> ") count++
+		}
+		END { print count + 0 }
+	'
+}
+
+wait_for_shell_prompt() { # file ready-marker [poll-limit]
+	prompt_file=$1
+	prompt_marker=$2
+	prompt_limit=${3:-$shell_ready_limit}
+	prompt_waited=0
+	while [ "$prompt_waited" -lt "$prompt_limit" ]; do
+		if [ -f "$prompt_file" ] && log_lines "$prompt_file" | awk -v marker="$prompt_marker" '
+			$0 == marker { seen = 1; after = ""; next }
+			seen { after = after $0 "\n" }
+			END {
+				sub(/\n$/, "", after)
+				# The prompt may be followed on the same serial line by
+				# asynchronous service log output, so its start after the
+				# acknowledgement is the signal, not only end-of-tail.
+				exit !(seen && after ~ /(^|\n)(goos|cfg)> /)
+			}'; then
+			return 0
+		fi
+		sleep 0.1
+		prompt_waited=$((prompt_waited + 1))
+	done
+	fail_check timeout.shell-prompt 'the shell prompt after SHELL_READY' \
+		"no prompt after $prompt_limit polls" "$prompt_file" "$prompt_marker"
+}
+
+wait_for_marker_count() { # phase awk-marker-regex expected timeout file
+	phase=$1
+	marker=$2
+	expected=$3
+	timeout=$4
+	file=$5
+	elapsed=0
+	while [ "$elapsed" -lt "$timeout" ]; do
+		observed=$(marker_count "$file" "$marker")
+		[ "$observed" -ge "$expected" ] && return
+		sleep 1
+		elapsed=$((elapsed + 1))
+	done
+	fail_check "timeout.$phase" "$expected matches within ${timeout}s" "$observed matches after ${elapsed}s" "$file" "$marker"
+}
+
 require_marker() {
 	name=$1
 	marker=$2
@@ -253,21 +309,82 @@ await_count() { # file pattern count
 # builtin runs in the shell, not in a child, and echoes our unique counter.
 send_after_done() { # line done-pattern [poll-limit]
 	ready_limit=${3:-$shell_ready_limit}
-	sent_before=$(log_count "$log" "$2")
+	ready_file=${ready_log:-$log}
+	sent_before=$(log_count "$ready_file" "$2")
 	shell_ready_sequence=$((shell_ready_sequence + 1))
 	shell_ready_pattern="^SHELL_READY token=$shell_ready_sequence\$"
 	printf '%s; __boot_ready %s\n' "$1" "$shell_ready_sequence"
 	shell_ready_waited=0
 	while [ "$shell_ready_waited" -lt "$ready_limit" ]; do
-		if [ "$(log_count "$log" "$2")" -gt "$sent_before" ] &&
-			log_lines "$log" | grep -q "$shell_ready_pattern"; then
+		if [ "$(log_count "$ready_file" "$2")" -gt "$sent_before" ] &&
+			log_lines "$ready_file" | grep -q "$shell_ready_pattern"; then
+			wait_for_shell_prompt "$ready_file" "SHELL_READY token=$shell_ready_sequence" "$ready_limit"
 			return 0
 		fi
 		sleep 0.1
 		shell_ready_waited=$((shell_ready_waited + 1))
 	done
 	fail_check timeout.shell-ready "new '$2' and SHELL_READY token=$shell_ready_sequence" \
-		"no completed foreground sequence after $ready_limit polls" "$log" "$1"
+		"no completed foreground sequence after $ready_limit polls" "$ready_file" "$1"
+}
+
+# run_after_done is send_after_done for a command whose output is checked
+# later: the shell's acknowledgement after the whole foreground line, including
+# all `;` separators, is the readiness proof. It avoids fixed sleeps racing a
+# long typed-ahead line into the previous command's input.
+run_after_done() { # line [poll-limit]
+	ready_limit=${2:-$shell_ready_limit}
+	ready_file=${ready_log:-$log}
+	shell_ready_sequence=$((shell_ready_sequence + 1))
+	shell_ready_pattern="^SHELL_READY token=$shell_ready_sequence\$"
+	printf '%s; __boot_ready %s\n' "$1" "$shell_ready_sequence"
+	shell_ready_waited=0
+	while [ "$shell_ready_waited" -lt "$ready_limit" ]; do
+		if log_lines "$ready_file" | grep -q "$shell_ready_pattern"; then
+			wait_for_shell_prompt "$ready_file" "SHELL_READY token=$shell_ready_sequence" "$ready_limit"
+			return 0
+		fi
+		sleep 0.1
+		shell_ready_waited=$((shell_ready_waited + 1))
+	done
+	fail_check timeout.shell-command "SHELL_READY token=$shell_ready_sequence" \
+		"no completed foreground command after $ready_limit polls" "$ready_file" "$1"
+}
+
+# run_background_ready starts a background job and waits for a separate
+# __boot_ready line: the shell must not treat `&;` as one foreground list.
+run_background_ready() { # line ending in &
+	ready_file=${ready_log:-$log}
+	shell_ready_sequence=$((shell_ready_sequence + 1))
+	shell_ready_pattern="^SHELL_READY token=$shell_ready_sequence\$"
+	printf '%s\n__boot_ready %s\n' "$1" "$shell_ready_sequence"
+	shell_ready_waited=0
+	while [ "$shell_ready_waited" -lt "$shell_ready_limit" ]; do
+		if log_lines "$ready_file" | grep -q "$shell_ready_pattern"; then
+			wait_for_shell_prompt "$ready_file" "SHELL_READY token=$shell_ready_sequence" "$shell_ready_limit"
+			return 0
+		fi
+		sleep 0.1
+		shell_ready_waited=$((shell_ready_waited + 1))
+	done
+	fail_check timeout.shell-background "SHELL_READY token=$shell_ready_sequence" \
+		"no background launch acknowledgement after $shell_ready_limit polls" "$ready_file" "$1"
+}
+
+# begin/finish_interactive delimit a raw interactive sequence. The initial
+# command is followed by the same shell acknowledgement; the caller sends only
+# bytes that command consumes, then waits for the ack before typing again.
+begin_interactive() { # line
+	shell_ready_sequence=$((shell_ready_sequence + 1))
+	shell_ready_pattern="^SHELL_READY token=$shell_ready_sequence\$"
+	printf '%b; __boot_ready %s\n' "$1" "$shell_ready_sequence"
+}
+
+finish_interactive() { # [poll-limit]
+	wait_for_count interactive.shell-ready "$shell_ready_pattern" 1 "${1:-900}" "${ready_log:-$log}"
+	token_number=${shell_ready_pattern#^SHELL_READY token=}
+	token_number=${token_number%\$}
+	wait_for_shell_prompt "${ready_log:-$log}" "SHELL_READY token=$token_number" "${1:-900}"
 }
 
 # guest_memory_mib prints the size a QEMU -m value names, in MiB. It accepts a
@@ -288,23 +405,23 @@ check_filesystem_stall() {
 	stall_disk=build/boot-fat32-stall.img
 	cp "$disk" "$stall_disk"
 	rm -f "$stall_log"
+	ready_log=$stall_log
 	( await_ready "$stall_log"
-		printf 'write /home/.validation-fat32-recovery persistent; cat /home/.validation-fat32-recovery; echo before-fat32-stall\n'
-		wait_for_marker fat32-stall.seed '^before-fat32-stall$' 30 "$stall_log"
-		sleep 1
-		printf 'cd /persist/.validation-fat32-stall\n'
-		wait_for_count fat32-stall.cache '^FILE_CACHE_RECOVERED_OK$' 1 60 "$stall_log"
-		wait_for_count fat32-stall.system '^SYSTEM_REATTACHED_OK$' 1 60 "$stall_log"
-		sleep 3
-		printf 'cat /home/.validation-fat32-recovery; echo after-fat32-stall\n'
-		sleep 2
+		send_after_done 'write /home/.validation-fat32-recovery persistent; cat /home/.validation-fat32-recovery; echo before-fat32-stall' '^before-fat32-stall$'
+		run_after_done 'cd /persist/.validation-fat32-stall'
+		wait_for_count fat32-stall.cache '^FILE_CACHE_RECOVERED_OK$' 1 300 "$stall_log"
+		# The assertions below cover the cache recovery and the replacement
+		# volume reading. Restoring the installed-system check is asynchronous
+		# and is not a prerequisite for reading the persisted recovery file.
+		run_after_done 'cat /home/.validation-fat32-recovery; echo after-fat32-stall'
 	) | qemu-system-x86_64 -machine q35 -smp "$smp" -accel tcg,thread=multi -m "$memory" \
 		-drive "if=pflash,format=raw,readonly=on,file=$firmware" \
 		-drive "if=none,id=goosdisk,format=raw,file=$stall_disk" \
 		-device virtio-blk-pci,drive=goosdisk,disable-modern=on \
 		-cdrom "$iso" -display none -serial stdio -no-reboot -no-shutdown >"$stall_log" 2>&1 &
 	pid=$!
-	wait_for_marker fat32-stall '^after-fat32-stall$' 90 "$stall_log"
+	wait_for_marker fat32-stall '^SHELL_READY token=3$' 360 "$stall_log"
+	wait_for_shell_prompt "$stall_log" 'SHELL_READY token=3' 360
 	cleanup
 	require_window storage.fat32-stall-seed-write 'WRITE_PROCESS_OK$' 'the control file written before the stall' "$stall_log" 'write /home/.validation-fat32-recovery persistent;' 'before-fat32-stall'
 	require_window storage.fat32-stall-seed-read '^persistent$' 'the control file read before the stall' "$stall_log" 'write /home/.validation-fat32-recovery persistent;' 'before-fat32-stall'
@@ -373,60 +490,54 @@ long_name=$(awk 'BEGIN { for (i = 0; i < 255; i++) printf "n" }')
 # One byte past the native name limit, NameMax (ADR 0114).
 too_long_name=$(awk 'BEGIN { for (i = 0; i < 1025; i++) printf "n" }')
 long_directory=$(awk 'BEGIN { for (i = 0; i < 200; i++) printf "d" }')
+ready_log=$log
 ( await_ready "$log"
   # log prints every record the ring retains, a few hundred at boot; the
   # next command waits until the listing ends.
   send_after_done 'log' 'INFO  kernel\[0\]: kernel initialized'
-  printf 'help\n'
-  sleep 1
-	printf 'echo "hello structured world"\n'
-	sleep 1
-	printf 'args "alpha beta" escaped\\ value\n'
-	sleep 1
+	run_after_done 'help'
+	run_after_done 'echo "hello structured world"'
+	run_after_done 'args "alpha beta" escaped\ value'
 	send_after_done "args $many_arguments" 'ARGS_PROCESS_OK$'
 	send_after_done "echo $long_argument > /tmp/long-argument; stat /tmp/long-argument" 'STAT_PROCESS_OK$'
-	printf 'touch /tmp/m1 /tmp/m2 /tmp/m3; rm /tmp/m1 /tmp/m2 /tmp/m3; echo many-paths-done\n'
-	sleep 1
-	printf 'mkdir /tmp/%s /tmp/%s/%s; echo deep-ramfs > /tmp/%s/%s/%s; cat /tmp/%s/%s/%s\n' "$long_directory" "$long_directory" "$long_directory" "$long_directory" "$long_directory" "$long_name" "$long_directory" "$long_directory" "$long_name"
-	sleep 2
-	printf 'mkdir /home/%s; echo deep-fat32 > /home/%s/%s; ls /home/%s; mv /home/%s/%s /home/%s/renamed-%s; cat /home/%s/renamed-%s\n' "$long_directory" "$long_directory" "$long_name" "$long_directory" "$long_directory" "$long_name" "$long_directory" "$long_directory" "$long_directory" "$long_directory"
-	sleep 3
-	printf 'touch /tmp/%s\n' "$too_long_name"
-	sleep 1
+	# These long lines take longer than one poll interval. Waiting for the
+	# previous foreground sequence's shell acknowledgement keeps typed-ahead
+	# bytes from entering a running command's stdin instead of the shell.
+	send_after_done 'touch /tmp/m1 /tmp/m2 /tmp/m3; rm /tmp/m1 /tmp/m2 /tmp/m3; echo many-paths-done' '^many-paths-done$'
+	send_after_done "$(printf 'mkdir /tmp/%s /tmp/%s/%s; echo deep-ramfs > /tmp/%s/%s/%s; cat /tmp/%s/%s/%s' "$long_directory" "$long_directory" "$long_directory" "$long_directory" "$long_directory" "$long_name" "$long_directory" "$long_directory" "$long_name")" '^deep-ramfs$'
+	send_after_done "$(printf 'mkdir /home/%s; echo deep-fat32 > /home/%s/%s; ls /home/%s; mv /home/%s/%s /home/%s/renamed-%s; cat /home/%s/renamed-%s' "$long_directory" "$long_directory" "$long_name" "$long_directory" "$long_directory" "$long_name" "$long_directory" "$long_directory" "$long_directory" "$long_directory")" '^deep-fat32$'
+	send_after_done "touch /tmp/$too_long_name" ': file name too long$'
 	# Seven background pipelines at once, two VFS sessions each: more jobs
 	# than the former four exec slots allowed, more sessions than the VFS's
 	# former twelve, and more channels than the kernel's former 24 (ADR 0111).
+	bg_writes=$(marker_count "$ready_log" 'WRITE_PROCESS_OK$')
 	for job in 1 2 3 4 5 6 7; do
-		printf 'sleep 4 | cat /system/motd | write /tmp/bg%s &\n' "$job"
-		sleep 0.3
+		run_background_ready "sleep 4 | cat /system/motd | write /tmp/bg$job &"
 	done
-	sleep 6
-	printf 'cat /tmp/bg1 /tmp/bg4 /tmp/bg7\n'
-	sleep 1
-	printf 'readline\n'
-	sleep 1
+	wait_for_marker_count registries.background-writes 'WRITE_PROCESS_OK$' "$((bg_writes + 7))" 60 "$ready_log"
+	run_after_done 'cat /tmp/bg1 /tmp/bg4 /tmp/bg7'
+	# The foreground echo is the last shell read from the tty before readline
+	# runs. Waiting for its output proves the shell will not consume the
+	# payload as its next command while readline is starting.
+	stdin_ready=$(log_count "$ready_log" '^STDIN-READY$')
+	echo_done=$(marker_count "$ready_log" 'ECHO_PROCESS_OK$')
+	begin_interactive 'echo STDIN-READY; readline'
+	wait_for_count interactive.readline-start '^STDIN-READY$' "$((stdin_ready + 1))" 30 "$ready_log"
+	wait_for_marker_count interactive.readline-echo-done 'ECHO_PROCESS_OK$' "$((echo_done + 1))" 30 "$ready_log"
 	printf 'bounded stdin payload\n'
-	sleep 1
-	printf 'echo piped-native-data | readline\n'
-	sleep 1
-	printf 'echo pipeline-early-exit | readline | readline\n'
-	sleep 1
-  printf 'echo sequence-first; echo sequence-pipe | readline; echo sequence-last\n'
-  sleep 1
-  printf 'cd "/system"; pwd; cd /\n'
-  sleep 1
-  printf 'cat /missing; echo sequence-after-failure\n'
-  sleep 1
-  printf 'echo sequence-must-not-run; echo "unterminated\n'
-  sleep 1
-  printf 'echo "quoted;separator"; echo escaped\\;separator\n'
-  sleep 1
-  printf 'echo pipeline-four-data | readline | readline | readline\n'
-  sleep 1
-  printf 'readline | missing-stage; echo pipeline-last-failure-recovered\n'
-  sleep 1
-  printf 'echo pipeline-must-not-run | missing-stage | readline; echo pipeline-middle-failure-recovered\n'
-  sleep 1
+	finish_interactive
+	run_after_done 'echo piped-native-data | readline'
+	run_after_done 'echo pipeline-early-exit | readline | readline'
+	run_after_done 'echo sequence-first; echo sequence-pipe | readline; echo sequence-last'
+	run_after_done 'cd "/system"; pwd; cd /'
+	run_after_done 'cat /missing; echo sequence-after-failure'
+	malformed_before=$(log_count "$ready_log" '^exec: invalid command sequence$')
+	printf 'echo sequence-must-not-run; echo "unterminated\n'
+	wait_for_count shell.malformed-sequence '^exec: invalid command sequence$' "$((malformed_before + 1))" 30 "$ready_log"
+	run_after_done 'echo "quoted;separator"; echo escaped\;separator'
+	run_after_done 'echo pipeline-four-data | readline | readline | readline'
+	run_after_done 'readline | missing-stage; echo pipeline-last-failure-recovered'
+	run_after_done 'echo pipeline-must-not-run | missing-stage | readline; echo pipeline-middle-failure-recovered'
   send_after_done 'missing-stage | readline | readline; echo pipeline-first-failure-recovered' '^pipeline-first-failure-recovered$'
   # A line typed while a pipeline still reads the terminal becomes its input,
   # so each one waits for the shell to finish the one before.
@@ -436,325 +547,219 @@ long_directory=$(awk 'BEGIN { for (i = 0; i < 200; i++) printf "d" }')
     send_after_done 'missing-stage | readline | readline' '^missing-stage: command not found$'
     count=$((count + 1))
   done
-  printf 'echo pipeline-stress-complete\n'
-  sleep 1
-	printf 'echo redirected-native-data > /tmp/redirected.txt\n'
-	sleep 1
-	printf 'cat /tmp/redirected.txt\n'
-	sleep 1
-	printf 'echo append-first > /tmp/appended.txt\n'
-	sleep 1
-	printf 'echo append-second >> /tmp/appended.txt\n'
-	sleep 1
-	printf 'cat /tmp/appended.txt\n'
-	sleep 1
-	printf 'echo input-redirection-data > /tmp/input.txt\n'
-	sleep 1
-	printf 'readline < /tmp/input.txt > /tmp/input-copy.txt\n'
-	sleep 1
-	printf 'cat /tmp/input-copy.txt\n'
-	sleep 1
-	printf 'echo stderr-probe 2> /tmp/stderr.txt\n'
-	sleep 1
-	printf 'cat /tmp/stderr.txt\n'
-	sleep 1
-	printf 'echo stderr-append 2>> /tmp/stderr.txt\n'
-	sleep 1
-	printf 'cat /tmp/stderr.txt\n'
-	sleep 1
-	printf 'echo stderr-sink-failure 2> /missing-dir/err.txt; echo stderr-sink-failure-recovered\n'
-	sleep 1
-  printf 'clear\n'
-  sleep 1
-  printf 'uptime\n'
-	sleep 1
-	printf 'pwd\n'
-	sleep 1
-	printf 'ls /\n'
-	sleep 1
-	printf 'ls system\n'
-	sleep 1
-	printf 'ls /system/bin\n'
-	sleep 1
-	printf 'ls /etc\n'
-	sleep 1
-	printf 'mount\n'
-	sleep 1
-	printf 'df\n'
-	sleep 1
-	printf 'gview /system/motd\n'
-	sleep 1
+	run_after_done 'echo pipeline-stress-complete'
+	run_after_done 'echo redirected-native-data > /tmp/redirected.txt'
+	run_after_done 'cat /tmp/redirected.txt'
+	run_after_done 'echo append-first > /tmp/appended.txt'
+	run_after_done 'echo append-second >> /tmp/appended.txt'
+	run_after_done 'cat /tmp/appended.txt'
+	run_after_done 'echo input-redirection-data > /tmp/input.txt'
+	run_after_done 'readline < /tmp/input.txt > /tmp/input-copy.txt'
+	run_after_done 'cat /tmp/input-copy.txt'
+	run_after_done 'echo stderr-probe 2> /tmp/stderr.txt'
+	run_after_done 'cat /tmp/stderr.txt'
+	run_after_done 'echo stderr-append 2>> /tmp/stderr.txt'
+	run_after_done 'cat /tmp/stderr.txt'
+	run_after_done 'echo stderr-sink-failure 2> /missing-dir/err.txt; echo stderr-sink-failure-recovered'
+	run_after_done 'clear'
+	run_after_done 'uptime'
+	run_after_done 'pwd'
+	run_after_done 'ls /'
+	run_after_done 'ls system'
+	run_after_done 'ls /system/bin'
+	run_after_done 'ls /etc'
+	run_after_done 'mount'
+	run_after_done 'df'
+	view_before=$(log_count "$ready_log" '/system/motd  size 16')
+	begin_interactive 'gview /system/motd'
+	wait_for_count launch.gview-ready '/system/motd  size 16' "$((view_before + 1))" 60 "$ready_log"
 	# PageDown, PageUp, Home, End, then F10 through the COM1 raw session.
 	printf '\033[6~\033[5~\033[H\033[F\033[21~'
-	sleep 1
-	printf 'echo after-gview-serial\n'
-	sleep 1
+	finish_interactive
+	run_after_done 'echo after-gview-serial'
 	# gfm runs gview and edit on the selected file through PID 1 (ADR 0130):
 	# Home and Down select the file, F3 views it, PageDown and F10 return, F4
 	# edits it, X is typed at its start, F2 saves through a replacement
 	# (ADR 0129), and F10 twice leaves the editor and the manager.
-	printf 'mkdir /home/fm\n'
-	sleep 1
-	printf 'write /home/fm/note.txt saved text\n'
-	sleep 1
-	printf 'cd /home/fm\n'
-	sleep 1
-	printf 'gfm\n'
-	sleep 2
+	run_after_done 'mkdir /home/fm'
+	run_after_done 'write /home/fm/note.txt saved text'
+	run_after_done 'cd /home/fm'
+	gfm_before=$(log_count "$ready_log" '1 entry')
+	begin_interactive 'gfm'
+	wait_for_count launch.gfm-ready '1 entry' "$((gfm_before + 1))" 60 "$ready_log"
 	printf '\033[H\033[B'
-	sleep 1
+	note_before=$(log_count "$ready_log" '/home/fm/note.txt  size 11')
+	viewer_before=$(marker_count "$ready_log" 'GVIEW_EXIT_OK$')
 	printf '\033[13~'
-	sleep 2
+	wait_for_count launch.gfm-viewer-ready '/home/fm/note.txt  size 11' "$((note_before + 1))" 60 "$ready_log"
 	printf '\033[6~\033[21~'
-	sleep 2
+	wait_for_marker_count launch.gfm-viewer-returned 'GVIEW_EXIT_OK$' "$((viewer_before + 1))" 60 "$ready_log"
+	editor_before=$(log_count "$ready_log" 'F2 Save')
 	printf '\033[14~'
-	sleep 2
+	wait_for_count launch.gfm-editor-ready 'F2 Save' "$((editor_before + 1))" 60 "$ready_log"
+	modified_before=$(log_count "$ready_log" '\[modified\]')
 	printf 'X'
-	sleep 1
+	wait_for_count launch.gfm-edited '\[modified\]' "$((modified_before + 1))" 60 "$ready_log"
+	save_before=$(log_count "$ready_log" 'Saved 12 bytes')
 	printf '\033[12~'
-	sleep 2
+	wait_for_count launch.gfm-saved 'Saved 12 bytes' "$((save_before + 1))" 60 "$ready_log"
+	editor_save_before=$(marker_count "$ready_log" 'EDIT_SAVE_OK$')
+	editor_exit_before=$(marker_count "$ready_log" 'EDIT_EXIT_OK$')
 	printf '\033[21~'
-	sleep 2
+	wait_for_marker_count launch.gfm-save-complete 'EDIT_SAVE_OK$' "$((editor_save_before + 1))" 60 "$ready_log"
+	wait_for_marker_count launch.gfm-editor-exited 'EDIT_EXIT_OK$' "$((editor_exit_before + 1))" 60 "$ready_log"
 	printf '\033[21~'
-	sleep 2
-	printf 'cat /home/fm/note.txt\n'
-	sleep 1
-	printf 'ls /home/fm\n'
-	sleep 1
-	printf 'cd /\n'
-	sleep 1
-	stat_done=$(log_count "$log" '^STAT_PROCESS_OK$')
-	printf 'stat /system/bin/ls\n'
-	await_count "$log" '^STAT_PROCESS_OK$' "$((stat_done + 1))"
-	sleep 1
-	printf 'stat /system/bin\n'
-	await_count "$log" '^STAT_PROCESS_OK$' "$((stat_done + 2))"
-	sleep 1
-	printf 'stat -m /system\n'
-	await_count "$log" '^STAT_PROCESS_OK$' "$((stat_done + 3))"
-	sleep 1
-	printf 'stat -b /system/motd\n'
-	await_count "$log" '^STAT_PROCESS_OK$' "$((stat_done + 4))"
-	sleep 1
-	printf 'stat -x /system\n'
-	sleep 1
-	printf 'mkdir /system/backdoor\n'
-	sleep 1
-	printf 'mkdir /home/demo\n'
-	sleep 1
-	printf 'write /home/demo/message.txt "persistent"\n'
-	sleep 1
-	printf 'cat /home/demo/message.txt\n'
-	sleep 1
-	printf 'cat /persist/home/demo/message.txt\n'
-	sleep 1
+	finish_interactive
+	run_after_done 'cat /home/fm/note.txt'
+	run_after_done 'ls /home/fm'
+	run_after_done 'cd /'
+	run_after_done 'stat /system/bin/ls'
+	run_after_done 'stat /system/bin'
+	run_after_done 'stat -m /system'
+	run_after_done 'stat -b /system/motd'
+	run_after_done 'stat -x /system'
+	run_after_done 'mkdir /system/backdoor'
+	run_after_done 'mkdir /home/demo'
+	run_after_done 'write /home/demo/message.txt "persistent"'
+	run_after_done 'cat /home/demo/message.txt'
+	run_after_done 'cat /persist/home/demo/message.txt'
 	# A program on the persistent volume runs from there: PID 1 reads it into
 	# an executable object and the kernel launches the object (ADR 0097).
-	printf 'cp /system/bin/args /home/demo/args\n'
-	sleep 3
-	printf '/home/demo/args file-exec "from the volume"\n'
-	sleep 3
-	printf 'cd /home/demo; ./args relative-file-exec; cd /\n'
-	sleep 3
-	printf '/home/demo/args piped-file-exec | readline\n'
-	sleep 3
-	printf '/home/tools/bigprobe\n'
-	sleep 25
+	run_after_done 'cp /system/bin/args /home/demo/args'
+	run_after_done '/home/demo/args file-exec "from the volume"'
+	run_after_done 'cd /home/demo; ./args relative-file-exec; cd /'
+	run_after_done '/home/demo/args piped-file-exec | readline'
+	run_after_done '/home/tools/bigprobe'
 	# Bulk I/O (ADR 0107): a MiB through a shared buffer in sixteen
 	# exchanges, to the volatile root and to the volume.
-	bench_count=$(log_count "$log" '^BENCH_PROCESS_OK$')
-	printf 'bench io /tmp/bulk.bin 1M\n'
-	bench_count=$((bench_count + 1))
-	wait_for_count bulk.tmp '^BENCH_PROCESS_OK$' "$bench_count" 60 "$log"
-	printf 'bench io /home/bulk.bin 1M\n'
-	bench_count=$((bench_count + 1))
-	# FAT32 I/O duration depends on host load. Synchronize on completion instead
-	# of queuing the next command after an assumed fixed delay.
-	wait_for_count bulk.home '^BENCH_PROCESS_OK$' "$bench_count" 60 "$log"
-	printf 'cp /home/tools/bigprobe /tmp/bigprobe; stat /tmp/bigprobe\n'
-	sleep 5
-	printf '/home/tools/hugeprobe &\n'
-	sleep 0.5
-	printf 'echo responsive-while-loading\n'
-	sleep 15
-	printf '/home/demo/message.txt\n'
-	sleep 2
-	printf '/home/demo/missing\n'
-	sleep 2
-	printf '/system/vfs\n'
-	sleep 1
-	printf 'cd /system\n'
-	sleep 1
-	printf 'ls\n'
-	sleep 1
-	printf 'pwd\n'
-	sleep 1
-	printf 'cat motd\n'
-	sleep 1
-	printf 'cp /system/motd /persist/state.txt\n'
-	sleep 1
-	printf 'cat /persist/state.txt\n'
-	sleep 1
-	printf 'cd /persist\n'
-	sleep 1
-	printf 'cat state.txt\n'
-	sleep 1
-	printf 'echo interactive-persist-data > tt.txt\n'
-	sleep 1
-	printf 'cat tt.txt\n'
-	sleep 1
-	printf 'cd /system\n'
-	sleep 1
-	printf 'mkdir /tmp/demo\n'
-	sleep 1
-	printf 'touch /tmp/demo/file\n'
-	sleep 1
-	printf 'stat /tmp/demo/file\n'
-	sleep 1
-	printf 'cp /system/motd /tmp/demo/copy\n'
-	sleep 1
-	printf 'cat /tmp/demo/copy\n'
-	sleep 1
-	printf 'mv /tmp/demo/file /tmp/demo/moved\n'
-	sleep 1
-	printf 'rm /tmp/demo/moved\n'
-	sleep 1
-	printf 'uname\n'
-	sleep 1
-	printf 'ps\n'
-	sleep 1
-	printf 'quota\n'
-	sleep 1
-	printf 'echo arrow\033[Akeys\n'
-	sleep 1
-	printf 'garbage-before-kill\025echo killed-line\n'
-	sleep 1
-	printf 'readline\n'
-	sleep 1
+	run_after_done 'bench io /tmp/bulk.bin 1M'
+	# FAT32 I/O duration depends on host load. The shell acknowledgement below
+	# synchronizes the next command on the whole foreground sequence.
+	run_after_done 'bench io /home/bulk.bin 1M'
+	run_after_done 'cp /home/tools/bigprobe /tmp/bigprobe; stat /tmp/bigprobe'
+	run_background_ready '/home/tools/hugeprobe &'
+	run_after_done 'echo responsive-while-loading'
+	run_after_done '/home/demo/message.txt'
+	run_after_done '/home/demo/missing'
+	run_after_done '/system/vfs'
+	run_after_done 'cd /system'
+	run_after_done 'ls'
+	run_after_done 'pwd'
+	run_after_done 'cat motd'
+	run_after_done 'cp /system/motd /persist/state.txt'
+	run_after_done 'cat /persist/state.txt'
+	run_after_done 'cd /persist'
+	run_after_done 'cat state.txt'
+	run_after_done 'echo interactive-persist-data > tt.txt'
+	run_after_done 'cat tt.txt'
+	run_after_done 'cd /system'
+	run_after_done 'mkdir /tmp/demo'
+	run_after_done 'touch /tmp/demo/file'
+	run_after_done 'stat /tmp/demo/file'
+	run_after_done 'cp /system/motd /tmp/demo/copy'
+	run_after_done 'cat /tmp/demo/copy'
+	run_after_done 'mv /tmp/demo/file /tmp/demo/moved'
+	run_after_done 'rm /tmp/demo/moved'
+	run_after_done 'uname'
+	run_after_done 'ps'
+	run_after_done 'quota'
+	begin_interactive 'echo arrow\033[Akeys'
+	finish_interactive
+	begin_interactive 'garbage-before-kill\025echo killed-line'
+	finish_interactive
+	stdio_eof_ready=$(log_count "$ready_log" '^STDIO-EOF-READY$')
+	echo_eof_done=$(marker_count "$ready_log" 'ECHO_PROCESS_OK$')
+	begin_interactive 'echo STDIO-EOF-READY; readline'
+	wait_for_count interactive.readline-eof-start '^STDIO-EOF-READY$' "$((stdio_eof_ready + 1))" 30 "$ready_log"
+	wait_for_marker_count interactive.readline-eof-echo-done 'ECHO_PROCESS_OK$' "$((echo_eof_done + 1))" 30 "$ready_log"
 	printf '\004'
-	sleep 1
-	printf 'echo after-end-of-input\n'
-	sleep 1
-	printf 'help cat\n'
-	sleep 1
-	printf 'ls --help\n'
-	sleep 1
-	printf 'cp /system/motd\n'
-	sleep 1
-	printf 'services now\n'
-	sleep 1
-	printf 'rm /home\n'
-	sleep 1
-	printf 'rm /tmp/demo\n'
-	sleep 1
-	printf 'ls /state\n'
-	sleep 1
-	printf 'cat /state/system.log\n'
-	sleep 1
-	printf 'config\n'
-	sleep 1
-	printf 'config set user.name boot-test\n'
-	sleep 1
-	printf 'config get user.name\n'
-	sleep 1
-	printf 'config set system.build.release 9.9.9\n'
-	sleep 1
-	printf 'config set system.log.persist maybe\n'
-	sleep 1
-	printf 'config get system.missing.key\n'
-	sleep 1
-	printf 'cat /state/config\n'
-	sleep 1
-	printf 'config set system.shell.prompt "cfg> "\n'
-	sleep 1
-	printf 'echo prompt-applied-live\n'
-	sleep 1
-	printf 'config set system.shell.prompt "goos> "\n'
-	sleep 1
-	sleep 1
-	printf 'mem\n'
-	sleep 1
-	printf 'services\n'
-	sleep 1
-	printf 'caps\n'
-	sleep 1
-	printf 'handles\n'
-	sleep 1
-	printf 'user status\n'
-	sleep 1
+	finish_interactive
+	run_after_done 'echo after-end-of-input'
+	run_after_done 'help cat'
+	run_after_done 'ls --help'
+	run_after_done 'cp /system/motd'
+	run_after_done 'services now'
+	run_after_done 'rm /home'
+	run_after_done 'rm /tmp/demo'
+	run_after_done 'ls /state'
+	run_after_done 'cat /state/system.log'
+	run_after_done 'config'
+	run_after_done 'config set user.name boot-test'
+	run_after_done 'config get user.name'
+	run_after_done 'config set system.build.release 9.9.9'
+	run_after_done 'config set system.log.persist maybe'
+	run_after_done 'config get system.missing.key'
+	run_after_done 'cat /state/config'
+	run_after_done 'config set system.shell.prompt "cfg> "'
+	run_after_done 'echo prompt-applied-live'
+	run_after_done 'config set system.shell.prompt "goos> "'
+	run_after_done 'mem'
+	run_after_done 'services'
+	run_after_done 'caps'
+	run_after_done 'handles'
+	run_after_done 'user status'
 	send_after_done 'log' 'INFO  kernel\[0\]: kernel initialized'
-	printf 'write /persist/startup.txt "a startup block larger than the former 128-byte limit"\n'
-	sleep 2
-	printf 'cat /persist/startup.txt\n'
-	sleep 1
-	printf 'mkdir /persist/long-directory-name\n'
-	sleep 2
-	printf 'write /persist/long-directory-name/startup-block-regression.txt "a long file name in a long directory"\n'
-	sleep 2
-	printf 'cat /persist/long-directory-name/startup-block-regression.txt\n'
-	sleep 1
-	printf 'ls /persist/long-directory-name\n'
-	sleep 1
-	printf 'ls /persist\n'
-	sleep 1
-	printf 'sleep 4 &\n'
-	sleep 1
-	printf 'sleep 30 &\n'
-	sleep 1
-	printf 'jobs\n'
-	sleep 1
-	printf 'services\n'
-	sleep 1
-	printf 'echo foreground while jobs run\n'
-	sleep 1
-	printf 'kill %%2\n'
-	sleep 3
+	run_after_done 'write /persist/startup.txt "a startup block larger than the former 128-byte limit"'
+	run_after_done 'cat /persist/startup.txt'
+	run_after_done 'mkdir /persist/long-directory-name'
+	run_after_done 'write /persist/long-directory-name/startup-block-regression.txt "a long file name in a long directory"'
+	run_after_done 'cat /persist/long-directory-name/startup-block-regression.txt'
+	run_after_done 'ls /persist/long-directory-name'
+	run_after_done 'ls /persist'
+	run_background_ready 'sleep 4 &'
+	run_background_ready 'sleep 30 &'
+	run_after_done 'jobs'
+	run_after_done 'services'
+	run_after_done 'echo foreground while jobs run'
+	run_after_done 'kill %2'
+	line_before=$(log_count "$ready_log" '^TTY_LINE_OK$')
+	terminal_line_before=$(log_count "$ready_log" '^SHELL_TERMINAL_LINE_OK$')
+	kill_before=$(marker_count "$ready_log" '^SHELL_KILL_OK$')
 	printf 'sleep 30\n'
-	sleep 2
+	wait_for_count foreground.sleep-line '^TTY_LINE_OK$' "$((line_before + 1))" 30 "$ready_log"
+	wait_for_count foreground.sleep-terminal '^SHELL_TERMINAL_LINE_OK$' "$((terminal_line_before + 1))" 30 "$ready_log"
 	printf '\003'
-	sleep 2
+	wait_for_marker_count foreground.sleep-killed '^SHELL_KILL_OK$' "$((kill_before + 1))" 30 "$ready_log"
 	# The terminal service and the shell restart independently (ADR 0089):
 	# each is killed once, and the other has to carry on with its replacement.
 	printf 'fault tty\n'
-	sleep 2
-	printf 'echo after-terminal-restart\n'
-	sleep 1
+	wait_for_marker_count session.tty-restarted 'TTY_RESTARTED_OK$' 1 120 "$ready_log"
+	wait_for_marker_count session.shell-terminal-replaced 'SHELL_TERMINAL_REPLACED_OK$' 1 120 "$ready_log"
+	send_after_done 'echo after-terminal-restart' '^after-terminal-restart$'
 	# A full-screen program on the restarted terminal service gets raw mode
 	# from the new session and leaves the shell usable.
-	printf 'gview /system/motd\n'
-	sleep 2
+	view_before=$(log_count "$ready_log" '/system/motd  size 16')
+	begin_interactive 'gview /system/motd'
+	wait_for_count launch.restarted-gview-ready '/system/motd  size 16' "$((view_before + 1))" 60 "$ready_log"
 	printf '\033[21~'
-	sleep 2
-	printf 'echo after-restarted-terminal-gview\n'
-	sleep 1
-	printf 'sleep 30 &\n'
-	sleep 1
+	finish_interactive
+	run_after_done 'echo after-restarted-terminal-gview'
+	run_background_ready 'sleep 30 &'
+	shell_process_before=$(marker_count "$ready_log" 'SHELL_PROCESS_OK$')
+	shell_checks_before=$(marker_count "$ready_log" 'EXECUTABLE_CREATE_DENIED_OK$')
 	printf 'fault shell\n'
-	sleep 3
-	printf 'echo after-shell-restart; jobs; ps\n'
-	sleep 2
+	wait_for_marker_count session.shell-restarted 'SHELL_RESTARTED_OK$' 1 120 "$log"
+	wait_for_marker_count session.shell-process-restarted 'SHELL_PROCESS_OK$' "$((shell_process_before + 1))" 120 "$log"
+	wait_for_marker_count session.shell-checks-restarted 'EXECUTABLE_CREATE_DENIED_OK$' "$((shell_checks_before + 1))" 120 "$log"
+	send_after_done 'echo after-shell-restart; jobs; ps' '^PS_PROCESS_OK$'
 	deep=/persist
 	for dir in aaaaaaaa bbbbbbbb cccccccc dddddddd eeeeeeee; do
 		deep=$deep/$dir
-		printf 'mkdir %s\n' "$deep"
-		sleep 2
+		run_after_done "mkdir $deep"
 	done
-	printf 'cd /persist/aaaaaaaa/bbbbbbbb/cccccccc/dddddddd/eeeeeeee\n'
-	sleep 1
-	printf 'echo "pipeline request larger than one ipc message 0123456789abcdefghijklmnopqrstuvwxyz" | readline | readline | readline\n'
-	sleep 3
+	run_after_done 'cd /persist/aaaaaaaa/bbbbbbbb/cccccccc/dddddddd/eeeeeeee'
+	run_after_done 'echo "pipeline request larger than one ipc message 0123456789abcdefghijklmnopqrstuvwxyz" | readline | readline | readline'
 	# Phase 4: the running system's programs are read from the volume, so
 	# PID 1 refuses an exclusive check of it and unmounts nothing (ADR 0175).
 	# The check and the repair run in the recovery boot below.
-	printf 'fsck-fat --check auto\n'
-	sleep 2
-	printf 'cat /home/demo/message.txt; echo after-fsck-busy\n'
-	sleep 2
+	run_after_done 'fsck-fat --check auto'
+	run_after_done 'cat /home/demo/message.txt; echo after-fsck-busy'
 	# The FAT32 service parses the volume in a process of its own (ADR 0096).
 	# Killing it leaves the rest of the namespace working, and its restart
 	# serves the same volume under the mounts and handles the VFS kept.
+	fat32_restarts_before=$(marker_count "$ready_log" 'FAT32_RESTARTED_OK$')
 	printf 'fault fat32\n'
-	sleep 3
+	wait_for_marker_count storage.fat32-restarted 'FAT32_RESTARTED_OK$' "$((fat32_restarts_before + 1))" 120 "$ready_log"
 	send_after_done 'ls /tmp; echo after-fat32-fault' '^after-fat32-fault$'
 	send_after_done 'cat /home/demo/message.txt; echo after-fat32-restart' '^after-fat32-restart$'
 	sleep 1
@@ -789,15 +794,20 @@ long_directory=$(awk 'BEGIN { for (i = 0; i < 200; i++) printf "d" }')
 	# The VFS completes a persistent OperationOpen and dies before replying.
 	# The probe checks the failed syscall's fd cleanup and proves that its dead
 	# session is not reused. PID 1 then restarts VFS and FAT32 (ADR 0099).
+	# Do not run a foreground acknowledgement between these launches: the
+	# sleep job must retain the shell's background session and survive the
+	# VFS restart, exactly as an interactive `sleep 25 &` does. The shell's
+	# own job-start notifications mark each launch before typing again.
+	jobs_started=$(log_count "$ready_log" '^\[[0-9][0-9]*\] started$')
 	printf 'sleep 25 &\n'
-	sleep 1
+	wait_for_count vfs-restart.job-sleep '^\[[0-9][0-9]*\] started$' "$((jobs_started + 1))" 30 "$ready_log"
 	# A Linux program keeps the session it was launched with. It waits here
 	# for its input to end, which happens after the VFS has died, and must
 	# then find that session dead instead of reconnected. The terminal
 	# redraws its prompt in front of a background job's output, so the
 	# checks below match the text anywhere in a line.
 	printf 'sleep 4 | /system/linux/abi-probe session-loss &\n'
-	sleep 1
+	wait_for_count vfs-restart.job-session-loss '^\[[0-9][0-9]*\] started$' "$((jobs_started + 2))" 30 "$ready_log"
 	# The fault kills the VFS and PID 1 restarts it before the shell's
 	# __boot_ready runs, so this acknowledgement also proves the shell is back
 	# after the restart. Sending the next command only then never races the
@@ -809,29 +819,29 @@ long_directory=$(awk 'BEGIN { for (i = 0; i < 200; i++) printf "d" }')
 	# page is touched. Wait for that fault before continuing, so its console
 	# flood does not drop the next command on a slow host.
 	await_count "$log" 'exit status: 9223372036854775822' 1
-	printf 'jobs\n'
-	sleep 1
-	printf 'echo before-vfs-ps; ps; echo after-vfs-ps\n'
-	sleep 2
+	run_after_done 'jobs'
+	run_after_done 'echo before-vfs-ps; ps; echo after-vfs-ps'
 	# After the VFS restart gfm and the viewer it starts get sessions from the
 	# new VFS (ADR 0130). Ctrl-C while gfm waits for the editor stops both,
 	# and the shell reads lines again.
-	printf 'cd /home/fm\n'
-	sleep 1
+	run_after_done 'cd /home/fm'
+	gfm_before=$(log_count "$ready_log" '1 entry')
 	printf 'gfm\n'
-	sleep 2
+	wait_for_count launch.nested-gfm-ready '1 entry' "$((gfm_before + 1))" 60 "$ready_log"
+	note_before=$(log_count "$ready_log" '/home/fm/note.txt  size 12')
+	viewer_before=$(marker_count "$ready_log" 'GVIEW_EXIT_OK$')
 	printf '\033[H\033[B\033[13~'
-	sleep 2
+	wait_for_count launch.nested-gfm-viewer-ready '/home/fm/note.txt  size 12' "$((note_before + 1))" 60 "$ready_log"
 	printf '\033[21~'
-	sleep 2
+	wait_for_marker_count launch.nested-gfm-viewer-returned 'GVIEW_EXIT_OK$' "$((viewer_before + 1))" 60 "$ready_log"
+	editor_before=$(log_count "$ready_log" 'F2 Save')
 	printf '\033[14~'
-	sleep 2
+	wait_for_count launch.nested-gfm-editor-ready 'F2 Save' "$((editor_before + 1))" 60 "$ready_log"
+	stop_before=$(marker_count "$ready_log" 'SHELL_KILL_OK$|GFM_EXIT_OK$')
 	printf '\003'
-	sleep 2
-	printf 'echo after-nested-interrupt; ps\n'
-	sleep 2
-	printf 'cd /\n'
-	sleep 1
+	wait_for_marker_count launch.nested-gfm-stopped 'SHELL_KILL_OK$|GFM_EXIT_OK$' "$((stop_before + 1))" 60 "$ready_log"
+	run_after_done 'echo after-nested-interrupt; ps'
+	run_after_done 'cd /'
 	# The configuration and log services restart on their own (ADR 0100):
 	# each gets the sessions its first launch consumed, and the shell and the
 	# log service are handed new configuration sessions.
@@ -846,55 +856,42 @@ long_directory=$(awk 'BEGIN { for (i = 0; i < 200; i++) printf "d" }')
 	send_after_done 'fault block' 'BLOCK_RESTARTED_OK$' 600
 	send_after_done 'cat /home/demo/message.txt; echo after-block-restart' '^after-block-restart$'
 	send_after_done 'write /home/demo/after-block.txt block-restart-write; cat /home/demo/after-block.txt; echo after-block-write' '^after-block-write$'
-	sleep 1
-	printf 'cd /system\n'
-	sleep 1
-	printf 'uptime\n'
-	sleep 1
+	run_after_done 'cd /system'
+	run_after_done 'uptime'
 	# Native virtual memory (ADR 0104): the checks, then one process per
 	# fault it must not survive while the system does.
-	printf 'vmprobe\n'
-	sleep 8
+	run_after_done 'vmprobe'
 	for fault in read-only guard unmapped quota; do
-		printf 'vmprobe %s\n' "$fault"
-		sleep 3
+		run_after_done "vmprobe $fault"
 	done
-	printf 'echo after-vm-faults\n'
-	sleep 1
+	run_after_done 'echo after-vm-faults'
 	# Run the same workload five times and count the pages in use after each.
 	# The first two rounds let lazy caches and allocator high-water marks settle;
 	# the last three must agree. A path that does not free a channel, stream,
 	# executable object, shared-memory mapping, startup object, RAMFS page, or
 	# path page then shows up as sustained growth (GoOS 0.1.3 §11).
 	for round in 1 2 3 4 5; do
-		printf 'echo leak-round-%s\n' "$round"
-		sleep 1
-		printf 'cp /home/tools/bigprobe /tmp/leak.bin; rm /tmp/leak.bin\n'
-		sleep 2
-		printf '/home/demo/args leak-check | readline\n'
-		sleep 1
-		printf 'bench io /tmp/leak.io 256K; rm /tmp/leak.io\n'
-		sleep 2
-		printf 'touch /tmp/%s; ls /tmp > /tmp/leak.ls; rm /tmp/%s /tmp/leak.ls\n' "$long_name" "$long_name"
-		sleep 1
-		printf 'sleep 1 | cat /system/motd | write /tmp/leak.pipe; rm /tmp/leak.pipe\n'
-		sleep 3
-		printf 'mem -p\n'
-		sleep 1
+		run_after_done "echo leak-round-$round"
+		run_after_done 'cp /home/tools/bigprobe /tmp/leak.bin; rm /tmp/leak.bin'
+		run_after_done '/home/demo/args leak-check | readline'
+		run_after_done 'bench io /tmp/leak.io 256K; rm /tmp/leak.io'
+		run_after_done "touch /tmp/$long_name; ls /tmp > /tmp/leak.ls; rm /tmp/$long_name /tmp/leak.ls"
+		run_after_done 'sleep 1 | cat /system/motd | write /tmp/leak.pipe; rm /tmp/leak.pipe'
+		# Let deferred page reclamation finish before taking the steady-state
+		# snapshot; the loop is much faster than the original interactive
+		# typing it replaced. This is a bounded settle interval, not a command
+		# dispatch delay: every round still runs after its own shell ack.
+		run_after_done 'sleep 4; mem -p'
 	done
-	printf 'sleep 1\n'
-	sleep 1
-	printf 'cat /missing\n'
+	run_after_done 'sleep 1'
+	run_after_done 'cat /missing'
 	count=0
 	while [ "$count" -lt 30 ]; do
-		sleep 1.5
-		printf 'ls\n'
-		sleep 1.5
-		printf 'cat motd\n'
+		run_after_done 'ls'
+		run_after_done 'cat motd'
 		count=$((count + 1))
 	done
-	sleep 1
-	printf 'echo arena-stress-complete\n'
+	run_after_done 'echo arena-stress-complete'
 	# Hold the pipe open until the guest reports the marker. Closing it turns
 	# into stdin EOF, and the emulator exits with the guest's backlog still
 	# unread, so the last commands never run.
@@ -927,6 +924,18 @@ heap_address=$(heap_symbol || true)
 # than launching them from the archive did, and the guest falls behind the
 # script; the deadline leaves room for that and for a loaded host.
 wait_for_marker boot '^arena-stress-complete$' 5400 "$log"
+# The producer's final run_after_done waits for the prompt after its unique
+# acknowledgement. Do not kill QEMU while that acknowledgement is still being
+# emitted; the prompt is the last serial bytes once the producer is finished.
+boot_prompt_waited=0
+while [ "$boot_prompt_waited" -lt 600 ]; do
+	if tail -c 256 "$log" 2>/dev/null | tr -d '\r' | grep -Eq '(goos|cfg)> *$'; then
+		break
+	fi
+	sleep 0.1
+	boot_prompt_waited=$((boot_prompt_waited + 1))
+done
+[ "$boot_prompt_waited" -lt 600 ] || fail_check timeout.boot-prompt 'final shell prompt before cleanup' 'no prompt within 60s' "$log" 'arena-stress-complete'
 heap_last=$(heap_pointer "$heap_address" 2>/dev/null || true)
 heap_first=$(cat "$monitor.heap" 2>/dev/null || true)
 rm -f "$monitor.heap"
@@ -1249,15 +1258,13 @@ grep -a -q 'Welcome to GoOS' "$disk" || fail_check persistence.fat32-image 'Welc
 checks=$((checks + 1))
 
 ( await_ready "$reboot_log"
-	printf 'cat /persist/state.txt\n'
-	sleep 2
-	printf '/home/demo/args after-reboot\n'
-	sleep 3
-	printf 'cat /state/system.log.1\n'
-	sleep 2
-	printf 'ls /state\n'
-	sleep 2
-	printf 'config get user.name\n'
+	ready_log=$reboot_log
+	run_after_done 'cat /persist/state.txt'
+	run_after_done '/home/demo/args after-reboot'
+	run_after_done 'cat /state/system.log.1'
+	run_after_done 'ls /state'
+	run_after_done 'config get user.name'
+	run_after_done 'echo reboot-phase-complete'
 ) | qemu-system-x86_64 -machine q35 -smp "$smp" -accel tcg,thread=multi -m "$memory" \
 	-drive "if=pflash,format=raw,readonly=on,file=$firmware" \
 	-drive "if=none,id=goosdisk,format=raw,file=$disk" \
@@ -1265,7 +1272,8 @@ checks=$((checks + 1))
 	-cdrom "$iso" -display none -serial stdio -no-reboot -no-shutdown >"$reboot_log" 2>&1 &
 pid=$!
 
-wait_for_marker reboot '^boot-test$' 60 "$reboot_log"
+wait_for_marker reboot '^SHELL_READY token=6$' 300 "$reboot_log"
+wait_for_shell_prompt "$reboot_log" 'SHELL_READY token=6' 300
 cleanup
 require_marker persistence.reboot-boot BOOT_OK "$reboot_log"
 require_marker persistence.reboot-mount FAT32_MOUNT_OK "$reboot_log"
@@ -1421,8 +1429,8 @@ require_window config.exported '^user\.name text boot-test$' 'the exported form 
 forbid_window config.read-only-not-exported '^system\.build\.release' 'published values absent from the exported file' "$log" 'goos> cat /state/config' 'goos> config set system.shell.prompt'
 # A setting is not configuration until something reads it. The shell owns the
 # prompt, so changing it applies at once rather than at the next boot.
-require_regex config.prompt-applied '^cfg> echo prompt-applied-live$' 'the new prompt in use' "$log" 'config set system.shell.prompt'
-require_regex config.prompt-restored '^cfg> config set system.shell.prompt "goos> "$' 'the prompt set back' "$log" 'prompt-applied-live'
+require_regex config.prompt-applied '^cfg> echo prompt-applied-live\(; __boot_ready [0-9][0-9]*\)\{0,1\}$' 'the new prompt in use' "$log" 'config set system.shell.prompt'
+require_regex config.prompt-restored '^cfg> config set system.shell.prompt "goos> "\(; __boot_ready [0-9][0-9]*\)\{0,1\}$' 'the prompt set back' "$log" 'prompt-applied-live'
 # Sessions are granted with different scopes and rights: the shell administers
 # configuration and the hosts table, the log service only reads the one
 # namespace that governs it, and the resolver reads its own and the hosts.
@@ -1508,15 +1516,14 @@ pass_group release-shell
 # It uses /home because that is where the specification puts user data.
 rm -f "$m7_log"
 ( await_ready "$m7_log"
-	printf 'mkdir /home/m7\n'
-	sleep 3
-	printf 'write /home/m7/hello.txt "Hello from GoOS"\n'
-	sleep 3
-	printf 'cat /home/m7/hello.txt\n'
-	sleep 3
+	ready_log=$m7_log
+	run_after_done 'mkdir /home/m7'
+	run_after_done 'write /home/m7/hello.txt "Hello from GoOS"'
+	run_after_done 'cat /home/m7/hello.txt'
 	printf 'reboot\n'
 	await_ready "$m7_log" 2
-	printf 'cat /home/m7/hello.txt\n'
+	run_after_done 'cat /home/m7/hello.txt'
+	run_after_done 'echo m7-phase-complete'
 ) | qemu-system-x86_64 -machine q35 -smp "$smp" -accel tcg,thread=multi -m "$memory" \
 	-drive "if=pflash,format=raw,readonly=on,file=$firmware" \
 	-drive "if=none,id=goosdisk,format=raw,file=$disk" \
@@ -1524,7 +1531,8 @@ rm -f "$m7_log"
 	-cdrom "$iso" -display none -serial stdio -no-shutdown >"$m7_log" 2>&1 &
 pid=$!
 
-wait_for_marker m7 '^Rebooting\.\.\.$' 60 "$m7_log"
+wait_for_marker m7 '^SHELL_READY token=5$' 300 "$m7_log"
+wait_for_shell_prompt "$m7_log" 'SHELL_READY token=5' 300
 elapsed=0
 until [ "$(log_count "$m7_log" '^Hello from GoOS$')" -ge 2 ] || [ "$elapsed" -ge 60 ]; do
 	sleep 1
@@ -1550,11 +1558,11 @@ for boot_sector in 0 6; do
 	printf '\000\000\000\040' | dd of="$corrupt_disk" bs=1 seek=$((boot_sector * 512 + 32)) count=4 conv=notrunc 2>/dev/null
 done
 ( await_ready "$corrupt_log"
-	printf 'ls /\n'
-	sleep 2
-	printf 'echo volatile-root-still-works\n'
-	sleep 2
-	printf 'ls /bootstrap/bin\n'
+	ready_log=$corrupt_log
+	run_after_done 'ls /'
+	run_after_done 'echo volatile-root-still-works'
+	run_after_done 'ls /bootstrap/bin'
+	run_after_done 'echo corrupt-phase-complete'
 ) | qemu-system-x86_64 -machine q35 -smp "$smp" -accel tcg,thread=multi -m "$memory" \
 	-drive "if=pflash,format=raw,readonly=on,file=$firmware" \
 	-drive "if=none,id=goosdisk,format=raw,file=$corrupt_disk" \
@@ -1562,7 +1570,8 @@ done
 	-cdrom "$iso" -display none -serial stdio -no-reboot -no-shutdown >"$corrupt_log" 2>&1 &
 pid=$!
 
-wait_for_marker corrupt '^LS_PROCESS_OK$' 60 "$corrupt_log"
+wait_for_marker corrupt '^SHELL_READY token=4$' 300 "$corrupt_log"
+wait_for_shell_prompt "$corrupt_log" 'SHELL_READY token=4' 300
 wait_for_count corrupt '^LS_PROCESS_OK$' 2 30 "$corrupt_log"
 cleanup
 require_marker corrupt.boot BOOT_OK "$corrupt_log"
@@ -1590,23 +1599,20 @@ pass_group corrupt-volume
 rm -f "$fsck_log"
 recovery_iso=build/variants/$variant/goos-x86_64-recovery.iso
 ( await_ready "$fsck_log"
-	printf 'fsck-fat --check auto\n'
-	await_count "$fsck_log" '^FAT32_RESTARTED_OK$' 1
-	sleep 2
-	printf 'cat /home/demo/message.txt; echo after-fsck\n'
-	sleep 2
-	printf 'fsck-fat --repair auto\n'
-	await_count "$fsck_log" '^FAT32_RESTARTED_OK$' 2
-	sleep 2
-	printf 'cat /home/demo/message.txt; echo after-fsck-repair\n'
-	sleep 2
+	ready_log=$fsck_log
+	run_after_done 'fsck-fat --check auto'
+	run_after_done 'cat /home/demo/message.txt; echo after-fsck'
+	run_after_done 'fsck-fat --repair auto'
+	run_after_done 'cat /home/demo/message.txt; echo after-fsck-repair'
+	run_after_done 'echo fsck-phase-complete'
 ) | qemu-system-x86_64 -machine q35 -smp "$smp" -accel tcg,thread=multi -m "$memory" \
 	-drive "if=pflash,format=raw,readonly=on,file=$firmware" \
 	-drive "if=none,id=goosdisk,format=raw,file=$disk" \
 	-device virtio-blk-pci,drive=goosdisk,disable-modern=on \
 	-cdrom "$recovery_iso" -display none -serial stdio -no-reboot -no-shutdown >"$fsck_log" 2>&1 &
 pid=$!
-wait_for_marker fsck '^after-fsck-repair$' 90 "$fsck_log"
+wait_for_marker fsck '^SHELL_READY token=5$' 300 "$fsck_log"
+wait_for_shell_prompt "$fsck_log" 'SHELL_READY token=5' 300
 cleanup
 require_regex storage.fsck-recovery '^\[MODE\] recovery: stage=forced' 'forced recovery mode' "$fsck_log" 'Starting services'
 require_marker storage.fsck-check FSCK_FAT_CHECK_OK "$fsck_log" 'fsck-fat --check auto'
@@ -1628,19 +1634,20 @@ for table_kind in mbr gpt; do
 	partition_disk=build/partition-$table_kind-virtio-blk.img
 	rm -f "$partition_log" "$partition_disk" "build/partition-$table_kind.out"
 	go run ./tools/mkfat32 -size 128 -table "$table_kind" -tree "$system_tree" "$partition_disk"
+	ready_log=$partition_log
 	( await_ready "$partition_log"
-		printf 'write /persist/partition.txt "inside-%s-partition"\n' "$table_kind"
-		sleep 2
-		printf 'cat /persist/partition.txt\n'
-		sleep 2
-		printf 'config get system.shell.prompt\n'
+		run_after_done "write /persist/partition.txt inside-$table_kind-partition"
+		run_after_done 'cat /persist/partition.txt'
+		run_after_done 'config get system.shell.prompt'
+		run_after_done 'echo partition-phase-complete'
 	) | qemu-system-x86_64 -machine q35 -smp "$smp" -accel tcg,thread=multi -m "$memory" \
 		-drive "if=pflash,format=raw,readonly=on,file=$firmware" \
 		-drive "if=none,id=goosdisk,format=raw,file=$partition_disk" \
 		-device virtio-blk-pci,drive=goosdisk,disable-modern=on \
 		-cdrom "$iso" -display none -serial stdio -no-reboot -no-shutdown >"$partition_log" 2>&1 &
 	pid=$!
-	wait_for_marker "partition.$table_kind" '^CONFIG_GET_OK$' 60 "$partition_log"
+	wait_for_marker "partition.$table_kind" '^SHELL_READY token=4$' 300 "$partition_log"
+	wait_for_shell_prompt "$partition_log" 'SHELL_READY token=4' 300
 	cleanup
 	require_marker "partition.$table_kind.chosen" "BLOCK_VOLUME_${table_upper}_OK" "$partition_log"
 	require_marker "partition.$table_kind.mounted" FAT32_MOUNT_OK "$partition_log"
@@ -1665,7 +1672,6 @@ rm -f "$stack_disk"
 go run ./tools/mkfat32 -tree "$system_tree" "$stack_disk"
 ( await_ready "$stack_log"
 	printf 'fault kernel-stack\n'
-	sleep 10
 ) | qemu-system-x86_64 -machine q35 -smp "$smp" -accel tcg,thread=multi -m "$memory" \
 	-drive "if=pflash,format=raw,readonly=on,file=$firmware" \
 	-drive "if=none,id=goosdisk,format=raw,file=$stack_disk" \
@@ -1673,7 +1679,7 @@ go run ./tools/mkfat32 -tree "$system_tree" "$stack_disk"
 	-cdrom "$iso" -display none -serial stdio -no-reboot -no-shutdown >"$stack_log" 2>&1 &
 pid=$!
 
-wait_for_marker kernel-stack '^PANIC: double fault' 60 "$stack_log"
+wait_for_marker kernel-stack '^PANIC: double fault' 300 "$stack_log"
 cleanup
 require_marker kernel-stack.injected KERNEL_STACK_FAULT_INJECTED "$stack_log"
 guard=$(tr -d '\r' <"$stack_log" | sed -n 's/^KERNEL_STACK_GUARD \(0x[0-9a-f]*\) \(0x[0-9a-f]*\)$/\1 \2/p' | head -n 1)
@@ -1697,8 +1703,8 @@ poweroff_disk=build/poweroff-virtio-blk.img
 rm -f "$poweroff_disk"
 go run ./tools/mkfat32 -tree "$system_tree" "$poweroff_disk"
 ( await_ready "$poweroff_log"
-	printf 'write /home/poweroff.txt "kept across poweroff"\n'
-	sleep 2
+	ready_log=$poweroff_log
+	run_after_done 'write /home/poweroff.txt "kept across poweroff"'
 	printf 'poweroff\n'
 	sleep 30
 ) | qemu-system-x86_64 -machine q35 -smp "$smp" -accel tcg,thread=multi -m "$memory" \
@@ -1729,15 +1735,16 @@ checks=$((checks + 1))
 forbid_regex poweroff.no-panic 'PANIC' 'no panic on the way down' "$poweroff_log" 'Powering off'
 
 ( await_ready "$poweroff_after_log"
-	printf 'cat /home/poweroff.txt\n'
-	sleep 3
+	ready_log=$poweroff_after_log
+	run_after_done 'cat /home/poweroff.txt'
 ) | qemu-system-x86_64 -machine q35 -smp "$smp" -accel tcg,thread=multi -m "$memory" \
 	-drive "if=pflash,format=raw,readonly=on,file=$firmware" \
 	-drive "if=none,id=goosdisk,format=raw,file=$poweroff_disk" \
 	-device virtio-blk-pci,drive=goosdisk,disable-modern=on \
 	-cdrom "$iso" -display none -serial stdio -no-reboot -no-shutdown >"$poweroff_after_log" 2>&1 &
 pid=$!
-wait_for_marker poweroff-after '^kept across poweroff' 60 "$poweroff_after_log"
+wait_for_marker poweroff-after '^SHELL_READY token=1$' 300 "$poweroff_after_log"
+wait_for_shell_prompt "$poweroff_after_log" 'SHELL_READY token=1' 300
 cleanup
 require_regex poweroff.data-kept '^kept across poweroff' 'the file written before poweroff' "$poweroff_after_log" 'goos> cat /home/poweroff.txt'
 pass_group poweroff

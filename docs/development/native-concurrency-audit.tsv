@@ -992,3 +992,6 @@ CA-1225	goos/userspace/bin/identityprobe	manifest	process	immutable	none
 CA-1226	goos/userspace/cmd/init	identityLookup	process	owned	none
 CA-0177	goos/userspace/cmd/init	remoteAdmissionTokens	process	owned	none
 CA-0178	goos/userspace/cmd/remoted-worker	authenticatedToken	process	owned	none
+CA-1227	goos/userspace/bin/chmod	manifest	process	immutable	none
+CA-1228	goos/userspace/bin/chown	manifest	process	immutable	none
+CA-1229	goos/userspace/bin/chgrp	manifest	process	immutable	none

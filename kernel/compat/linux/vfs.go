@@ -236,9 +236,7 @@ func ClassifyVFSReply(message *ipc.Message, correlation uint64, operation vfs.Op
 		return vfs.Reply{}, VFSReplyMalformed
 	}
 	if operation == vfs.OperationOpen && reply.Status == vfs.StatusOK &&
-		(reply.Kind != ramfs.KindFile && reply.Kind != ramfs.KindDirectory ||
-			reply.Kind == ramfs.KindFile && reply.Handle == 0 ||
-			reply.Kind == ramfs.KindDirectory && reply.Handle != 0) {
+		((reply.Kind != ramfs.KindFile && reply.Kind != ramfs.KindDirectory) || reply.Handle == 0) {
 		return vfs.Reply{}, VFSReplyMalformed
 	}
 	return reply, VFSReplyAccepted

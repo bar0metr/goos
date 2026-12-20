@@ -35,15 +35,16 @@ const (
 	// symlink and link operations (ADR 0223); version 14 adds the entry
 	// rename and replace that name their source, and the clean unmount
 	// (ADR 0226); version 15 adds the resolved creation context (mode, UID,
-	// GID) to create, mkdir, and symlink requests (ADR 0234).
-	Version = uint16(15)
+	// GID) to create, mkdir, and symlink requests (ADR 0234); version 16 adds
+	// an explicit mask and values for Unix metadata mutation (M6).
+	Version = uint16(16)
 	// RequestDeadline bounds one exchange. A filesystem service that stalls
 	// surfaces as an I/O error on its mounts rather than a hung namespace. It
 	// is above the block protocol's own deadline, so a slow device is reported
 	// by the service before the VFS gives up on the service.
 	RequestDeadline = 6 * clock.TicksPerSecond
 
-	requestHeader = 50
+	requestHeader = 96
 	// replyHeader holds the fixed fields and, from byte unixOffset, the Unix
 	// metadata record.
 	replyHeader = unixOffset + ramfs.UnixRecordSize
@@ -94,9 +95,7 @@ const (
 	// OperationReplace gives Node the name of the existing file Name in
 	// Parent and removes that file.
 	OperationReplace
-	// OperationSetMetadata changes Node's modification time, read-only
-	// attribute, or both. Parent carries the metadata flags; Offset and Size
-	// are the new time's seconds and nanoseconds.
+	// OperationSetMetadata changes the fields in Request.Metadata atomically.
 	OperationSetMetadata
 	// OperationReadDirBatch lists Parent from the cursor in Size. The service
 	// writes up to Offset bytes of records to the name page; the reply's Value
@@ -125,45 +124,14 @@ const (
 	OperationUnmount
 )
 
-// The flags of OperationSetMetadata, in the request's Parent field.
-const (
-	metadataModified = 1 << iota
-	metadataReadOnly
-	metadataWritable
-)
-
 // MetadataRequest builds the request that applies change to id.
 func MetadataRequest(id ramfs.NodeID, change ramfs.MetadataChange) Request {
-	request := Request{Operation: OperationSetMetadata, Node: id}
-	flags := uint64(0)
-	if change.SetModified {
-		flags |= metadataModified
-		request.Offset, request.Size = uint64(change.Modified.Seconds), change.Modified.Nanoseconds
-	}
-	if change.SetReadOnly && change.ReadOnly {
-		flags |= metadataReadOnly
-	} else if change.SetReadOnly {
-		flags |= metadataWritable
-	}
-	request.Parent = ramfs.NodeID(flags)
-	return request
+	return Request{Operation: OperationSetMetadata, Node: id, Metadata: change}
 }
 
 // MetadataChangeOf decodes what an OperationSetMetadata request changes.
 func MetadataChangeOf(request Request) (ramfs.MetadataChange, bool) {
-	var change ramfs.MetadataChange
-	flags := uint64(request.Parent)
-	if flags&^(metadataModified|metadataReadOnly|metadataWritable) != 0 || flags&metadataReadOnly != 0 && flags&metadataWritable != 0 {
-		return change, false
-	}
-	if flags&metadataModified != 0 {
-		change.SetModified = true
-		change.Modified = ramfs.Timestamp{Seconds: int64(request.Offset), Nanoseconds: request.Size, Available: true}
-	}
-	if flags&(metadataReadOnly|metadataWritable) != 0 {
-		change.SetReadOnly, change.ReadOnly = true, flags&metadataReadOnly != 0
-	}
-	return change, change.Valid()
+	return request.Metadata, request.Operation == OperationSetMetadata && request.Metadata.Valid()
 }
 
 // Request is one backend call. Node, Parent, Offset, Size, Slot and Name are
@@ -187,7 +155,9 @@ type Request struct {
 	Slot uint32
 	// Create is the resolved creation context of a create, mkdir, or symlink.
 	Create ramfs.CreateContext
-	Name   []byte
+	// Metadata is nonzero only for OperationSetMetadata.
+	Metadata ramfs.MetadataChange
+	Name     []byte
 }
 
 // Reply answers the request with the same correlation.
@@ -273,7 +243,9 @@ func validName(name []byte) bool {
 func EncodeRequest(request Request, correlation uint64, message *ipc.Message, cache []byte) bool {
 	if message == nil || correlation == 0 || !validOperation(request.Operation) || len(request.Name) > ramfs.MaxName ||
 		!validName(request.Name) || !validTransfer(request) || !request.Create.Valid() ||
-		request.Create != (ramfs.CreateContext{}) && request.Operation != OperationCreate && request.Operation != OperationMkdir && request.Operation != OperationSymlink {
+		request.Create != (ramfs.CreateContext{}) && request.Operation != OperationCreate && request.Operation != OperationMkdir && request.Operation != OperationSymlink ||
+		request.Metadata != (ramfs.MetadataChange{}) && request.Operation != OperationSetMetadata ||
+		request.Operation == OperationSetMetadata && !request.Metadata.Valid() {
 		return false
 	}
 	inline := len(request.Name) <= maxRequestName
@@ -294,6 +266,7 @@ func EncodeRequest(request Request, correlation uint64, message *ipc.Message, ca
 	binary.LittleEndian.PutUint16(payload[40:], request.Create.Mode)
 	binary.LittleEndian.PutUint32(payload[42:], request.Create.UID)
 	binary.LittleEndian.PutUint32(payload[46:], request.Create.GID)
+	encodeMetadata(payload[50:96], request.Metadata)
 	if inline {
 		message.PayloadSize += uint16(copy(payload[requestHeader:], request.Name))
 	} else {
@@ -313,7 +286,7 @@ func DecodeRequest(message *ipc.Message, cache []byte, name *[ramfs.MaxName]byte
 	payload := message.Payload[:]
 	nameSize := int(binary.LittleEndian.Uint16(payload[1:]))
 	cached := payload[3] == flagNameInCache
-	if payload[3]&^flagNameInCache != 0 || !zero(payload[36:40]) || nameSize > ramfs.MaxName {
+	if payload[3]&^flagNameInCache != 0 || !zero(payload[36:40]) || payload[86]&^byte(7) != 0 || !zero(payload[87:96]) || nameSize > ramfs.MaxName {
 		return Request{}, false
 	}
 	request := Request{
@@ -329,6 +302,7 @@ func DecodeRequest(message *ipc.Message, cache []byte, name *[ramfs.MaxName]byte
 			GID:  binary.LittleEndian.Uint32(payload[46:]),
 		},
 	}
+	request.Metadata = decodeMetadata(payload[50:96])
 	switch {
 	case cached:
 		if int(message.PayloadSize) != requestHeader || nameSize <= maxRequestName {
@@ -345,10 +319,43 @@ func DecodeRequest(message *ipc.Message, cache []byte, name *[ramfs.MaxName]byte
 		request.Name = payload[requestHeader : requestHeader+nameSize]
 	}
 	if !validOperation(request.Operation) || !validName(request.Name) || !validTransfer(request) || !request.Create.Valid() ||
-		request.Create != (ramfs.CreateContext{}) && request.Operation != OperationCreate && request.Operation != OperationMkdir && request.Operation != OperationSymlink {
+		request.Create != (ramfs.CreateContext{}) && request.Operation != OperationCreate && request.Operation != OperationMkdir && request.Operation != OperationSymlink ||
+		request.Metadata != (ramfs.MetadataChange{}) && request.Operation != OperationSetMetadata ||
+		request.Operation == OperationSetMetadata && !request.Metadata.Valid() {
 		return Request{}, false
 	}
 	return request, true
+}
+
+func encodeMetadata(target []byte, change ramfs.MetadataChange) {
+	binary.LittleEndian.PutUint16(target[0:], uint16(change.Mask))
+	binary.LittleEndian.PutUint16(target[2:], change.Mode)
+	binary.LittleEndian.PutUint32(target[4:], change.UID)
+	binary.LittleEndian.PutUint32(target[8:], change.GID)
+	binary.LittleEndian.PutUint64(target[12:], uint64(change.Accessed.Seconds))
+	binary.LittleEndian.PutUint32(target[20:], change.Accessed.Nanoseconds)
+	binary.LittleEndian.PutUint64(target[24:], uint64(change.Modified.Seconds))
+	binary.LittleEndian.PutUint32(target[32:], change.Modified.Nanoseconds)
+	if change.Accessed.Available {
+		target[36] |= 1
+	}
+	if change.Modified.Available {
+		target[36] |= 2
+	}
+	if change.ReadOnly {
+		target[36] |= 4
+	}
+}
+
+func decodeMetadata(source []byte) ramfs.MetadataChange {
+	flags := source[36]
+	return ramfs.MetadataChange{
+		Mask: ramfs.MetadataMask(binary.LittleEndian.Uint16(source[0:])),
+		Mode: binary.LittleEndian.Uint16(source[2:]), UID: binary.LittleEndian.Uint32(source[4:]), GID: binary.LittleEndian.Uint32(source[8:]),
+		Accessed: ramfs.Timestamp{Seconds: int64(binary.LittleEndian.Uint64(source[12:])), Nanoseconds: binary.LittleEndian.Uint32(source[20:]), Available: flags&1 != 0},
+		Modified: ramfs.Timestamp{Seconds: int64(binary.LittleEndian.Uint64(source[24:])), Nanoseconds: binary.LittleEndian.Uint32(source[32:]), Available: flags&2 != 0},
+		ReadOnly: flags&4 != 0,
+	}
 }
 
 // EncodeReply encodes reply into message, a long name through the name page
