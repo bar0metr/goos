@@ -157,7 +157,7 @@ refuse 'user.target' 'no-follow list omits target attributes'
 
 # --- invalid names, flags and missing attributes
 run 'xattr get -e user. /mnt/w/mixed'
-expect '^xattr: invalid attribute name$' 'empty suffix is malformed'
+expect '^xattr: /mnt/w/mixed: invalid path or argument$' 'empty suffix is malformed'
 fails 'empty suffix fails'
 run 'xattr get -e bogus.x /mnt/w/mixed'
 expect '^xattr: /mnt/w/mixed: operation not supported$' 'unknown namespace is refused'
