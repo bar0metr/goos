@@ -1350,6 +1350,77 @@ func (namespace *Namespace) SetMetadataOpen(owner Owner, handle Handle, change r
 	return namespace.setMetadata(entry.mount, entry.node, entry.protected, change)
 }
 
+// SetMetadataAt applies change to a name resolved from the live directory
+// open as handle. The directory's current location, not its first path,
+// anchors traversal, so an independent rename cannot redirect the request to
+// another object at the old name. Parent components are not accepted: the
+// caller keeps the pathname form for those. A final symlink is changed only
+// with noFollow; followed links and descendants are refused rather than
+// resolved through the old name.
+func (namespace *Namespace) SetMetadataAt(owner Owner, handle Handle, path []byte, change ramfs.MetadataChange, noFollow bool) Status {
+	if !change.Valid() || len(path) == 0 || path[0] == '/' {
+		return StatusInvalidArgument
+	}
+	entry, status := namespace.file(owner, handle, 0)
+	if status != StatusOK {
+		return status
+	}
+	mounted := &namespace.mounts[entry.mount]
+	backend := mounted.backend
+	stat, backendStatus := backend.Stat(entry.node)
+	if backendStatus != ramfs.StatusOK {
+		return mapStatus(backendStatus)
+	}
+	if stat.Kind != ramfs.KindDirectory {
+		return StatusNotDirectory
+	}
+	node, protected := entry.node, entry.protected
+	for offset := 0; offset < len(path); {
+		for offset < len(path) && path[offset] == '/' {
+			offset++
+		}
+		if offset == len(path) {
+			break
+		}
+		start := offset
+		for offset < len(path) && path[offset] != '/' {
+			offset++
+		}
+		component := path[start:offset]
+		if string(component) == "." {
+			continue
+		}
+		if string(component) == ".." {
+			return StatusInvalidArgument
+		}
+		name, valid := ramfs.MakeName(component)
+		if !valid {
+			return StatusInvalidArgument
+		}
+		child, backendStatus := backend.OpenName(node, name)
+		if backendStatus != ramfs.StatusOK {
+			return mapStatus(backendStatus)
+		}
+		childStat, backendStatus := backend.Stat(child)
+		if backendStatus != ramfs.StatusOK {
+			return mapStatus(backendStatus)
+		}
+		if childStat.Kind == ramfs.KindSymlink && (offset < len(path) || !noFollow) {
+			return StatusLoop
+		}
+		node = child
+		protected = protected || namespace.guards(mounted, node)
+	}
+	scopes, status := namespace.nodeScopes(backend, node)
+	if status != StatusOK || !namespace.permits(owner, scopes, Write) {
+		return StatusPermissionDenied
+	}
+	if change.Mask&(ramfs.MetadataUID|ramfs.MetadataGID) != 0 && !namespace.authority(owner).MetadataAdmin {
+		return StatusPermissionDenied
+	}
+	return namespace.setMetadata(entry.mount, node, protected, change)
+}
+
 func (namespace *Namespace) setMetadata(mountIndex uint8, node ramfs.NodeID, protected bool, change ramfs.MetadataChange) Status {
 	if protected || namespace.executablePinned(mountIndex, node) {
 		return StatusPermissionDenied

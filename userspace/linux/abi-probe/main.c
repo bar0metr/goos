@@ -1194,6 +1194,59 @@ static int ext4_rw_test(const char *base)
 	return report("ext4 rw", ok);
 }
 
+/* dirfd_rename holds a directory descriptor while a separate native process
+ * moves the directory and puts a replacement at its old path. Once the
+ * renamed directory contains the sentinel written by that other process,
+ * relative metadata calls through the original dirfd must change its child. */
+static int dirfd_rename(const char *original, const char *renamed)
+{
+	static const struct timespec exact[2] = {{1000, 123456789}, {2000, 987654321}};
+	char sentinel[400], originalChild[400], renamedChild[400];
+	struct timespec pause = {0, 10000000};
+	struct stat after;
+	int dirfd, i;
+
+	if (snprintf(sentinel, sizeof sentinel, "%s/go", renamed) >= (int)sizeof sentinel ||
+	    snprintf(originalChild, sizeof originalChild, "%s/child", original) >= (int)sizeof originalChild ||
+	    snprintf(renamedChild, sizeof renamedChild, "%s/child", renamed) >= (int)sizeof renamedChild)
+		return 1;
+	dirfd = open(original, O_RDONLY | O_DIRECTORY);
+	if (dirfd < 0) {
+		printf("dirfd rename open: errno=%d\n", errno);
+		return 1;
+	}
+	puts("dirfd ready");
+	fflush(stdout);
+	for (i = 0; i < 3000; i++) {
+		if (access(sentinel, F_OK) == 0)
+			break;
+		nanosleep(&pause, NULL);
+	}
+	if (i == 3000) {
+		puts("dirfd rename: sentinel timeout");
+		return 1;
+	}
+	if (syscall(SYS_fchmodat, dirfd, "child", 0640, 0) != 0 ||
+	    syscall(SYS_utimensat, dirfd, "child", exact, 0) != 0) {
+		printf("dirfd rename metadata: errno=%d\n", errno);
+		return 1;
+	}
+	if (probe_stat(renamedChild, &after) != 0 || after.st_mode != (S_IFREG | 0640) ||
+	    after.st_atim.tv_sec != 1000 || after.st_atim.tv_nsec != 123456789 ||
+	    after.st_mtim.tv_sec != 2000 || after.st_mtim.tv_nsec != 987654321) {
+		puts("dirfd rename: original child not changed");
+		return 1;
+	}
+	if (probe_stat(originalChild, &after) != 0 || after.st_mode != (S_IFREG | 0666) ||
+	    after.st_mtim.tv_sec == 2000) {
+		puts("dirfd rename: replacement child changed");
+		return 1;
+	}
+	close(dirfd);
+	puts("dirfd independent ok");
+	return 0;
+}
+
 /* metadata_test exercises Unix metadata mutation on a writable ext4 directory
  * as a Linux program: exact mode bits, distinct nanosecond timestamps, omit
  * and now intents, invalid values, live descriptors across rename, and the
@@ -5522,6 +5575,8 @@ int main(int argc, char **argv)
 			return late_allocate();
 		if (!strcmp(argv[1], "dir-cleanup") && argc >= 3)
 			return dir_cleanup(argv[2]);
+		if (!strcmp(argv[1], "dirfd-rename") && argc >= 4)
+			return dirfd_rename(argv[2], argv[3]);
 		if (!strcmp(argv[1], "session-timeout"))
 			return session_timeout();
 		if (!strcmp(argv[1], "open-timeout-existing"))

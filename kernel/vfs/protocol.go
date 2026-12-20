@@ -27,8 +27,10 @@ const (
 	// (ADR 0223); version 16 makes open/create/truncate intent one serialized
 	// VFS operation; version 17 adds the requested creation mode to open,
 	// create, and mkdir requests (ADR 0234). Version 18 carries an explicit
-	// mask-based Unix metadata change record (M6).
-	ProtocolVersion = uint16(18)
+	// mask-based Unix metadata change record; version 19 gives a nonempty
+	// metadata Path with a nonzero Handle relative meaning under that open
+	// directory (ADR 0235).
+	ProtocolVersion = uint16(19)
 	protocolHeader  = 42
 	// MaxProtocolData is the most write data one inline request carries.
 	MaxProtocolData = ipc.MaxPayload - protocolHeader
@@ -98,7 +100,8 @@ const (
 	// file Target named in the same step, or renames it when there was none.
 	OperationReplace
 	// OperationSetMetadata applies the fixed metadata record in Data to Path,
-	// or to the open file Handle when Path is empty.
+	// to the open file Handle when Path is empty, or to relative Path below
+	// the open directory Handle when both are present.
 	OperationSetMetadata
 	// OperationSync makes the open file Handle durable, or, with no handle,
 	// the file or directory Path. Only the filesystem that holds the object
@@ -144,8 +147,9 @@ func (operation Operation) listsNames() bool {
 
 const metadataChangeSize = 40
 
-// MetadataRequest builds the request that applies change to path, or to the
-// open file handle when path is empty.
+// MetadataRequest applies change to path, to the open file handle when path
+// is empty, or to a relative name below the open directory handle when both
+// are present.
 func MetadataRequest(path []byte, handle Handle, change ramfs.MetadataChange) Request {
 	record := make([]byte, metadataChangeSize)
 	binary.LittleEndian.PutUint16(record[0:], uint16(change.Mask))

@@ -253,3 +253,48 @@ func TestDirectoryHandleWorksOnRemoteFAT32(t *testing.T) {
 		t.Fatalf("close FAT32 directory handle: %v", reply.Status)
 	}
 }
+
+// A directory handled opened before a native rename resolves relative
+// metadata from the live directory node. The replacement at the old path is
+// a different inode and keeps its metadata.
+func TestRelativeMetadataUsesLiveDirectoryHandleAfterNativeRename(t *testing.T) {
+	service := startedService(t, installedDevice(t))
+	attachWritableExt4(t, service, 1, "/mnt/w")
+	dispatchOK(t, service, vfs.Request{Operation: vfs.OperationMkdir, Path: []byte("/mnt/w/original")})
+	writePersistent(t, service, "/mnt/w/original/child", "original")
+	opened := service.Dispatch(testSession, vfs.Request{Operation: vfs.OperationOpen, Path: []byte("/mnt/w/original"),
+		Rights: vfs.Read, OpenFlags: vfs.OpenDirectory | vfs.OpenDirectoryHandle})
+	if opened.Status != vfs.StatusOK || opened.Handle == 0 || opened.Kind != ramfs.KindDirectory {
+		t.Fatalf("open live directory: %+v", opened)
+	}
+	dispatchOK(t, service, vfs.Request{Operation: vfs.OperationRename,
+		Path: []byte("/mnt/w/original"), Target: []byte("/mnt/w/renamed")})
+	dispatchOK(t, service, vfs.Request{Operation: vfs.OperationMkdir, Path: []byte("/mnt/w/original")})
+	writePersistent(t, service, "/mnt/w/original/child", "replacement")
+	access, modified := metadataStamp(1000, 123456789), metadataStamp(2000, 987654321)
+	change := ramfs.MetadataChange{Mask: ramfs.MetadataMode | ramfs.MetadataAccessed | ramfs.MetadataModified,
+		Mode: 0o640, Accessed: access, Modified: modified}
+	if reply := service.Dispatch(testSession, vfs.MetadataRequest([]byte("child"), opened.Handle, change)); reply.Status != vfs.StatusOK {
+		t.Fatalf("relative metadata through live directory: %v", reply.Status)
+	}
+	original := statPath(service, testSession, "/mnt/w/renamed/child", 0)
+	if original.Status != vfs.StatusOK || original.Unix.Mode != ramfs.ModeRegular|0o640 ||
+		original.Unix.Accessed != access || original.Modified != modified {
+		t.Fatalf("original child metadata: %+v", original)
+	}
+	replacement := statPath(service, testSession, "/mnt/w/original/child", 0)
+	if replacement.Status != vfs.StatusOK || replacement.Unix.Mode != ramfs.ModeRegular|0o644 ||
+		replacement.Unix.Accessed == access || replacement.Modified == modified {
+		t.Fatalf("replacement child changed: %+v", replacement)
+	}
+	owned := ramfs.MetadataChange{Mask: ramfs.MetadataUID, UID: 4000000000}
+	if reply := service.Dispatch(testSession, vfs.MetadataRequest([]byte("child"), opened.Handle, owned)); reply.Status != vfs.StatusPermissionDenied {
+		t.Fatalf("relative ownership without metadata-admin: %v", reply.Status)
+	}
+	if got := statPath(service, testSession, "/mnt/w/renamed/child", 0); got.Unix.UID != original.Unix.UID {
+		t.Fatalf("denied relative ownership changed uid: %+v", got.Unix)
+	}
+	if reply := service.Dispatch(testSession, vfs.Request{Operation: vfs.OperationClose, Handle: opened.Handle}); reply.Status != vfs.StatusOK {
+		t.Fatalf("close directory handle: %v", reply.Status)
+	}
+}

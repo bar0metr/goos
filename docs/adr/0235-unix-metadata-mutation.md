@@ -33,7 +33,7 @@ bits, mode outside 007777, unavailable or out-of-range timestamps, nonzero
 unselected fields, and the contradictory mode plus native read-only
 combination. Callers validate the whole request before any mutation.
 
-The client `GVF1` version 18 carries a fixed 40-byte metadata record in the
+The client `GVF1` version 19 carries a fixed 40-byte metadata record in the
 request data area. The backend `GFSPRT01` version 16 carries a fixed metadata
 record in its header. Both codecs validate flags, reserved bytes, timestamp
 availability, and canonical values; previous protocol versions fail decoding.
@@ -111,17 +111,32 @@ rename and replacement. Linux open requests `vfs.OpenDirectoryHandle`; VFS
 returns a handle for an existing directory, retained by the bounded
 32-record directory-description table. `fchmod`, `fchown`, descriptor
 `utimensat`, and `fstat` use that handle. Relative `fchmodat`, `fchownat`,
-and `utimensat` calls start from the descriptor's recorded canonical path.
-A successful Linux rename rebases that path, and every retained descendant
-path, so the calls keep addressing children of the original directory after
-a replacement takes its old name. Normal close, `dup2`, and close-on-exec
-release the VFS directory handle.
+and `utimensat` calls send the relative name with that live directory handle
+on `OperationSetMetadata`. The VFS walks names from the directory node, not
+from the path recorded at open, so a rename by another process family or a
+native `mv` cannot redirect the call to a replacement at the original path.
+GVF1 version 19 defines this path-plus-handle form. The VFS checks write scope
+on the reached child and protection inherited from the opened directory;
+ownership still requires `MetadataAdmin`. Parent components and trailing
+slashes keep the pathname form anchored at the recorded canonical path.
+Live traversal refuses a followed symbolic link with `StatusLoop`; it does
+not resolve links through the stale pathname. Normal close, `dup2`, and
+close-on-exec release the VFS directory handle.
 
 Directory installation can fail after VFS has already returned a live
 handle, when the bounded directory table or descriptor table is full. The
 open handler then advances the existing continuation to `OpenStageCleanup`
 and sends `OperationClose` for that handle before reporting the errno. A
 failed open retains no VFS handle, so later opens and unmounts proceed.
+
+Two behavioral regressions exercise these paths on a real ext4 volume. The
+`dirfd-rename` probe holds a directory descriptor while a separate native
+`mv` moves the directory and creates a replacement with a same-named child;
+descriptor-relative mode and nanosecond time mutations change only the
+original child. The `dir-cleanup` probe repeats exhausted directory opens,
+reopens the directory and file, and leaves the volume cleanly unmountable.
+The metadata VM gate also checks the extracted volume with independent
+`debugfs` and `e2fsck -fn`.
 
 Linux maps a missing metadata-admin right on an ownership request to EPERM.
 Mode and timestamp refusals retain mutation errno mapping: a read-only or

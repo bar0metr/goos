@@ -1506,9 +1506,6 @@ func (handler *linuxCallHandler) rename(request linuxcompat.Request, fromDirfd i
 			return linuxErrno(errno)
 		}
 		handler.vfsFinish()
-		if reply.Status == vfs.StatusOK && operation == vfs.OperationRename {
-			linuxcompat.RebaseDirectories(state.FamilyID, source, target)
-		}
 		// The VFS moves a name within one filesystem only: StatusCrossDevice
 		// is EXDEV.
 		return linuxErrno(linuxcompat.MutationErrno(reply.Status))

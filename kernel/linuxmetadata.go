@@ -18,6 +18,27 @@ import (
 	"goos/kernel/vfs"
 )
 
+const noteRelativeMetadata = 1 << 4
+
+// liveMetadataPath reports whether raw can stay relative to a live directory
+// handle. Parent components and trailing slashes keep the pathname form.
+func liveMetadataPath(raw []byte) bool {
+	if len(raw) == 0 || raw[0] == '/' || raw[len(raw)-1] == '/' {
+		return false
+	}
+	for start := 0; start < len(raw); {
+		end := start
+		for end < len(raw) && raw[end] != '/' {
+			end++
+		}
+		if end-start == 2 && raw[start] == '.' && raw[start+1] == '.' {
+			return false
+		}
+		start = end + 1
+	}
+	return true
+}
+
 // metadataChange decodes what the call asks to change. A change with nothing
 // left in it, an access time alone or two omitted times, still checks that
 // the file exists.
@@ -144,31 +165,51 @@ func (handler *linuxCallHandler) changeMetadata(request linuxcompat.Request, dir
 				}
 			} else {
 				path, trailing, errno := handler.resolvePath(state, dirfd, pathAddress, &local.linuxResolved)
-				device := linuxcompat.DeviceNone
-				if errno == 0 {
-					device, errno = linuxcompat.LookupDevice(path)
+				live := false
+				if errno == 0 && dirfd != linuxabi.AtFDCWD && !trailing {
+					if description, open := state.FDs.Lookup(int(dirfd)); open && description.Kind == linuxcompat.FDVFSDirectory {
+						if object, found := linuxcompat.DirectoryObject(state.FamilyID, description.Object); found && object != 0 {
+							raw, copyErrno := handler.copyPath(pathAddress)
+							if copyErrno == 0 && liveMetadataPath(raw) {
+								note := uint64(noteRelativeMetadata) | object<<8
+								if metadataNoFollow(request) {
+									note |= noteNoFollow
+								}
+								if errno := handler.vfsBegin(request, raw, nil, note); errno != 0 {
+									return linuxErrno(errno)
+								}
+								live = true
+							}
+						}
+					}
 				}
-				if errno != 0 {
-					return linuxErrno(errno)
-				}
-				if device != linuxcompat.DeviceNone {
-					// Device nodes have no stored Unix metadata to mutate.
-					return linuxErrno(linuxabi.EOPNOTSUPP)
-				}
-				// no-follow metadata calls change a link the path ends
-				// in, not its target (ADR 0223). A trailing slash asks for the
-				// directory behind the link.
-				note := uint64(0)
-				if trailing {
-					note = noteTrailing
-				} else if metadataNoFollow(request) {
-					note = noteNoFollow
-				}
-				if errno == 0 {
-					errno = handler.vfsBegin(request, path, nil, note)
-				}
-				if errno != 0 {
-					return linuxErrno(errno)
+				if !live {
+					device := linuxcompat.DeviceNone
+					if errno == 0 {
+						device, errno = linuxcompat.LookupDevice(path)
+					}
+					if errno != 0 {
+						return linuxErrno(errno)
+					}
+					if device != linuxcompat.DeviceNone {
+						// Device nodes have no stored Unix metadata to mutate.
+						return linuxErrno(linuxabi.EOPNOTSUPP)
+					}
+					// no-follow metadata calls change a link the path ends
+					// in, not its target (ADR 0223). A trailing slash asks for the
+					// directory behind the link.
+					note := uint64(0)
+					if trailing {
+						note = noteTrailing
+					} else if metadataNoFollow(request) {
+						note = noteNoFollow
+					}
+					if errno == 0 {
+						errno = handler.vfsBegin(request, path, nil, note)
+					}
+					if errno != 0 {
+						return linuxErrno(errno)
+					}
 				}
 			}
 		}
@@ -178,13 +219,16 @@ func (handler *linuxCallHandler) changeMetadata(request linuxcompat.Request, dir
 		return linuxErrno(linuxabi.EIO)
 	}
 	handle := vfs.Handle(0)
-	if len(path) == 0 {
+	liveRelative := pending.Note&noteRelativeMetadata != 0
+	if liveRelative {
+		handle = vfs.Handle(pending.Note >> 8)
+	} else if len(path) == 0 {
 		handle = vfs.Handle(pending.Note)
 	}
 	// A trailing slash demands a directory even though the canonical VFS
 	// path has no slash. Check it before mutation so a regular file cannot be
 	// changed and then reported as ENOTDIR.
-	if len(path) != 0 && pending.Note&noteTrailing != 0 && pending.Stage == 1 {
+	if !liveRelative && len(path) != 0 && pending.Note&noteTrailing != 0 && pending.Stage == 1 {
 		probe, errno, blocked := handler.vfsExchange(vfs.Request{Operation: vfs.OperationStat, Path: path}, attachPaths)
 		if blocked {
 			return linuxBlocked

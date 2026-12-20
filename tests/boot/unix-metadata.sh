@@ -66,6 +66,16 @@ run() {
 		elapsed=$((elapsed + 1))
 	done
 }
+background() { printf '%s\n' "$1" >&3; }
+await_marker() {
+	elapsed=0
+	until grep -aq "$1" "$log"; do
+		grep -q "$fatal" "$log" && fail 'fatal marker'
+		[ "$elapsed" -lt $((command_timeout * 20)) ] || fail "stall waiting for $1"
+		sleep 0.05
+		elapsed=$((elapsed + 1))
+	done
+}
 expect() { grep -q "$1" "$work/output" || fail "$2"; }
 refuse() { ! grep -q "$1" "$work/output" || fail "$2"; }
 qemu-system-x86_64 -machine q35 -m "$memory" -smp "cpus=$smp,sockets=1,cores=$smp,threads=1" -accel tcg,thread=multi \
@@ -126,6 +136,19 @@ expect '^exit status: [1-9]' 'protected chown reports failure'
 # across rename, no fake success on FAT, and EPERM ownership without admin.
 run '/system/linux/abi-probe metadata /mnt/w/meta-linux'
 expect '^metadata ok$' 'Linux metadata probe on writable ext4'
+# A separate native mv moves the directory behind a held dirfd and puts a
+# replacement at the old path. Relative metadata must reach the original child.
+run 'mkdir /mnt/w/meta-orig'
+run 'echo original > /mnt/w/meta-orig/child'
+run 'chmod 0600 /mnt/w/meta-orig/child'
+background '/system/linux/abi-probe dirfd-rename /mnt/w/meta-orig /mnt/w/meta-renamed &'
+await_marker 'dirfd ready'
+run 'mv /mnt/w/meta-orig /mnt/w/meta-renamed'
+run 'mkdir /mnt/w/meta-orig'
+run 'echo replacement > /mnt/w/meta-orig/child'
+run 'chmod 0666 /mnt/w/meta-orig/child'
+run 'echo go > /mnt/w/meta-renamed/go'
+await_marker 'dirfd independent ok'
 # A failed directory installation closes the handle the VFS already returned.
 # Repeating the bounded failure must leave fresh opens and the mount usable.
 run 'mkdir /mnt/w/meta-cleanup'

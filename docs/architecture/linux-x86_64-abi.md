@@ -375,10 +375,14 @@ and values ext4 cannot represent fail before mutation.
 Regular-file and directory descriptors address the live VFS handle across
 rename and replacement. `fchmod`, `fchown`, descriptor `utimensat`, and
 `fstat` follow the original directory even after another directory takes its
-old name. A Linux rename also rebases retained canonical paths at or below
-the moved directory, so relative `fchmodat`, `fchownat`, and `utimensat`
-through that directory descriptor reach the original children instead of
-the replacement's children. A failed directory open closes the VFS handle it
+old name. For ordinary relative names, `fchmodat`, `fchownat`, and
+`utimensat` carry the live directory handle and the relative path to VFS
+version 19, which walks from the directory node. The result follows the
+original directory even when another Linux family or a native process moves
+it and puts a replacement at the old path. Parent components and trailing
+slashes retain the pathname form; a followed link returns `ELOOP` from live
+traversal. A failed
+directory open closes the VFS handle it
 already received before returning the allocation errno. A device, stream, or
 unsupported filesystem field returns an explicit error instead of pretending
 success.

@@ -85,7 +85,7 @@ one file of a mount carry the same value. An open file keeps the identity of
 its path and takes the new one when it is renamed, so a stat by handle and a
 stat by path agree on filesystems that name open files by a cookie.
 
-Version 18 makes `SetMetadata` carry the mask-based Unix metadata record in
+Version 19 makes `SetMetadata` carry the mask-based Unix metadata record in
 ADR 0235: mode, uint32 ownership, access and modification timestamps, and the
 retained native read-only bit. The previous overloaded rights/offset/size
 encoding is rejected. The VFS checks scoped write policy for ordinary fields
@@ -95,6 +95,11 @@ path and handle requests. `GVFSCTL1` version 14 carries that right in
 `OperationTruncate` with an empty path and a nonzero handle truncates that
 open writable inode through `TruncateOpen`; its authority and protected/pinned
 checks match the path form, and a rename does not redirect it.
+When both `Path` and `Handle` are nonzero, `Path` is relative to that open
+directory and the VFS resolves it from the directory node. This preserves the
+original object's children across rename, replacement, or native moves by
+other processes. Parent components and trailing slashes retain the pathname
+form; a followed symbolic link returns `StatusLoop`.
 `OperationOpen` with `OpenDirectoryHandle` returns a live handle for an
 existing directory in addition to the ordinary path-only directory open.
 Metadata, stat, truncation, and close through that handle follow the inode,

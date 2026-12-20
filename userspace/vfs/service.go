@@ -594,6 +594,8 @@ func (service *Service) Dispatch(owner vfs.Owner, request vfs.Request) vfs.Reply
 		switch {
 		case !valid:
 			reply.Status = vfs.StatusInvalidArgument
+		case len(request.Path) != 0 && request.Handle != 0:
+			reply.Status = service.namespace.SetMetadataAt(owner, request.Handle, request.Path, change, request.Rights&vfs.NoFollow != 0)
 		case len(request.Path) != 0 && service.onImage(request.Path):
 			// The archive keeps no times or attributes to change; this is
 			// the refusal a write open gets, which reads as read-only.
@@ -717,7 +719,7 @@ func (service *Service) authorize(owner vfs.Owner, request vfs.Request) vfs.Stat
 		if _, valid := vfs.MetadataChangeOf(request); !valid {
 			return vfs.StatusInvalidArgument
 		}
-		if len(request.Path) == 0 {
+		if len(request.Path) == 0 || request.Handle != 0 {
 			return vfs.StatusOK
 		}
 		rights = vfs.Write
