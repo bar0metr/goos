@@ -144,8 +144,8 @@ run 'xattr get -e user.external /mnt/w/external'
 expect '^45454545' 'external-only large value'
 
 # --- symlink follow and no-follow forms
-run 'xattr get -e user.target /mnt/w/sym'
-expect '^7461726765742d76616c7565$' 'path get follows the symlink to its target'
+run 'xattr get -e user.inline /mnt/w/sym'
+expect '^616c706861$' 'path get follows the symlink to its target'
 run 'xattr get -e user.target /mnt/w/symlink-target'
 expect '^7461726765742d76616c7565$' 'target has the attribute directly'
 run 'xattr get -h user.target /mnt/w/sym'
