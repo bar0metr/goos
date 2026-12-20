@@ -828,7 +828,11 @@ test-ext4-read-equivalence:
 	$(BUILD_ENV) go test -count=1 -timeout 5m ./tools/ext4equivalence/...
 
 test-ext4-concurrency: test-ext4-read-equivalence
-	$(BUILD_ENV) go test -race -count=1 -timeout 60m ./userspace/ext4 ./userspace/cmd/ext4
+	# TestXattrCrashCuts runs 80 deterministic recovery/verifyVolume cuts and is
+	# not a concurrency test; under the race detector it alone outlasts the
+	# package timeout. It stays in test-ext4-unit and test-ext4-xattr-unit, and
+	# its exported cuts are checked independently by test-ext4-xattr-mutations.
+	$(BUILD_ENV) go test -race -count=1 -timeout 60m -skip '^TestXattrCrashCuts$$' ./userspace/ext4 ./userspace/cmd/ext4
 
 test-ext4-mutations:
 	$(BUILD_ENV) tools/ext4fixture/check-mutations.sh
