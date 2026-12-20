@@ -37,7 +37,7 @@ done
 work=$(mktemp -d "${TMPDIR:-/tmp}/goos-linux-xattr-roundtrip.XXXXXX")
 trap 'rm -rf "$work"' EXIT
 mkdir -p "$work/initrd/bin" "$work/initrd/modules" "$work/initrd/dev" \
-	"$work/initrd/proc" "$work/initrd/sys" "$work/initrd/mnt/mixed" "$work/initrd/mnt/shared"
+	"$work/initrd/proc" "$work/initrd/sys" "$work/initrd/tmp" "$work/initrd/mnt/mixed" "$work/initrd/mnt/shared"
 cp "$BUSYBOX" "$work/initrd/bin/busybox"
 chmod 755 "$work/initrd/bin/busybox"
 cp "$cache/modules"/*.ko "$work/initrd/modules/"
@@ -49,6 +49,7 @@ export PATH=/bin:/sbin
 $bb mount -t devtmpfs devtmpfs /dev
 $bb mount -t proc proc /proc
 $bb mount -t sysfs sysfs /sys
+$bb mkdir -p /tmp
 for m in crc32c_generic crc16 mbcache jbd2 virtio virtio_ring virtio_pci virtio_pci_legacy_dev virtio_pci_modern_dev virtio_blk ext4 loop; do
 	[ -f /modules/$m.ko ] && $bb insmod /modules/$m.ko 2>/dev/null
 done
@@ -71,29 +72,29 @@ $bb mkdir -p /mnt/mixed /mnt/shared
 $bb mount -t ext4 -o rw /dev/vda /mnt/mixed || fail "mount mixed"
 $bb mount -t ext4 -o rw /dev/vdb /mnt/shared || fail "mount shared"
 # Independent Linux observations of what GoOS wrote.
-$bb getfattr -n user.created /mnt/mixed >/tmp/g || fail "linux read user.created"
+$bb getfattr -n user.created /mnt/mixed/mixed >/tmp/g || fail "linux read user.created"
 $bb grep -q 'user.created="replaced"' /tmp/g || fail "user.created value"
 echo "linux_observed user.created=replaced"
-$bb getfattr -n user.inline /mnt/mixed >/tmp/g || fail "linux read user.inline"
+$bb getfattr -n user.inline /mnt/mixed/mixed >/tmp/g || fail "linux read user.inline"
 $bb grep -q 'user.inline="alpha"' /tmp/g || fail "user.inline value"
 echo "linux_observed user.inline=alpha"
-$bb getfattr -n trusted.added /mnt/mixed >/tmp/g || fail "linux read trusted.added"
+$bb getfattr -n trusted.added /mnt/mixed/mixed >/tmp/g || fail "linux read trusted.added"
 $bb grep -q 'trusted.added="trustedv"' /tmp/g || fail "trusted.added value"
 echo "linux_observed trusted.added=trustedv"
-$bb getfattr -n user.hex /mnt/mixed >/tmp/g || fail "linux read GoOS-created user.hex"
+$bb getfattr -n user.hex /mnt/mixed/mixed >/tmp/g || fail "linux read GoOS-created user.hex"
 echo "linux_observed user.hex=present"
-if $bb getfattr -n user.empty /mnt/mixed >/tmp/g 2>/dev/null; then fail "user.empty should be absent after GoOS removal"; fi
+if $bb getfattr -n user.empty /mnt/mixed/mixed >/tmp/g 2>/dev/null; then fail "user.empty should be absent after GoOS removal"; fi
 echo "linux_observed user.empty=absent"
 $bb getfattr -d /mnt/shared/share-a >/tmp/g 2>/dev/null || fail "list shared-a"
 if $bb grep -q 'user\.' /tmp/g; then fail "shared-a should have no attributes after GoOS release"; fi
 echo "linux_observed shared-a=no-user-attrs"
 # Linux modifies the GoOS-created state.
-$bb setfattr -n user.linux -v linux-created /mnt/mixed || fail "set user.linux"
-$bb setfattr -n user.created -v linux-replaced /mnt/mixed || fail "replace user.created"
-$bb setfattr -x user.hex /mnt/mixed || fail "remove user.hex"
-$bb getfattr -n user.linux /mnt/mixed >/tmp/g || fail "readback user.linux"
+$bb setfattr -n user.linux -v linux-created /mnt/mixed/mixed || fail "set user.linux"
+$bb setfattr -n user.created -v linux-replaced /mnt/mixed/mixed || fail "replace user.created"
+$bb setfattr -x user.hex /mnt/mixed/mixed || fail "remove user.hex"
+$bb getfattr -n user.linux /mnt/mixed/mixed >/tmp/g || fail "readback user.linux"
 $bb grep -q 'user.linux="linux-created"' /tmp/g || fail "readback user.linux value"
-if $bb getfattr -n user.hex /mnt/mixed >/tmp/g 2>/dev/null; then fail "user.hex still present after Linux removal"; fi
+if $bb getfattr -n user.hex /mnt/mixed/mixed >/tmp/g 2>/dev/null; then fail "user.hex still present after Linux removal"; fi
 echo "linux_changed user.linux=linux-created user.created=linux-replaced user.hex=removed"
 # Linux creates identical user.* attributes on both share files (its kernel
 # forms the shared attribute block again).
