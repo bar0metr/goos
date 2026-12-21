@@ -61,10 +61,9 @@ commit it ran on.
 ## M7 extended attribute results
 
 M7 landed on `feat/ext4-xattr-write` from main `806cf8f8`. The code and test
-candidate is commit `5fc4211c`; this section and the final evidence links land
-in the following documentation-only commit. Host gates used the pinned
-Go/TinyGo toolchain and e2fsprogs 1.47.2. The roundtrip guest ran Linux
-6.12.115-0-virt under QEMU TCG.
+candidate is commit `5fc4211c`; the validation notes land in documentation-only
+commits on top of it. Host gates used the pinned Go/TinyGo toolchain and
+e2fsprogs 1.47.2. The roundtrip guest ran Linux 6.12.115-0-virt under QEMU TCG.
 
 | Gate | Result | Evidence run |
 |---|---|---|
@@ -76,6 +75,7 @@ Go/TinyGo toolchain and e2fsprogs 1.47.2. The roundtrip guest ran Linux
 | `make test-ext4-unit` | pass | `20261221-204202-final-5fc-gates/test-ext4-unit` |
 | `make test-ext4-mutations` | pass | `20261221-204202-final-5fc-gates/test-ext4-mutations` |
 | `make test-ext4-stress` | pass, 2033.285 s under external host load | `20261221-211452-final-5fc-stress` |
+| `make test-ext4-concurrency` | pass, race ext4 2613.833 s, cmd/ext4 1.328 s, equivalence 15.993 s under external host load | `20261221-222242-final-5fc-concurrency3` |
 | `make lint`, `make docs`, `make test-unit`, `make test-resource-policy`, `make test-concurrency-audit` | pass | `20261221-203143-final-5fc-cheap/<target>` |
 
 Both final-candidate xattr VM gates passed. `test-ext4-xattr-vm` ran the
