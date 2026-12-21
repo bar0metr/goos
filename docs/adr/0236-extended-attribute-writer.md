@@ -168,6 +168,14 @@ inspects the extracted images with the pinned checker.
 `TestXattrCrashCuts` cuts recovery at every durable event class of an
 xattr-only workload in sync-each and batched modes and checks allowed
 states, `verifyVolume` and repeated recovery.
+`make test-ext4-xattr-mutations` exports five clean mutated images and eleven
+deterministic crash cuts and checks them with pinned `e2fsck` and `debugfs`,
+GoOS recovered images and repeated replay. `make test-ext4-xattr-roundtrip`
+runs GoOS, a real Linux 6.12 guest and GoOS again on the mixed and shared
+partitions, with pinned `e2fsck -fn` and `debugfs` at each clean handoff.
+ADR 0236's VM, mutation and roundtrip gates all pass on final candidate
+`5fc4211c`; `docs/development/ext4-validation.md` lists the runs and the
+transfer analysis for gates that predate the final xattr-only review fixes.
 
 ## Consequences
 

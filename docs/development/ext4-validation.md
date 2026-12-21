@@ -58,6 +58,59 @@ release-candidate tree.
 result goes in the GitHub release, since writing it here would change the
 commit it ran on.
 
+## M7 extended attribute results
+
+M7 landed on `feat/ext4-xattr-write` from main `806cf8f8`. The code and test
+candidate is commit `5fc4211c`; this section and the final evidence links land
+in the following documentation-only commit. Host gates used the pinned
+Go/TinyGo toolchain and e2fsprogs 1.47.2. The roundtrip guest ran Linux
+6.12.115-0-virt under QEMU TCG.
+
+| Gate | Result | Evidence run |
+|---|---|---|
+| `make test-ext4-xattr-unit` | pass | `20261221-204202-final-5fc-gates/test-ext4-xattr-unit` |
+| `make test-ext4-xattr-fixtures` | pass | `20261221-203143-final-5fc-cheap/test-ext4-xattr-fixtures` |
+| `make test-ext4-xattr-vm` | pass | `20261221-201653-vm-xattr-final-auth3` |
+| `make test-ext4-xattr-mutations` | pass | `20261221-204202-final-5fc-gates/test-ext4-xattr-mutations` |
+| `make test-ext4-xattr-roundtrip` | pass | `20261221-202343-roundtrip-final-auth` |
+| `make test-ext4-unit` | pass | `20261221-204202-final-5fc-gates/test-ext4-unit` |
+| `make test-ext4-mutations` | pass | `20261221-204202-final-5fc-gates/test-ext4-mutations` |
+| `make test-ext4-stress` | pass, 2033.285 s under external host load | `20261221-211452-final-5fc-stress` |
+| `make lint`, `make docs`, `make test-unit`, `make test-resource-policy`, `make test-concurrency-audit` | pass | `20261221-203143-final-5fc-cheap/<target>` |
+
+Both final-candidate xattr VM gates passed. `test-ext4-xattr-vm` ran the
+native `xattr` commands and Linux `abi-probe xattr` on the final kernel and
+checked the extracted images with pinned `debugfs` and `e2fsck -fn`.
+`test-ext4-xattr-roundtrip` passed the first GoOS boot, the Linux 6.12 guest,
+the second GoOS boot and every pinned checker. The earlier `roundtrip3` run on
+commit `8a1ef7b` preceded the kernel stack split and supplies no evidence for
+the final candidate. One authorized `test-ext4-xattr-vm` invocation
+(`20261221-201307-vm-xattr-final-auth2`) failed during kernel boot validation
+with `CLOCK_CALIBRATION_FAILED` before any service or xattr workload started;
+it is an invalid environment boot failure, and the retry above passed.
+
+Five earlier VM regression gates passed on commit `6f6cc4d`:
+`test-unix-metadata-vm` (`20261220-194224-unix-metadata-vm2`),
+`test-linux-boot` (`20261220-195215-linux-boot1`), `test-ext4-rw`
+(`20261220-195924-ext4-rw1`), `test-remote` (`20261220-202208-remote1`) and
+`test-boot` (`20261220-213410-boot2`). The diff from `6f6cc4d` to `5fc4211c`
+changes three xattr-only paths. `kernel/vfs/xattr.go` checks backend xattr
+support before authority and protection. `userspace/ext4/xattr.go` rejects a
+non-empty suffix on ACL and richacl entries. `userspace/cmd/ext4/readjob.go`
+moves `readOnly` with the same predicate. The kernel stack split files and the
+validation kernel image (SHA-256 `b2ca66f00cc648233545236c8b89432f379b5bcdfb33828ebca3222f8d01b844`)
+are identical in both commits. Those five VM gates call no xattr operation;
+only the ext4-xattr scripts and `abi-probe xattr` do. Their results transfer
+to `5fc4211c` with that input difference, and the two final-candidate xattr VM
+gates cover the changed xattr paths.
+
+One `test-boot` run (`20261220-205444-boot1`) failed at `poweroff.machine-off`
+after all earlier phases passed. The guest printed `Powering off...`, and QEMU
+stayed alive for the ten-second window. Attempt 2 (`20261220-213410-boot2`)
+passed all 487 checks on the same candidate and ISO, including poweroff. M7
+changes no poweroff, ACPI or native syscall code. The root cause remains
+unknown; this is an open timing observation, not a fixed defect.
+
 On the lab run, the system's settled page count after a `sync` and two
 idle seconds was 6256, 6264, 6267, 6229 and 6265 pages over the five
 rounds, with the kernel at 1517 pages each time and the ext4 service at
