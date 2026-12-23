@@ -29,9 +29,10 @@ const (
 	// create, and mkdir requests (ADR 0234). Version 18 carries an explicit
 	// mask-based Unix metadata change record; version 19 gives a nonempty
 	// metadata Path with a nonzero Handle relative meaning under that open
-	// directory (ADR 0235).
-	ProtocolVersion = uint16(19)
-	protocolHeader  = 42
+	// directory (ADR 0235). Version 20 adds extended attribute get, list, set
+	// and remove, with a second attachment for the value or its buffer.
+	ProtocolVersion = uint16(20)
+	protocolHeader  = 48
 	// MaxProtocolData is the most write data one inline request carries.
 	MaxProtocolData = ipc.MaxPayload - protocolHeader
 	replyHeader     = 104
@@ -57,6 +58,10 @@ const (
 	// flagMode marks a request whose creation Mode field is authoritative. A
 	// request without it uses the documented default mode (ADR 0234).
 	flagMode = uint32(1 << 2)
+	// flagXattrData marks a request whose second attachment carries the
+	// extended attribute value or the buffer for it. The path attachment, when
+	// present, is always first.
+	flagXattrData = uint32(1 << 3)
 	// flagNameAttached marks a reply whose name is in the attached object.
 	flagNameAttached = 1
 	// replyBatchEnd marks a directory batch that reached the listing's end.
@@ -124,14 +129,29 @@ const (
 	// OperationLink gives the existing object Path the further name Target
 	// in the same filesystem.
 	OperationLink
-	lastOperation = OperationLink
+	// OperationGetXattr reads the extended attribute Target of Path, the open
+	// file Handle when Path is empty, or relative Path below Handle. Size is
+	// the capacity of the attached value buffer; the reply's Size is the
+	// attribute value's full length.
+	OperationGetXattr
+	// OperationListXattr lists the NUL-terminated full names of Path, Handle
+	// or relative Path below Handle. Size is the capacity of the attached
+	// buffer; the reply's Size is the list's full length.
+	OperationListXattr
+	// OperationSetXattr sets Target on Path, Handle or relative Path below
+	// Handle to the Size bytes of the attached value buffer under XattrFlags.
+	OperationSetXattr
+	// OperationRemoveXattr removes Target from Path, Handle or relative Path
+	// below Handle.
+	OperationRemoveXattr
+	lastOperation = OperationRemoveXattr
 )
 
-// NoFollow, in the Rights of an open, a stat, a create, a link or a metadata
-// change, leaves a symbolic link that Path ends in unfollowed: an open then
-// fails with StatusLoop, a stat describes the link, a create finds the name
-// taken, a link names the link itself and a metadata change applies to the
-// link.
+// NoFollow, in the Rights of an open, a stat, a create, a link, a metadata
+// change or an extended attribute request, leaves a symbolic link that Path
+// ends in unfollowed: an open then fails with StatusLoop, a stat describes
+// the link, a create finds the name taken, a link names the link itself, a
+// metadata change applies to the link and an xattr request names the link.
 const NoFollow Rights = 1 << 7
 
 // Valid reports whether the operation exists in this protocol version.
@@ -224,8 +244,14 @@ type Request struct {
 	// Mode is the requested creation permission bits for open, create, and
 	// mkdir. ModeSet reports that Mode is authoritative; when false the
 	// receiver uses the documented default mode (ADR 0234).
-	Mode       uint16
-	ModeSet    bool
+	Mode    uint16
+	ModeSet bool
+	// XattrFlags are the create/replace flags of OperationSetXattr.
+	XattrFlags ramfs.XattrFlags
+	// XattrData reports that the request attaches a memory object carrying an
+	// extended attribute value or receiving its value or name list. It is
+	// true exactly when an xattr request's Size is nonzero.
+	XattrData  bool
 	pathSize   int
 	targetSize int
 }
@@ -311,7 +337,7 @@ func EncodeReply(reply Reply, correlation uint64) (ipc.Message, bool) {
 		!reply.Created.Valid() || !reply.Modified.Valid() || reply.Attributes > (ramfs.LastAttribute*2-1) || !reply.AttributesAvailable && reply.Attributes != 0 || !reply.Filesystem.Valid() ||
 		reply.Status == StatusOK && (reply.Operation == OperationFilesystemInfo || reply.Operation == OperationReadMount) && reply.Filesystem.Type == 0 ||
 		reply.Operation != OperationReadDirBatch && (reply.BatchCount != 0 || reply.BatchEnd) || reply.Operation == OperationReadDirBatch && reply.Size > MaxDirBatch ||
-		reply.Kind > ramfs.LastKind {
+		reply.Kind > ramfs.LastKind || !validXattrReplyOperation(reply.Operation, reply.Size, reply.Data, reply.Name) {
 		return ipc.Message{}, false
 	}
 	message := ipc.Message{ProtocolID: ProtocolID, Version: ProtocolVersion, Kind: ipc.KindReply, Correlation: correlation,
@@ -440,10 +466,24 @@ func DecodeReplyFrom(message *ipc.Message) (Reply, bool) {
 	}
 	if !reply.Created.Valid() || !reply.Modified.Valid() || reply.Attributes > (ramfs.LastAttribute*2-1) || !reply.AttributesAvailable && reply.Attributes != 0 || !reply.Filesystem.Valid() ||
 		reply.Status == StatusOK && (reply.Operation == OperationFilesystemInfo || reply.Operation == OperationReadMount) && reply.Filesystem.Type == 0 ||
-		operation == OperationReadDirBatch && reply.Size > MaxDirBatch {
+		operation == OperationReadDirBatch && reply.Size > MaxDirBatch ||
+		!validXattrReplyOperation(operation, reply.Size, reply.Data, reply.Name) {
 		return Reply{}, false
 	}
 	return reply, true
+}
+
+// validXattrReplyOperation bounds the count an extended attribute reply
+// reports. The value or name list travels in the attached buffer, never in
+// the message.
+func validXattrReplyOperation(operation Operation, size uint64, data []byte, name []byte) bool {
+	switch operation {
+	case OperationGetXattr, OperationListXattr:
+		return size <= ramfs.MaxXattrValue && len(data) == 0 && len(name) == 0
+	case OperationSetXattr, OperationRemoveXattr:
+		return size == 0 && len(data) == 0 && len(name) == 0
+	}
+	return true
 }
 
 // EncodeRequest encodes a request. One whose paths do not fit the message
@@ -463,6 +503,9 @@ func EncodeRequest(request Request, correlation uint64) (ipc.Message, bool) {
 			return ipc.Message{}, false
 		}
 	}
+	if !validXattrRequest(request) {
+		return ipc.Message{}, false
+	}
 	inline := len(request.Path) + len(request.Target)
 	flags := uint32(0)
 	if request.PathsAttached {
@@ -473,6 +516,9 @@ func EncodeRequest(request Request, correlation uint64) (ipc.Message, bool) {
 	}
 	if request.ModeSet {
 		flags |= flagMode
+	}
+	if request.XattrData {
+		flags |= flagXattrData
 	}
 	flags |= uint32(request.OpenFlags) << 8
 	if protocolHeader+inline+len(request.Data) > ipc.MaxPayload {
@@ -490,6 +536,7 @@ func EncodeRequest(request Request, correlation uint64) (ipc.Message, bool) {
 	binary.LittleEndian.PutUint32(message.Payload[28:], flags)
 	binary.LittleEndian.PutUint64(message.Payload[32:], uint64(request.MountID))
 	binary.LittleEndian.PutUint16(message.Payload[40:], request.Mode)
+	message.Payload[42] = byte(request.XattrFlags)
 	offset := protocolHeader
 	if !request.PathsAttached {
 		offset += copy(message.Payload[offset:], request.Path)
@@ -514,7 +561,8 @@ func DecodeRequest(message ipc.Message) (Request, bool) {
 	if attached {
 		inline = 0
 	}
-	if flags&^(flagPathsAttached|flagNameReturn|flagOpenMask|flagMode) != 0 || pathSize > limits.PathMax || targetSize > limits.PathMax || dataSize > MaxProtocolData ||
+	if flags&^(flagPathsAttached|flagNameReturn|flagOpenMask|flagMode|flagXattrData) != 0 || pathSize > limits.PathMax || targetSize > limits.PathMax || dataSize > MaxProtocolData ||
+		message.Payload[43] != 0 || message.Payload[44] != 0 || message.Payload[45] != 0 || message.Payload[46] != 0 || message.Payload[47] != 0 ||
 		protocolHeader+inline+dataSize != int(message.PayloadSize) || attached && protocolHeader+pathSize+targetSize+dataSize <= ipc.MaxPayload {
 		return Request{}, false
 	}
@@ -538,6 +586,8 @@ func DecodeRequest(message ipc.Message) (Request, bool) {
 		MountID:       MountID(binary.LittleEndian.Uint64(message.Payload[32:])),
 		Mode:          mode,
 		ModeSet:       flags&flagMode != 0,
+		XattrFlags:    ramfs.XattrFlags(message.Payload[42]),
+		XattrData:     flags&flagXattrData != 0,
 		PathsAttached: attached,
 		NameReturn:    flags&flagNameReturn != 0,
 		pathSize:      pathSize,
@@ -553,6 +603,9 @@ func DecodeRequest(message ipc.Message) (Request, bool) {
 			return Request{}, false
 		}
 	}
+	if attached && !validXattrShape(request) || !attached && !validXattrRequest(request) {
+		return Request{}, false
+	}
 	return request, true
 }
 
@@ -562,14 +615,79 @@ func allowedRights(operation Operation) Rights {
 	switch operation {
 	case OperationSetMetadata:
 		return NoFollow
+	case OperationGetXattr, OperationListXattr, OperationSetXattr, OperationRemoveXattr:
+		return NoFollow
 	case OperationOpen, OperationStat, OperationLink, OperationCreate:
 		return Read | Write | NoFollow
 	}
 	return Read | Write
 }
 
-// Attaches reports whether a request carries exactly one handle: a bulk
-// operation's object, or the object holding its paths or receiving a name.
+// validXattrShape checks the xattr request fields that do not depend on
+// attached paths: a capacity or value length in Size, flags only for Set, and
+// the XattrData attachment exactly when Size is nonzero.
+func validXattrShape(request Request) bool {
+	switch request.Operation {
+	case OperationGetXattr, OperationListXattr, OperationSetXattr, OperationRemoveXattr:
+	default:
+		return !request.XattrData && request.XattrFlags == 0
+	}
+	if request.Offset != 0 || request.MountID != 0 || len(request.Data) != 0 ||
+		request.Size > ramfs.MaxXattrValue || request.XattrData != (request.Size != 0) ||
+		request.Operation == OperationRemoveXattr && request.Size != 0 {
+		return false
+	}
+	switch request.Operation {
+	case OperationSetXattr:
+		return request.XattrFlags.Valid()
+	case OperationGetXattr, OperationListXattr, OperationRemoveXattr:
+		return request.XattrFlags == 0
+	}
+	return true
+}
+
+// validXattrRequest checks the extended attribute fields and the full name in
+// Target, which EncodeRequest has and a decoder has only after TakePaths.
+func validXattrRequest(request Request) bool {
+	if !validXattrShape(request) {
+		return false
+	}
+	switch request.Operation {
+	case OperationGetXattr, OperationListXattr, OperationSetXattr, OperationRemoveXattr:
+	default:
+		return true
+	}
+	if len(request.Path) == 0 && request.Handle == 0 {
+		return false
+	}
+	if request.Operation == OperationListXattr {
+		return len(request.Target) == 0
+	}
+	if !ramfs.ValidXattrName(request.Target) {
+		return false
+	}
+	return true
+}
+
+// Valid reports whether a decoded request is well formed once its attached
+// path and target have been taken from the attached object.
+func (request Request) Valid() bool { return validXattrRequest(request) }
+
+// AttachedCount is the number of memory objects a request attaches: the path
+// or name-return object when present, and the extended attribute value buffer
+// after it when present.
+func (request Request) AttachedCount() int {
+	count := 0
+	if request.Operation.Bulk() || request.PathsAttached || request.NameReturn {
+		count++
+	}
+	if request.XattrData {
+		count++
+	}
+	return count
+}
+
+// Attaches reports whether a request carries at least one attached object.
 func (request Request) Attaches() bool {
-	return request.Operation.Bulk() || request.PathsAttached || request.NameReturn
+	return request.AttachedCount() != 0
 }

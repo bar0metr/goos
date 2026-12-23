@@ -588,9 +588,40 @@ func (handler *linuxCallHandler) gatherWrite(request linuxcompat.Request, vector
 	return total, 0
 }
 
-// Filesystem routes the path and position calls, which share their decoding
-// more than they differ.
-func (handler *linuxCallHandler) Filesystem(request linuxcompat.Request) linuxcompat.Result {
+// filesystem routes the path and position calls, which share their decoding
+// more than they differ. Filesystem dispatches extended attributes before
+// this larger frame is entered, so their handler never shares the kernel
+// stack budget of every other filesystem call.
+//
+//go:noinline
+func (handler *linuxCallHandler) filesystem(request linuxcompat.Request) linuxcompat.Result {
+	switch request.Number {
+	case linuxabi.SysAccess, linuxabi.SysFaccessat, linuxabi.SysStat, linuxabi.SysLstat, linuxabi.SysFstat,
+		linuxabi.SysNewfstatat, linuxabi.SysStatx, linuxabi.SysReadlink, linuxabi.SysReadlinkat:
+		return handler.filesystemObserve(request)
+	case linuxabi.SysSymlink, linuxabi.SysSymlinkat, linuxabi.SysLink, linuxabi.SysLinkat:
+		return handler.filesystemLinks(request)
+	case linuxabi.SysMkdir, linuxabi.SysMkdirat, linuxabi.SysUnlink, linuxabi.SysRmdir, linuxabi.SysUnlinkat,
+		linuxabi.SysRename, linuxabi.SysRenameat, linuxabi.SysRenameat2:
+		return handler.filesystemMutations(request)
+	case linuxabi.SysGetdents64, linuxabi.SysLseek, linuxabi.SysGetcwd, linuxabi.SysChdir,
+		linuxabi.SysFsync, linuxabi.SysFdatasync:
+		return handler.filesystemPosition(request)
+	case linuxabi.SysChmod, linuxabi.SysFchmod, linuxabi.SysFchmodat, linuxabi.SysChown, linuxabi.SysFchown,
+		linuxabi.SysLchown, linuxabi.SysFchownat, linuxabi.SysUtimensat:
+		return handler.filesystemAttributes(request)
+	}
+	return linuxErrno(linuxabi.ENOSYS)
+}
+
+// The groups below are separate out-of-line frames. TinyGo reserves argument
+// and result slots for every call site in one function, so a single switch
+// over all filesystem calls used over four kilobytes of kernel stack. Each
+// group keeps its own calls together, and the parent's frame holds only the
+// five group calls.
+
+//go:noinline
+func (handler *linuxCallHandler) filesystemObserve(request linuxcompat.Request) linuxcompat.Result {
 	arguments := &request.Arguments
 	switch request.Number {
 	case linuxabi.SysAccess:
@@ -612,6 +643,14 @@ func (handler *linuxCallHandler) Filesystem(request linuxcompat.Request) linuxco
 		return handler.readlink(request, linuxabi.AtFDCWD, arguments[0], arguments[1], arguments[2])
 	case linuxabi.SysReadlinkat:
 		return handler.readlink(request, int32(arguments[0]), arguments[1], arguments[2], arguments[3])
+	}
+	return linuxErrno(linuxabi.ENOSYS)
+}
+
+//go:noinline
+func (handler *linuxCallHandler) filesystemLinks(request linuxcompat.Request) linuxcompat.Result {
+	arguments := &request.Arguments
+	switch request.Number {
 	case linuxabi.SysSymlink:
 		return handler.link(request, arguments[0], linuxabi.AtFDCWD, 0, linuxabi.AtFDCWD, arguments[1], 0, true)
 	case linuxabi.SysSymlinkat:
@@ -620,14 +659,14 @@ func (handler *linuxCallHandler) Filesystem(request linuxcompat.Request) linuxco
 		return handler.link(request, 0, linuxabi.AtFDCWD, arguments[0], linuxabi.AtFDCWD, arguments[1], 0, false)
 	case linuxabi.SysLinkat:
 		return handler.link(request, 0, int32(arguments[0]), arguments[1], int32(arguments[2]), arguments[3], arguments[4], false)
-	case linuxabi.SysGetdents64:
-		return handler.getdents(request)
-	case linuxabi.SysLseek:
-		return handler.seek(request)
-	case linuxabi.SysGetcwd:
-		return handler.getcwd(request)
-	case linuxabi.SysChdir:
-		return handler.chdir(request)
+	}
+	return linuxErrno(linuxabi.ENOSYS)
+}
+
+//go:noinline
+func (handler *linuxCallHandler) filesystemMutations(request linuxcompat.Request) linuxcompat.Result {
+	arguments := &request.Arguments
+	switch request.Number {
 	case linuxabi.SysMkdir:
 		return handler.mkdir(request, linuxabi.AtFDCWD, arguments[0], arguments[1])
 	case linuxabi.SysMkdirat:
@@ -652,12 +691,64 @@ func (handler *linuxCallHandler) Filesystem(request linuxcompat.Request) linuxco
 		fallthrough
 	case linuxabi.SysRenameat:
 		return handler.rename(request, int32(arguments[0]), arguments[1], int32(arguments[2]), arguments[3])
+	}
+	return linuxErrno(linuxabi.ENOSYS)
+}
+
+//go:noinline
+func (handler *linuxCallHandler) filesystemPosition(request linuxcompat.Request) linuxcompat.Result {
+	switch request.Number {
+	case linuxabi.SysGetdents64:
+		return handler.filesystemGetdents(request)
+	case linuxabi.SysLseek:
+		return handler.filesystemSeek(request)
+	case linuxabi.SysGetcwd:
+		return handler.filesystemGetcwd(request)
+	case linuxabi.SysChdir:
+		return handler.filesystemChdir(request)
+	case linuxabi.SysFsync, linuxabi.SysFdatasync:
+		return handler.filesystemSync(request)
+	}
+	return linuxErrno(linuxabi.ENOSYS)
+}
+
+// The position and sync calls are small and inline into their caller when
+// one function holds them all. Each leaf below is out of line so their locals
+// stay separate and are not added to every other position call.
+//
+//go:noinline
+func (handler *linuxCallHandler) filesystemGetdents(request linuxcompat.Request) linuxcompat.Result {
+	return handler.getdents(request)
+}
+
+//go:noinline
+func (handler *linuxCallHandler) filesystemSeek(request linuxcompat.Request) linuxcompat.Result {
+	return handler.seek(request)
+}
+
+//go:noinline
+func (handler *linuxCallHandler) filesystemGetcwd(request linuxcompat.Request) linuxcompat.Result {
+	return handler.getcwd(request)
+}
+
+//go:noinline
+func (handler *linuxCallHandler) filesystemChdir(request linuxcompat.Request) linuxcompat.Result {
+	return handler.chdir(request)
+}
+
+//go:noinline
+func (handler *linuxCallHandler) filesystemSync(request linuxcompat.Request) linuxcompat.Result {
+	return handler.sync(request)
+}
+
+//go:noinline
+func (handler *linuxCallHandler) filesystemAttributes(request linuxcompat.Request) linuxcompat.Result {
+	arguments := &request.Arguments
+	switch request.Number {
 	case linuxabi.SysChmod:
 		return handler.changeMetadata(request, linuxabi.AtFDCWD, arguments[0], false)
 	case linuxabi.SysFchmod:
 		return handler.changeMetadata(request, int32(arguments[0]), 0, true)
-	case linuxabi.SysFsync, linuxabi.SysFdatasync:
-		return handler.sync(request)
 	case linuxabi.SysFchmodat:
 		return handler.changeMetadata(request, int32(arguments[0]), arguments[1], false)
 	case linuxabi.SysChown:

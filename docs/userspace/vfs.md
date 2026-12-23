@@ -110,6 +110,20 @@ for directory FSETSTAT and FSTAT. If a directory descriptor cannot be
 installed after `OperationOpen` returned a handle, Linux advances the open
 continuation to cleanup and closes that handle before returning the errno.
 
+Version 20 adds `GetXattr`, `ListXattr`, `SetXattr` and `RemoveXattr`
+(ADR 0236). Each uses the same path, open-handle and relative-directory forms
+as metadata, with `NoFollow` selecting the link itself. A value or name list
+up to 64 KiB travels in a second attached memory object after the optional
+path object; `Size` is the value length or buffer capacity, and the reply
+reports the full required length without copying when the buffer is short.
+The request validates the name, flags, reserved bytes, handle count and
+rights. `Authority.XattrAdmin`, installed only through trusted `GVFSCTL1`
+version 15, is required for `trusted.*`, `security.*`, `system.*` and ACL
+names; without it listing hides those entries and direct calls return
+`StatusPermissionDenied`, while `user.*` follows ordinary scope. Backends
+implement the optional `XattrBackend` interface and report a missing name as
+`StatusNoAttr`.
+
 The validation build answers one name late: a request for
 `/tmp/.validation-vfs-stall` gets its reply only when the same session sends
 its next request. The boot test uses it to watch a client's deadline expire.

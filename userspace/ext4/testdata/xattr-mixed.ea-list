@@ -1,0 +1,16 @@
+Extended attributes:
+  user.inline (5) = "alpha"
+  user.empty (0)
+  system.posix_acl_access (16) = 01 00 00 00 01 00 06 00 04 00 04 00 20 00 04 00 
+  user.large (600)
+  user.binary (11) = 00 01 02 7f 80 fe ff 10 20 30 40 
+  trusted.trusted1 (13) = "trusted-value"
+  security.goostest (14) = "security-value"
+  system.goostest (12) = "system-value"
+  gnu.unknown (13) = "unknown-valid"
+Extended attributes:
+  user.external (700)
+Extended attributes:
+  user.dir (9) = "dir-value"
+Extended attributes:
+  user.target (12) = "target-value"

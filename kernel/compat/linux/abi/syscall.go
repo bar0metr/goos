@@ -86,6 +86,20 @@ const (
 	SysArchPrctl     Syscall = 158
 	SysRtSigsuspend  Syscall = 130
 	SysGettid        Syscall = 186
+	// The extended attribute calls: path and l* (no-follow) forms, then the
+	// descriptor forms.
+	SysSetxattr     Syscall = 188
+	SysLsetxattr    Syscall = 189
+	SysFsetxattr    Syscall = 190
+	SysGetxattr     Syscall = 191
+	SysLgetxattr    Syscall = 192
+	SysFgetxattr    Syscall = 193
+	SysListxattr    Syscall = 194
+	SysLlistxattr   Syscall = 195
+	SysFlistxattr   Syscall = 196
+	SysRemovexattr  Syscall = 197
+	SysLremovexattr Syscall = 198
+	SysFremovexattr Syscall = 199
 	// SysSchedSetaffinity and SysSchedGetaffinity set and report the
 	// processors a thread may run on.
 	SysSchedSetaffinity Syscall = 203
@@ -162,6 +176,12 @@ const (
 
 	// AtRemoveDir makes unlinkat remove a directory.
 	AtRemoveDir = uint64(0x200)
+
+	// XattrCreate and XattrReplace constrain a set: the attribute must be
+	// absent or present. Both together follows ext4's existing/missing
+	// refusal; any other bit is invalid.
+	XattrCreate  = uint64(1)
+	XattrReplace = uint64(2)
 
 	// Flags of newfstatat.
 	AtSymlinkNoFollow = uint64(0x100)
@@ -344,6 +364,9 @@ func (number Syscall) Known() bool {
 		SysExitGroup, SysOpenat, SysNewfstatat, SysUnlinkat, SysReadlinkat, SysLink, SysSymlink, SysLinkat, SysSymlinkat,
 		SysSelect, SysPselect6, SysPpoll, SysSetRobustList, SysPipe2, SysPrlimit64, SysGetrandom,
 		SysStatx, SysChmod, SysFchmod, SysFchmodat, SysChown, SysFchown, SysLchown, SysFchownat, SysUtimensat, SysSchedGetaffinity, SysSchedSetaffinity, SysGetcpu:
+		return true
+	case SysSetxattr, SysLsetxattr, SysFsetxattr, SysGetxattr, SysLgetxattr, SysFgetxattr,
+		SysListxattr, SysLlistxattr, SysFlistxattr, SysRemovexattr, SysLremovexattr, SysFremovexattr:
 		return true
 	case SysSocket, SysConnect, SysAccept, SysSendto, SysRecvfrom, SysSendmsg, SysRecvmsg, SysShutdown, SysBind,
 		SysListen, SysGetsockname, SysGetpeername, SysSetsockopt, SysGetsockopt, SysAccept4:

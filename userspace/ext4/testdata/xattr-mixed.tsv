@@ -1,0 +1,14 @@
+# expected raw on-disk xattrs of xattr-mixed; sha256: for values >= 40 bytes
+path	attr	storage	size	value
+/mixed	user.inline	body	5	616c706861
+/mixed	user.empty	body	0	
+/mixed	user.binary	block	11	0001027f80feff10203040
+/mixed	user.large	block	600	sha256:4e26c52755dbcc361a1fb3ed1200016b5f07c1527a33d0b4c386be3c1a499c14
+/mixed	trusted.trusted1	block	13	747275737465642d76616c7565
+/mixed	security.goostest	block	14	73656375726974792d76616c7565
+/mixed	system.goostest	block	12	73797374656d2d76616c7565
+/mixed	system.posix_acl_access	body	16	01000000010006000400040020000400
+/mixed	gnu.unknown	block	13	756e6b6e6f776e2d76616c6964
+/external	user.external	block	700	sha256:4dc4acf8397485a5c9eab48c21d60f28e4d0765f3f789c8f2c1ec0e7c30db878
+/dir	user.dir	body	9	6469722d76616c7565
+/symlink-target	user.target	body	12	7461726765742d76616c7565

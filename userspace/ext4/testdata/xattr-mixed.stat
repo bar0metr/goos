@@ -1,0 +1,72 @@
+Inode: 14   Type: regular    Mode:  0644   Flags: 0x80000
+Generation: 0    Version: 0x00000000:00000000
+User:     0   Group:     0   Project:     0   Size: 6
+File ACL: 340
+Links: 1   Blockcount: 16
+Fragment:  Address: 0    Number: 0    Size: 0
+ ctime: 0x6b27b5be:00000000 -- Sun Dec 20 11:02:22 2026
+ atime: 0x6955b900:00000000 -- Thu Jan  1 00:00:00 2026
+ mtime: 0x6955b900:00000000 -- Thu Jan  1 00:00:00 2026
+crtime: 0x6955b900:00000000 -- Thu Jan  1 00:00:00 2026
+Size of extra inode fields: 32
+Extended attributes:
+  user.inline (5) = "alpha"
+  user.empty (0)
+  system.posix_acl_access (16) = 01 00 00 00 01 00 06 00 04 00 04 00 20 00 04 00 
+  user.large (600)
+  user.binary (11) = 00 01 02 7f 80 fe ff 10 20 30 40 
+  trusted.trusted1 (13) = "trusted-value"
+  security.goostest (14) = "security-value"
+  system.goostest (12) = "system-value"
+  gnu.unknown (13) = "unknown-valid"
+Inode checksum: 0xd7d5323a
+EXTENTS:
+(0):337
+Inode: 13   Type: regular    Mode:  0644   Flags: 0x80000
+Generation: 0    Version: 0x00000000:00000000
+User:     0   Group:     0   Project:     0   Size: 9
+File ACL: 341
+Links: 1   Blockcount: 16
+Fragment:  Address: 0    Number: 0    Size: 0
+ ctime: 0x6b27b5be:00000000 -- Sun Dec 20 11:02:22 2026
+ atime: 0x6955b900:00000000 -- Thu Jan  1 00:00:00 2026
+ mtime: 0x6955b900:00000000 -- Thu Jan  1 00:00:00 2026
+crtime: 0x6955b900:00000000 -- Thu Jan  1 00:00:00 2026
+Size of extra inode fields: 32
+Extended attributes:
+  user.external (700)
+Inode checksum: 0x47ad5468
+EXTENTS:
+(0):336
+Inode: 12   Type: directory    Mode:  0755   Flags: 0x80000
+Generation: 0    Version: 0x00000000:00000000
+User:     0   Group:     0   Project:     0   Size: 4096
+File ACL: 0
+Links: 2   Blockcount: 8
+Fragment:  Address: 0    Number: 0    Size: 0
+ ctime: 0x6b27b5be:00000000 -- Sun Dec 20 11:02:22 2026
+ atime: 0x6955b900:00000000 -- Thu Jan  1 00:00:00 2026
+ mtime: 0x6955b900:00000000 -- Thu Jan  1 00:00:00 2026
+crtime: 0x6955b900:00000000 -- Thu Jan  1 00:00:00 2026
+Size of extra inode fields: 32
+Extended attributes:
+  user.dir (9) = "dir-value"
+Inode checksum: 0xb9382cd0
+EXTENTS:
+(0):335
+Inode: 17   Type: regular    Mode:  0644   Flags: 0x80000
+Generation: 0    Version: 0x00000000:00000000
+User:     0   Group:     0   Project:     0   Size: 7
+File ACL: 0
+Links: 1   Blockcount: 8
+Fragment:  Address: 0    Number: 0    Size: 0
+ ctime: 0x6b27b5be:00000000 -- Sun Dec 20 11:02:22 2026
+ atime: 0x6955b900:00000000 -- Thu Jan  1 00:00:00 2026
+ mtime: 0x6955b900:00000000 -- Thu Jan  1 00:00:00 2026
+crtime: 0x6955b900:00000000 -- Thu Jan  1 00:00:00 2026
+Size of extra inode fields: 32
+Extended attributes:
+  user.target (12) = "target-value"
+Inode checksum: 0xeec93089
+EXTENTS:
+(0):338

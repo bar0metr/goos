@@ -651,6 +651,11 @@ test-all:
 	$(MAKE) test-identity-session-vm
 	$(MAKE) test-unix-metadata-unit
 	$(MAKE) test-unix-metadata-vm
+	$(MAKE) test-ext4-xattr-unit
+	$(MAKE) test-ext4-xattr-fixtures
+	$(MAKE) test-ext4-xattr-vm
+	$(MAKE) test-ext4-xattr-mutations
+	$(MAKE) test-ext4-xattr-roundtrip
 	$(MAKE) lint
 	$(MAKE) docs
 	$(MAKE) test-incremental
@@ -699,6 +704,11 @@ release-check:
 	$(MAKE) test-identity-session-vm
 	$(MAKE) test-unix-metadata-unit
 	$(MAKE) test-unix-metadata-vm
+	$(MAKE) test-ext4-xattr-unit
+	$(MAKE) test-ext4-xattr-fixtures
+	$(MAKE) test-ext4-xattr-vm
+	$(MAKE) test-ext4-xattr-mutations
+	$(MAKE) test-ext4-xattr-roundtrip
 	$(MAKE) test-incremental
 	$(MAKE) test-crypto-frames
 	$(MAKE) test-storage-stress
@@ -818,13 +828,17 @@ test-ext4-read-equivalence:
 	$(BUILD_ENV) go test -count=1 -timeout 5m ./tools/ext4equivalence/...
 
 test-ext4-concurrency: test-ext4-read-equivalence
-	$(BUILD_ENV) go test -race -count=1 -timeout 60m ./userspace/ext4 ./userspace/cmd/ext4
+	# TestXattrCrashCuts runs 80 deterministic recovery/verifyVolume cuts and is
+	# not a concurrency test; under the race detector it alone outlasts the
+	# package timeout. It stays in test-ext4-unit and test-ext4-xattr-unit, and
+	# its exported cuts are checked independently by test-ext4-xattr-mutations.
+	$(BUILD_ENV) go test -race -count=1 -timeout 60m -skip '^TestXattrCrashCuts$$' ./userspace/ext4 ./userspace/cmd/ext4
 
 test-ext4-mutations:
 	$(BUILD_ENV) tools/ext4fixture/check-mutations.sh
 
 test-ext4-stress:
-	$(BUILD_ENV) GOOS_STORAGE_STRESS=1 go test -count=1 -timeout 60m -run 'RandomMetadataDamage|PowerCutRecovery|PowerCutBatched' ./userspace/ext4
+	$(BUILD_ENV) GOOS_STORAGE_STRESS=1 go test -count=1 -timeout 60m -run 'RandomMetadataDamage|PowerCutRecovery|PowerCutBatched|TestXattrCrashCuts|TestAcceptanceXattrSharedCrashCuts' ./userspace/ext4
 
 test-partitions:
 	$(BUILD_ENV) go test -count=1 ./userspace/partition ./userspace/block ./internal/imagefixture
@@ -1004,6 +1018,39 @@ test-unix-metadata-vm:
 	@$(MAKE) --no-print-directory iso system-tree VALIDATION=1
 	@MEMORY=$(MEMORY) tests/boot/unix-metadata.sh $(ISO) $(OVMF_CODE) $(BUILD_DIR)/unix-metadata
 	@tools/ext4fixture/check-unix-metadata.sh $(BUILD_DIR)/unix-metadata
+
+.PHONY: test-ext4-xattr-unit test-ext4-xattr-fixtures test-ext4-xattr-vm test-ext4-xattr-mutations test-ext4-xattr-roundtrip
+# M7 extended attribute writer (ADR 0236): host proof of name/flag rules,
+# inode-body and external placement, checksums and hashes, shared-block
+# copy-on-write, reference counts and free, ENOSPC rollback, crash cuts,
+# namespace authority, fsproto/GVF1 codecs, Linux ABI and native command.
+test-ext4-xattr-unit:
+	$(BUILD_ENV) go test -count=1 ./kernel/ramfs ./kernel/vfs ./kernel/compat/linux ./kernel/compat/linux/abi ./userspace/fsproto ./userspace/ext4 ./userspace/ext4vol ./userspace/vfs ./userspace/commands ./tools/commands ./userspace/bin/xattr ./userspace/cmd/init ./userspace/linux
+
+# Pinned xattr-mixed and xattr-shared fixtures: e2fsck -fn, raw headers and
+# values, and the Linux-created shared block with reference count 2.
+test-ext4-xattr-fixtures:
+	tools/ext4fixture/check-xattr-fixture.sh
+
+# M7 guest interoperability gate: native xattr commands and abi-probe xattr
+# on real ext4 partitions, shared-block COW and free, clean unmount, then
+# pinned debugfs and e2fsck -fn on the extracted partitions.
+test-ext4-xattr-vm:
+	@$(MAKE) --no-print-directory iso system-tree VALIDATION=1
+	@MEMORY=$(MEMORY) tests/boot/ext4-xattr.sh $(ISO) $(OVMF_CODE) $(BUILD_DIR)/ext4-xattr
+	@tools/ext4fixture/check-xattr.sh $(BUILD_DIR)/ext4-xattr
+
+# Exported xattr-mutated and crash-cut images checked independently by
+# pinned e2fsprogs: clean images with e2fsck -fn, crash cuts replayed with
+# e2fsck -fy and compared with GoOS recovery.
+test-ext4-xattr-mutations:
+	$(BUILD_ENV) tools/ext4fixture/check-xattr-mutations.sh
+
+# Linux 6.12 -> GoOS -> Linux 6.12 -> GoOS xattr round trip with pinned
+# debugfs and e2fsck -fn at every clean handoff.
+test-ext4-xattr-roundtrip:
+	@$(MAKE) --no-print-directory iso system-tree VALIDATION=1
+	@MEMORY=$(MEMORY) tests/boot/ext4-xattr-roundtrip.sh $(ISO) $(OVMF_CODE) $(BUILD_DIR)/ext4-xattr-roundtrip
 
 test-ext4-read-restart:
 	@$(MAKE) --no-print-directory iso system-tree VALIDATION=1 EXT4_RESTART_GATE=1

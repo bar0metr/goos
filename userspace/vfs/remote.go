@@ -591,6 +591,158 @@ func (remote *Remote) SetMetadata(id ramfs.NodeID, change ramfs.MetadataChange) 
 	return status
 }
 
+// xattrName copies a full extended attribute name into the remote's bounded
+// scratch buffer. The request carries it inline in the message; a full name
+// is at most 255 bytes.
+func (remote *Remote) xattrName(name []byte) ([]byte, bool) {
+	if !ramfs.ValidXattrName(name) {
+		return nil, false
+	}
+	size := copy(remote.name[:], name)
+	return remote.name[:size], true
+}
+
+// releaseXattrRun drops the slots an extended attribute transfer claimed.
+// They never hold cached file data; dropping them keeps the cache index clean
+// on every success and failure path.
+func (remote *Remote) releaseXattrRun(start, count int) {
+	for index := 0; index < count; index++ {
+		remote.pages.Drop(start + index)
+	}
+}
+
+// GetXattr asks the service for the value of name on id. target is the
+// caller's bounded buffer. When the value is longer than target the required
+// length is returned with StatusOK and no bytes are copied.
+func (remote *Remote) GetXattr(id ramfs.NodeID, name []byte, target []byte) (int, ramfs.Status) {
+	full, ok := remote.xattrName(name)
+	if !ok {
+		return 0, ramfs.StatusInvalidArgument
+	}
+	capacity := len(target)
+	if capacity > ramfs.MaxXattrValue {
+		capacity = ramfs.MaxXattrValue
+	}
+	request := fsproto.Request{Operation: fsproto.OperationGetXattr, Node: id, Name: full, Size: uint32(capacity)}
+	if capacity == 0 {
+		reply, status := remote.call(request)
+		if status != ramfs.StatusOK {
+			return 0, status
+		}
+		if reply.Value > ramfs.MaxXattrValue {
+			remote.forgetAll()
+			return 0, ramfs.StatusIOError
+		}
+		return int(reply.Value), ramfs.StatusOK
+	}
+	if !remote.pages.Ready() {
+		return 0, ramfs.StatusUnsupported
+	}
+	count := (capacity + fsproto.PageSize - 1) / fsproto.PageSize
+	start := remote.pages.ClaimRun(count)
+	request.Slot = uint32(start)
+	reply, status := remote.call(request)
+	if status != ramfs.StatusOK {
+		remote.releaseXattrRun(start, count)
+		return 0, status
+	}
+	if reply.Value > ramfs.MaxXattrValue {
+		remote.forgetAll()
+		remote.releaseXattrRun(start, count)
+		return 0, ramfs.StatusIOError
+	}
+	required := int(reply.Value)
+	if required <= capacity {
+		copy(target[:required], remote.pages.Run(start, count)[:required])
+	}
+	remote.releaseXattrRun(start, count)
+	return required, ramfs.StatusOK
+}
+
+// ListXattr asks the service for id's NUL-terminated extended attribute
+// names. target is the caller's bounded buffer; a short buffer returns the
+// required length with StatusOK and copies nothing.
+func (remote *Remote) ListXattr(id ramfs.NodeID, target []byte) (int, ramfs.Status) {
+	capacity := len(target)
+	if capacity > ramfs.MaxXattrList {
+		capacity = ramfs.MaxXattrList
+	}
+	request := fsproto.Request{Operation: fsproto.OperationListXattr, Node: id, Size: uint32(capacity)}
+	if capacity == 0 {
+		reply, status := remote.call(request)
+		if status != ramfs.StatusOK {
+			return 0, status
+		}
+		if reply.Value > ramfs.MaxXattrList {
+			remote.forgetAll()
+			return 0, ramfs.StatusIOError
+		}
+		return int(reply.Value), ramfs.StatusOK
+	}
+	if !remote.pages.Ready() {
+		return 0, ramfs.StatusUnsupported
+	}
+	count := (capacity + fsproto.PageSize - 1) / fsproto.PageSize
+	start := remote.pages.ClaimRun(count)
+	request.Slot = uint32(start)
+	reply, status := remote.call(request)
+	if status != ramfs.StatusOK {
+		remote.releaseXattrRun(start, count)
+		return 0, status
+	}
+	if reply.Value > ramfs.MaxXattrList {
+		remote.forgetAll()
+		remote.releaseXattrRun(start, count)
+		return 0, ramfs.StatusIOError
+	}
+	required := int(reply.Value)
+	if required <= capacity {
+		copy(target[:required], remote.pages.Run(start, count)[:required])
+	}
+	remote.releaseXattrRun(start, count)
+	return required, ramfs.StatusOK
+}
+
+// SetXattr sets name on id to value under flags. The value moves through a
+// claimed run of cache slots and the slots are released on every path.
+func (remote *Remote) SetXattr(id ramfs.NodeID, name []byte, value []byte, flags ramfs.XattrFlags) ramfs.Status {
+	if !flags.Valid() || len(value) > ramfs.MaxXattrValue {
+		return ramfs.StatusInvalidArgument
+	}
+	full, ok := remote.xattrName(name)
+	if !ok {
+		return ramfs.StatusInvalidArgument
+	}
+	request := fsproto.Request{Operation: fsproto.OperationSetXattr, Node: id, Name: full, Size: uint32(len(value)), XattrFlags: flags}
+	if len(value) == 0 {
+		_, status := remote.call(request)
+		remote.forget(id)
+		return status
+	}
+	if !remote.pages.Ready() {
+		return ramfs.StatusUnsupported
+	}
+	count := (len(value) + fsproto.PageSize - 1) / fsproto.PageSize
+	start := remote.pages.ClaimRun(count)
+	request.Slot = uint32(start)
+	copy(remote.pages.Run(start, count)[:len(value)], value)
+	_, status := remote.call(request)
+	remote.releaseXattrRun(start, count)
+	remote.forget(id)
+	return status
+}
+
+// RemoveXattr removes name from id.
+func (remote *Remote) RemoveXattr(id ramfs.NodeID, name []byte) ramfs.Status {
+	full, ok := remote.xattrName(name)
+	if !ok {
+		return ramfs.StatusInvalidArgument
+	}
+	_, status := remote.call(fsproto.Request{Operation: fsproto.OperationRemoveXattr, Node: id, Name: full})
+	remote.forget(id)
+	return status
+}
+
 func (remote *Remote) Stat(id ramfs.NodeID) (ramfs.Stat, ramfs.Status) {
 	if stat, known := remote.cached(id); known {
 		return stat, ramfs.StatusOK

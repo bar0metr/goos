@@ -72,10 +72,15 @@ const (
 	// ownership within its ordinary write scope. It is local-only, independent
 	// of identity administration, and is never inferred from UID or GID.
 	GrantMetadataAdmin
+	// GrantXattrAdmin asks PID 1 for a local VFS session that may read and
+	// mutate the privileged extended attribute namespaces within its ordinary
+	// read and write scope. It is independent of metadata administration and
+	// never inferred from UID, mode, groups or existing attributes.
+	GrantXattrAdmin
 
 	knownGrants = GrantVFS | GrantBlockCheck | GrantTerminal | GrantLaunch | GrantNetworkPing | GrantNetworkAdmin |
 		GrantResolve | GrantResolveAdmin | GrantUDP | GrantTCP | GrantRemote | GrantHostname | GrantTCPBulk | GrantTCPRing |
-		GrantUDPRing | GrantIdentityAdmin | GrantIdentityLookup | GrantMetadataAdmin
+		GrantUDPRing | GrantIdentityAdmin | GrantIdentityLookup | GrantMetadataAdmin | GrantXattrAdmin
 )
 
 // RemoteGrantAllowlist is the ceiling of grants an admitted remote account
@@ -124,8 +129,9 @@ const (
 	// format is refused (ADR 0175). Format 7 adds the exact-key hostname grant,
 	// format 8 the GTCP 3 session grant, format 9 the GTCP 4 one, format 10
 	// the GUDP 3 one, format 11 the identity-admin one, format 12 the
-	// identity-lookup one, format 13 the local metadata-admin one.
-	IndexFormat = 13
+	// identity-lookup one, format 13 the local metadata-admin one, format 14
+	// the local xattr-admin one.
+	IndexFormat = 14
 )
 
 // Entry is one decoded index line. Its byte slices alias the index.

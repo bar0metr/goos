@@ -36,8 +36,9 @@ const (
 	// rename and replace that name their source, and the clean unmount
 	// (ADR 0226); version 15 adds the resolved creation context (mode, UID,
 	// GID) to create, mkdir, and symlink requests (ADR 0234); version 16 adds
-	// an explicit mask and values for Unix metadata mutation (M6).
-	Version = uint16(16)
+	// an explicit mask and values for Unix metadata mutation (M6); version 17
+	// adds bounded extended attribute get, list, set and remove.
+	Version = uint16(17)
 	// RequestDeadline bounds one exchange. A filesystem service that stalls
 	// surfaces as an I/O error on its mounts rather than a hung namespace. It
 	// is above the block protocol's own deadline, so a slow device is reported
@@ -122,6 +123,19 @@ const (
 	// OperationUnmount makes the volume clean on disk and ends every later
 	// request with an I/O error. The VFS sends it once no file is open.
 	OperationUnmount
+	// OperationGetXattr copies the value of the named extended attribute of
+	// Node into the request's slot, at most Size bytes; the reply's Value is
+	// the value's full length. When Value exceeds Size nothing is copied.
+	OperationGetXattr
+	// OperationListXattr copies Node's NUL-terminated extended attribute
+	// names into the request's slot, at most Size bytes; the reply's Value is
+	// the full list length.
+	OperationListXattr
+	// OperationSetXattr sets the named extended attribute of Node to the Size
+	// bytes in the request's slot, under the create/replace flags.
+	OperationSetXattr
+	// OperationRemoveXattr removes the named extended attribute of Node.
+	OperationRemoveXattr
 )
 
 // MetadataRequest builds the request that applies change to id.
@@ -157,7 +171,9 @@ type Request struct {
 	Create ramfs.CreateContext
 	// Metadata is nonzero only for OperationSetMetadata.
 	Metadata ramfs.MetadataChange
-	Name     []byte
+	// XattrFlags are the create/replace flags of OperationSetXattr.
+	XattrFlags ramfs.XattrFlags
+	Name       []byte
 }
 
 // Reply answers the request with the same correlation.
@@ -192,6 +208,8 @@ type Reply struct {
 func validTransfer(request Request) bool {
 	switch request.Operation {
 	case OperationRead, OperationWrite:
+		return request.Slot < CachePages && request.Size != 0 &&
+			request.Offset%PageSize+uint64(request.Size) <= uint64(CachePages-request.Slot)*PageSize
 	case OperationReadLink, OperationSymlink:
 		// A link target is one slot's worth at most, at its start.
 		return request.Slot < CachePages && request.Offset == 0 && request.Size != 0 && request.Size <= ramfs.MaxLinkTarget
@@ -199,11 +217,42 @@ func validTransfer(request Request) bool {
 		// Offset names the source directory; the source name fills the
 		// start of the slot.
 		return request.Slot < CachePages && request.Offset != 0 && request.Size != 0 && request.Size <= ramfs.MaxName
+	case OperationGetXattr, OperationListXattr, OperationSetXattr:
+		if request.Size == 0 {
+			return request.Slot == 0 && request.Offset == 0
+		}
+		return request.Slot < CachePages && request.Offset == 0 && request.Size <= ramfs.MaxXattrValue &&
+			uint64(request.Size) <= uint64(CachePages-request.Slot)*PageSize
+	case OperationRemoveXattr:
+		return request.Slot == 0 && request.Offset == 0 && request.Size == 0
 	default:
 		return request.Slot == 0
 	}
-	return request.Slot < CachePages && request.Size != 0 &&
-		request.Offset%PageSize+uint64(request.Size) <= uint64(CachePages-request.Slot)*PageSize
+}
+
+// validXattrRequest checks the fields the extended attribute operations use.
+// A name travels in Name; the other request fields stay zero.
+func validXattrRequest(request Request) bool {
+	switch request.Operation {
+	case OperationGetXattr, OperationListXattr, OperationSetXattr, OperationRemoveXattr:
+	default:
+		return request.XattrFlags == 0
+	}
+	if request.Parent != 0 || request.Metadata != (ramfs.MetadataChange{}) || request.Create != (ramfs.CreateContext{}) ||
+		request.Size > ramfs.MaxXattrValue {
+		return false
+	}
+	switch request.Operation {
+	case OperationListXattr:
+		return len(request.Name) == 0 && request.XattrFlags == 0
+	case OperationGetXattr:
+		return ramfs.ValidXattrName(request.Name) && request.XattrFlags == 0
+	case OperationSetXattr:
+		return ramfs.ValidXattrName(request.Name) && request.XattrFlags.Valid()
+	case OperationRemoveXattr:
+		return ramfs.ValidXattrName(request.Name) && request.XattrFlags == 0
+	}
+	return true
 }
 
 // SlotBytes returns the bytes of cache a read or write moves: Size bytes at
@@ -216,6 +265,7 @@ func SlotBytes(cache []byte, request Request) ([]byte, bool) {
 	switch request.Operation {
 	case OperationRead, OperationWrite, OperationReadLink, OperationSymlink:
 		start += request.Offset % PageSize
+	case OperationGetXattr, OperationListXattr, OperationSetXattr:
 	case OperationRenameEntry, OperationReplaceEntry:
 	default:
 		return nil, false
@@ -224,7 +274,22 @@ func SlotBytes(cache []byte, request Request) ([]byte, bool) {
 }
 
 func validOperation(operation Operation) bool {
-	return operation >= OperationMount && operation <= OperationUnmount
+	return operation >= OperationMount && operation <= OperationRemoveXattr
+}
+
+// ValidOperation reports whether operation belongs to this protocol version.
+// A service uses it to answer a malformed request for a known operation
+// rather than dropping the exchange.
+func ValidOperation(operation Operation) bool { return validOperation(operation) }
+
+// isXattrOperation reports whether operation is one of the extended attribute
+// operations. Their name is a full attribute name, not a directory component.
+func isXattrOperation(operation Operation) bool {
+	switch operation {
+	case OperationGetXattr, OperationListXattr, OperationSetXattr, OperationRemoveXattr:
+		return true
+	}
+	return false
 }
 
 // validName accepts an empty name, for operations that take none, or one a
@@ -242,10 +307,11 @@ func validName(name []byte) bool {
 // cache mapping.
 func EncodeRequest(request Request, correlation uint64, message *ipc.Message, cache []byte) bool {
 	if message == nil || correlation == 0 || !validOperation(request.Operation) || len(request.Name) > ramfs.MaxName ||
-		!validName(request.Name) || !validTransfer(request) || !request.Create.Valid() ||
+		!isXattrOperation(request.Operation) && !validName(request.Name) || !validTransfer(request) || !request.Create.Valid() ||
 		request.Create != (ramfs.CreateContext{}) && request.Operation != OperationCreate && request.Operation != OperationMkdir && request.Operation != OperationSymlink ||
 		request.Metadata != (ramfs.MetadataChange{}) && request.Operation != OperationSetMetadata ||
-		request.Operation == OperationSetMetadata && !request.Metadata.Valid() {
+		request.Operation == OperationSetMetadata && !request.Metadata.Valid() ||
+		!validXattrRequest(request) {
 		return false
 	}
 	inline := len(request.Name) <= maxRequestName
@@ -263,6 +329,7 @@ func EncodeRequest(request Request, correlation uint64, message *ipc.Message, ca
 	binary.LittleEndian.PutUint64(payload[16:], uint64(request.Parent))
 	binary.LittleEndian.PutUint64(payload[24:], request.Offset)
 	binary.LittleEndian.PutUint32(payload[32:], request.Size)
+	payload[36] = byte(request.XattrFlags)
 	binary.LittleEndian.PutUint16(payload[40:], request.Create.Mode)
 	binary.LittleEndian.PutUint32(payload[42:], request.Create.UID)
 	binary.LittleEndian.PutUint32(payload[46:], request.Create.GID)
@@ -286,16 +353,17 @@ func DecodeRequest(message *ipc.Message, cache []byte, name *[ramfs.MaxName]byte
 	payload := message.Payload[:]
 	nameSize := int(binary.LittleEndian.Uint16(payload[1:]))
 	cached := payload[3] == flagNameInCache
-	if payload[3]&^flagNameInCache != 0 || !zero(payload[36:40]) || payload[86]&^byte(7) != 0 || !zero(payload[87:96]) || nameSize > ramfs.MaxName {
+	if payload[3]&^flagNameInCache != 0 || payload[37] != 0 || payload[38] != 0 || payload[39] != 0 || payload[86]&^byte(7) != 0 || !zero(payload[87:96]) || nameSize > ramfs.MaxName {
 		return Request{}, false
 	}
 	request := Request{
-		Operation: Operation(payload[0]),
-		Slot:      binary.LittleEndian.Uint32(payload[4:]),
-		Node:      ramfs.NodeID(binary.LittleEndian.Uint64(payload[8:])),
-		Parent:    ramfs.NodeID(binary.LittleEndian.Uint64(payload[16:])),
-		Offset:    binary.LittleEndian.Uint64(payload[24:]),
-		Size:      binary.LittleEndian.Uint32(payload[32:]),
+		Operation:  Operation(payload[0]),
+		Slot:       binary.LittleEndian.Uint32(payload[4:]),
+		Node:       ramfs.NodeID(binary.LittleEndian.Uint64(payload[8:])),
+		Parent:     ramfs.NodeID(binary.LittleEndian.Uint64(payload[16:])),
+		Offset:     binary.LittleEndian.Uint64(payload[24:]),
+		Size:       binary.LittleEndian.Uint32(payload[32:]),
+		XattrFlags: ramfs.XattrFlags(payload[36]),
 		Create: ramfs.CreateContext{
 			Mode: binary.LittleEndian.Uint16(payload[40:]),
 			UID:  binary.LittleEndian.Uint32(payload[42:]),
@@ -318,10 +386,11 @@ func DecodeRequest(message *ipc.Message, cache []byte, name *[ramfs.MaxName]byte
 	default:
 		request.Name = payload[requestHeader : requestHeader+nameSize]
 	}
-	if !validOperation(request.Operation) || !validName(request.Name) || !validTransfer(request) || !request.Create.Valid() ||
+	if !validOperation(request.Operation) || !isXattrOperation(request.Operation) && !validName(request.Name) || !validTransfer(request) || !request.Create.Valid() ||
 		request.Create != (ramfs.CreateContext{}) && request.Operation != OperationCreate && request.Operation != OperationMkdir && request.Operation != OperationSymlink ||
 		request.Metadata != (ramfs.MetadataChange{}) && request.Operation != OperationSetMetadata ||
-		request.Operation == OperationSetMetadata && !request.Metadata.Valid() {
+		request.Operation == OperationSetMetadata && !request.Metadata.Valid() ||
+		!validXattrRequest(request) {
 		return Request{}, false
 	}
 	return request, true
@@ -365,7 +434,8 @@ func EncodeReply(reply Reply, correlation uint64, message *ipc.Message, cache []
 		reply.Kind > ramfs.LastKind || !reply.Unix.Valid(reply.Kind) || len(reply.Name) > ramfs.MaxName || !reply.Created.Valid() || !reply.Modified.Valid() ||
 		reply.Attributes > (ramfs.LastAttribute*2-1) || !reply.AttributesAvailable && reply.Attributes != 0 || !reply.Filesystem.Valid() ||
 		reply.Operation == OperationFilesystemInfo && len(reply.Name) > ramfs.MaxVolumeName || reply.Status == ramfs.StatusOK && reply.Operation == OperationFilesystemInfo && reply.Filesystem.Type == 0 ||
-		reply.Operation != OperationReadDirBatch && (reply.Count != 0 || reply.End) {
+		reply.Operation != OperationReadDirBatch && (reply.Count != 0 || reply.End) ||
+		!validXattrReply(reply.Operation, reply.Value, reply.Name) {
 		return false
 	}
 	inline := len(reply.Name) <= maxReplyName
@@ -476,7 +546,23 @@ func DecodeReply(message *ipc.Message, cache []byte, name *[ramfs.MaxName]byte) 
 		reply.Status == ramfs.StatusOK && reply.Operation == OperationFilesystemInfo && reply.Filesystem.Type == 0 {
 		return Reply{}, false
 	}
+	if !validXattrReply(reply.Operation, reply.Value, reply.Name) {
+		return Reply{}, false
+	}
 	return reply, true
+}
+
+// validXattrReply bounds the count and name an extended attribute reply may
+// carry. The value or name list itself travels in the file cache, not the
+// message.
+func validXattrReply(operation Operation, value uint64, name []byte) bool {
+	switch operation {
+	case OperationGetXattr, OperationListXattr:
+		return value <= ramfs.MaxXattrValue && len(name) == 0
+	case OperationSetXattr, OperationRemoveXattr:
+		return value == 0 && len(name) == 0
+	}
+	return true
 }
 
 // placeName writes a name to the name page.

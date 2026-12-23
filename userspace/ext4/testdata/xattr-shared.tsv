@@ -1,0 +1,6 @@
+# expected raw on-disk xattrs of xattr-shared; Linux-created shared block
+path	attr	storage	size	value
+/share-a	user.shared	block	700	sha256:21621978269b80aca10ad3e3e84843fef5b25cbe342046ef0b6b4711b770a44a
+/share-a	user.shared2	body	10	7368617265642d74776f
+/share-b	user.shared	block	700	sha256:21621978269b80aca10ad3e3e84843fef5b25cbe342046ef0b6b4711b770a44a
+/share-b	user.shared2	body	10	7368617265642d74776f

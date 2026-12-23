@@ -69,12 +69,20 @@ func openVFSSession() (handle.ID, string) {
 // path/scope policy is unchanged but which may additionally change numeric
 // ownership. Only a trusted installed command manifest reaches this path.
 func openMetadataAdminVFSSession() (handle.ID, string) {
+	return openAdminVFSSession(true, false)
+}
+
+// openAdminVFSSession asks VFS for a local session whose ordinary path/scope
+// policy is unchanged but which may additionally use the administrative
+// permissions the launch requested. Only a trusted installed command
+// manifest reaches this path.
+func openAdminVFSSession(metadataAdmin bool, xattrAdmin bool) (handle.ID, string) {
 	var pair [2]uint64
 	if !createChannel(&pair) {
 		return 0, "APP_CHANNEL_CREATE_FAILED"
 	}
 	correlation++
-	control, ok := vfs.AddSessionWithAuthorityRequest(handle.ID(pair[1]), vfs.Authority{MetadataAdmin: true}, correlation)
+	control, ok := vfs.AddSessionWithAuthorityRequest(handle.ID(pair[1]), vfs.Authority{MetadataAdmin: metadataAdmin, XattrAdmin: xattrAdmin}, correlation)
 	if !ok {
 		closePair(pair)
 		return 0, "APP_VFS_REQUEST_FAILED"
@@ -168,6 +176,7 @@ func launchExecutable(accountSession *terminalSession, executable supervisor.Exe
 	}
 	localLaunch := accountSession == nil || !accountSession.principalBound
 	useMetadataAdmin := grantable && localLaunch && grantsRequested&commands.GrantMetadataAdmin != 0
+	useXattrAdmin := grantable && localLaunch && grantsRequested&commands.GrantXattrAdmin != 0
 	useVFS := linuxProcess || grantable && grantsRequested&commands.GrantVFS != 0
 	remoteAdmin := handle.ID(0)
 	if grantable && grantsRequested&commands.GrantRemote != 0 {
@@ -295,8 +304,8 @@ func launchExecutable(accountSession *terminalSession, executable supervisor.Exe
 				return 0, 0, supervisor.LaunchCapabilityInstallFailed
 			}
 			session, reason = openAccountSession(authority, principalSessionIdentity(principal))
-		} else if useMetadataAdmin {
-			session, reason = openMetadataAdminVFSSession()
+		} else if useMetadataAdmin || useXattrAdmin {
+			session, reason = openAdminVFSSession(useMetadataAdmin, useXattrAdmin)
 		} else {
 			session, reason = openVFSSession()
 		}

@@ -68,6 +68,8 @@
  *                     so several processors run kernel code at once
  *   domains [tag]     files, a pipe, and fork in four threads, the lock
  *                     profile's workload; copies run with different tags
+ *   xattr DIR        extended attributes on a writable ext4 directory
+ *   xattr-ref DIR    print observed errno for xattr reference cases
  *
  * exhaust, isolation, and port-io make sense on GoOS only.
  */
@@ -5581,6 +5583,393 @@ static int granted(const char *base)
 	return report("granted", ok);
 }
 
+/* Extended attributes go through the raw syscalls so the probe sees the
+ * kernel's exact errors: x86_64 numbers 188..199, the same calls a libc
+ * makes. */
+#define XA_SETXATTR 188
+#define XA_LSETXATTR 189
+#define XA_FSETXATTR 190
+#define XA_GETXATTR 191
+#define XA_LGETXATTR 192
+#define XA_FGETXATTR 193
+#define XA_LISTXATTR 194
+#define XA_LLISTXATTR 195
+#define XA_FLISTXATTR 196
+#define XA_REMOVEXATTR 197
+#define XA_LREMOVEXATTR 198
+#define XA_FREMOVEXATTR 199
+#define XA_CREATE 1
+#define XA_REPLACE 2
+
+static long xa_set(const char *path, const char *name, const void *value, size_t size, int flags)
+{
+	errno = 0;
+	return syscall(XA_SETXATTR, path, name, value, size, flags);
+}
+static long xa_lset(const char *path, const char *name, const void *value, size_t size, int flags)
+{
+	errno = 0;
+	return syscall(XA_LSETXATTR, path, name, value, size, flags);
+}
+static long xa_fset(int fd, const char *name, const void *value, size_t size, int flags)
+{
+	errno = 0;
+	return syscall(XA_FSETXATTR, fd, name, value, size, flags);
+}
+static long xa_get(const char *path, const char *name, void *value, size_t size)
+{
+	errno = 0;
+	return syscall(XA_GETXATTR, path, name, value, size);
+}
+static long xa_lget(const char *path, const char *name, void *value, size_t size)
+{
+	errno = 0;
+	return syscall(XA_LGETXATTR, path, name, value, size);
+}
+static long xa_fget(int fd, const char *name, void *value, size_t size)
+{
+	errno = 0;
+	return syscall(XA_FGETXATTR, fd, name, value, size);
+}
+static long xa_list(const char *path, void *list, size_t size)
+{
+	errno = 0;
+	return syscall(XA_LISTXATTR, path, list, size);
+}
+static long xa_llist(const char *path, void *list, size_t size)
+{
+	errno = 0;
+	return syscall(XA_LLISTXATTR, path, list, size);
+}
+static long xa_flist(int fd, void *list, size_t size)
+{
+	errno = 0;
+	return syscall(XA_FLISTXATTR, fd, list, size);
+}
+static long xa_remove(const char *path, const char *name)
+{
+	errno = 0;
+	return syscall(XA_REMOVEXATTR, path, name);
+}
+static long xa_lremove(const char *path, const char *name)
+{
+	errno = 0;
+	return syscall(XA_LREMOVEXATTR, path, name);
+}
+static long xa_fremove(int fd, const char *name)
+{
+	errno = 0;
+	return syscall(XA_FREMOVEXATTR, fd, name);
+}
+
+static int xa_list_has(const char *list, long len, const char *name)
+{
+	size_t want = strlen(name);
+	long at = 0;
+
+	if (len <= 0)
+		return 0;
+	while (at < len) {
+		size_t here = 0;
+		while (at + (long)here < len && list[at + (long)here] != '\0')
+			here++;
+		if (here == want && !memcmp(list + at, name, want))
+			return 1;
+		if (here == 0)
+			break;
+		at += (long)here + 1;
+	}
+	return 0;
+}
+
+/* xattr_test exercises the Linux extended-attribute calls on a writable
+ * ext4 directory: path, no-follow and fd forms; create/replace flags;
+ * missing, empty, binary, large and short-buffer results; invalid flags,
+ * oversize values, bad pointers and bad descriptors; a live fd across rename
+ * and replacement; symlink following rules; and (on GoOS) the privileged
+ * namespace denial of a process without xattr-admin. It leaves xa-kept and
+ * the symlink xa-link for the independent debugfs/e2fsck checker. */
+static int xattr_test(const char *base)
+{
+	int failed_line = 0;
+	int ok = 1;
+	int fd = -1, live = -1, made = -1, kept = -1;
+	static char huge[65537];
+	static char list[1024];
+	static char got[700];
+	char large[600];
+	char buf[64];
+	static const unsigned char binary[11] = {
+		0x00, 0x01, 0x02, 0x7f, 0x80, 0xfe, 0xff, 0x10, 0x20, 0x30, 0x40};
+	long n, required;
+
+#define XA_OK(cond) do { \
+	if (!(cond)) { \
+		if (!failed_line) failed_line = __LINE__; \
+		ok = 0; \
+	} \
+} while (0)
+
+	if (geteuid() == 0 && (setgid(1000) != 0 || setuid(1000) != 0))
+		return 1;
+	if (chdir(base) != 0)
+		return 1;
+	unlink("xa-file");
+	unlink("xa-link");
+	unlink("xa-kept");
+	unlink("xa-live-old");
+	unlink("xa-live-new");
+	memset(large, 'L', sizeof large);
+	memset(huge, 'H', sizeof huge);
+
+	fd = open("xa-file", O_CREAT | O_RDWR | O_TRUNC, 0644);
+	XA_OK(fd >= 0);
+	if (fd < 0)
+		goto out;
+	XA_OK(xa_list("xa-file", list, sizeof list) == 0);
+
+	/* create/replace, missing versus empty, size-only and short buffers */
+	XA_OK(xa_set("xa-file", "user.one", "first", 5, 0) == 0);
+	XA_OK(xa_get("xa-file", "user.one", NULL, 0) == 5);
+	memset(buf, 0x5a, sizeof buf);
+	XA_OK(xa_get("xa-file", "user.one", buf, 4) == -1 && errno == ERANGE);
+	XA_OK((unsigned char)buf[4] == 0x5a);
+	n = xa_get("xa-file", "user.one", buf, sizeof buf);
+	XA_OK(n == 5 && !memcmp(buf, "first", 5));
+	XA_OK(xa_set("xa-file", "user.one", "again", 5, XA_CREATE) == -1 && errno == EEXIST);
+	XA_OK(xa_get("xa-file", "user.one", buf, sizeof buf) == 5 && !memcmp(buf, "first", 5));
+	XA_OK(xa_set("xa-file", "user.absent", "x", 1, XA_REPLACE) == -1 && errno == ENODATA);
+	XA_OK(xa_set("xa-file", "user.created", "made", 4, XA_CREATE) == 0);
+	XA_OK(xa_set("xa-file", "user.created", "replaced", 8, XA_REPLACE) == 0);
+	XA_OK(xa_get("xa-file", "user.created", buf, sizeof buf) == 8 && !memcmp(buf, "replaced", 8));
+	/* Linux passes both bits to the filesystem: an existing attribute wins
+	 * the XATTR_CREATE check (EEXIST), a missing one the XATTR_REPLACE check
+	 * (ENODATA). Only unknown flag bits are EINVAL in the VFS. */
+	XA_OK(xa_set("xa-file", "user.both", "x", 1, XA_CREATE | XA_REPLACE) == -1 && errno == ENODATA);
+	XA_OK(xa_set("xa-file", "user.created", "x", 1, XA_CREATE | XA_REPLACE) == -1 && errno == EEXIST);
+	XA_OK(xa_get("xa-file", "user.created", buf, sizeof buf) == 8 && !memcmp(buf, "replaced", 8));
+	XA_OK(xa_set("xa-file", "user.badflag", "x", 1, 0x100) == -1 && errno == EINVAL);
+	XA_OK(xa_get("xa-file", "user.none", buf, sizeof buf) == -1 && errno == ENODATA);
+	XA_OK(xa_remove("xa-file", "user.none") == -1 && errno == ENODATA);
+
+	XA_OK(xa_set("xa-file", "user.empty", "", 0, 0) == 0);
+	XA_OK(xa_get("xa-file", "user.empty", NULL, 0) == 0);
+	XA_OK(xa_get("xa-file", "user.empty", buf, 1) == 0);
+	XA_OK(xa_set("xa-file", "user.binary", binary, sizeof binary, 0) == 0);
+	XA_OK(xa_get("xa-file", "user.binary", NULL, 0) == (long)sizeof binary);
+	XA_OK(xa_get("xa-file", "user.binary", got, sizeof got) == (long)sizeof binary &&
+	      !memcmp(got, binary, sizeof binary));
+	XA_OK(xa_set("xa-file", "user.large", large, sizeof large, 0) == 0);
+	XA_OK(xa_get("xa-file", "user.large", NULL, 0) == (long)sizeof large);
+	XA_OK(xa_get("xa-file", "user.large", buf, sizeof buf) == -1 && errno == ERANGE);
+	XA_OK(xa_get("xa-file", "user.large", got, sizeof got) == (long)sizeof large &&
+	      !memcmp(got, large, sizeof large));
+
+	required = xa_list("xa-file", NULL, 0);
+	XA_OK(required > 0 && required < (long)sizeof list);
+	if (required > 0) {
+		XA_OK(xa_list("xa-file", list, (size_t)required - 1) == -1 && errno == ERANGE);
+		n = xa_list("xa-file", list, (size_t)required);
+		XA_OK(n == required && list[n - 1] == '\0');
+		XA_OK(xa_list_has(list, n, "user.created") && xa_list_has(list, n, "user.empty") &&
+		      xa_list_has(list, n, "user.binary") && xa_list_has(list, n, "user.large") &&
+		      xa_list_has(list, n, "user.one"));
+	}
+	XA_OK(xa_remove("xa-file", "user.one") == 0);
+	XA_OK(xa_get("xa-file", "user.one", buf, sizeof buf) == -1 && errno == ENODATA);
+	n = xa_list("xa-file", list, sizeof list);
+	XA_OK(n > 0 && list[n - 1] == '\0' && !xa_list_has(list, n, "user.one"));
+
+	/* bad pointers and oversized values fail before anything changes */
+	XA_OK(xa_get("xa-file", "user.created", (void *)1, 8) == -1 && errno == EFAULT);
+	XA_OK(xa_set("xa-file", "user.fault", (void *)1, 1, 0) == -1 && errno == EFAULT);
+	XA_OK(xa_get("xa-file", "user.fault", buf, sizeof buf) == -1 && errno == ENODATA);
+	XA_OK(xa_set("xa-file", "user.huge", huge, sizeof huge, 0) == -1 && errno == E2BIG);
+	XA_OK(xa_get("xa-file", "user.huge", buf, sizeof buf) == -1 && errno == ENODATA);
+
+	/* fd forms follow the live object across rename and replacement */
+	live = open("xa-live-old", O_CREAT | O_RDWR | O_TRUNC, 0644);
+	XA_OK(live >= 0);
+	if (live >= 0) {
+		XA_OK(xa_fset(live, "user.fd", "old", 3, 0) == 0);
+		XA_OK(xa_fget(live, "user.fd", buf, sizeof buf) == 3 && !memcmp(buf, "old", 3));
+		XA_OK(xa_flist(live, NULL, 0) > 0);
+		XA_OK(rename("xa-live-old", "xa-live-new") == 0);
+		made = open("xa-live-old", O_CREAT | O_EXCL | O_RDWR, 0644);
+		XA_OK(made >= 0);
+		XA_OK(xa_set("xa-live-old", "user.fd", "new", 3, 0) == 0);
+		XA_OK(xa_fget(live, "user.fd", buf, sizeof buf) == 3 && !memcmp(buf, "old", 3));
+		XA_OK(xa_fset(live, "user.fd2", "live", 4, 0) == 0);
+		XA_OK(xa_get("xa-live-new", "user.fd2", buf, sizeof buf) == 4 && !memcmp(buf, "live", 4));
+		XA_OK(xa_get("xa-live-old", "user.fd2", buf, sizeof buf) == -1 && errno == ENODATA);
+		XA_OK(xa_fremove(live, "user.fd2") == 0);
+		XA_OK(xa_get("xa-live-new", "user.fd2", buf, sizeof buf) == -1 && errno == ENODATA);
+		XA_OK(xa_get("xa-live-new", "user.fd", buf, sizeof buf) == 3 && !memcmp(buf, "old", 3));
+		XA_OK(xa_get("xa-live-old", "user.fd", buf, sizeof buf) == 3 && !memcmp(buf, "new", 3));
+		close(live);
+		live = -1;
+	}
+	if (made >= 0) {
+		close(made);
+		made = -1;
+	}
+	XA_OK(xa_fget(42, "user.fd", buf, sizeof buf) == -1 && errno == EBADF);
+	XA_OK(xa_fset(42, "user.fd", "x", 1, 0) == -1 && errno == EBADF);
+	XA_OK(xa_fremove(42, "user.fd") == -1 && errno == EBADF);
+
+	/* path forms follow a symlink; l* forms address the link itself.
+	 * Linux and GoOS agree: user.* on a symlink is unavailable for get
+	 * and list (ENODATA / empty) and refused for set/remove (EPERM). */
+	XA_OK(symlink("xa-file", "xa-link") == 0);
+	XA_OK(xa_set("xa-link", "user.through", "value", 5, 0) == 0);
+	XA_OK(xa_get("xa-link", "user.through", buf, sizeof buf) == 5 && !memcmp(buf, "value", 5));
+	XA_OK(xa_get("xa-file", "user.through", buf, sizeof buf) == 5 && !memcmp(buf, "value", 5));
+	XA_OK(xa_lget("xa-link", "user.through", buf, sizeof buf) == -1 && errno == ENODATA);
+	XA_OK(xa_llist("xa-link", buf, sizeof buf) == 0);
+	XA_OK(xa_lset("xa-link", "user.sym", "x", 1, 0) == -1 && errno == EPERM);
+	XA_OK(xa_lget("xa-link", "user.sym", buf, sizeof buf) == -1 && errno == ENODATA);
+	XA_OK(xa_lremove("xa-link", "user.sym") == -1 && errno == EPERM);
+	XA_OK(xa_get("xa-file", "user.sym", buf, sizeof buf) == -1 && errno == ENODATA);
+
+	/* Privileged namespaces need xattr-admin on GoOS. On a real Linux
+	 * kernel the VFS reports ENODATA for some unprivileged reads and
+	 * EOPNOTSUPP for unregistered namespaces; xattr-ref records those
+	 * differences, while GoOS must refuse every privileged access with
+	 * EPERM. */
+	if (on_goos()) {
+		static const char *const privileged[] = {
+			"trusted.t", "security.s", "system.s",
+			"system.posix_acl_access", "system.posix_acl_default",
+			"system.richacl"};
+		for (size_t index = 0; index < sizeof privileged / sizeof privileged[0]; index++) {
+			const char *name = privileged[index];
+			XA_OK(xa_set("xa-file", name, "v", 1, 0) == -1 && errno == EPERM);
+			XA_OK(xa_get("xa-file", name, buf, sizeof buf) == -1 && errno == EPERM);
+			XA_OK(xa_remove("xa-file", name) == -1 && errno == EPERM);
+		}
+	}
+
+	/* Leave deterministic attributes and a symlink for debugfs/e2fsck. */
+	close(fd);
+	fd = -1;
+	unlink("xa-file");
+	unlink("xa-live-old");
+	unlink("xa-live-new");
+	unlink("xa-link");
+	kept = open("xa-kept", O_CREAT | O_RDWR | O_TRUNC, 0644);
+	XA_OK(kept >= 0);
+	if (kept >= 0) {
+		XA_OK(write(kept, "kept\n", 5) == 5);
+		close(kept);
+		kept = -1;
+	}
+	XA_OK(xa_set("xa-kept", "user.keep", "kept-inline", 11, 0) == 0);
+	XA_OK(xa_set("xa-kept", "user.empty", "", 0, 0) == 0);
+	XA_OK(xa_set("xa-kept", "user.binary", binary, sizeof binary, 0) == 0);
+	XA_OK(xa_set("xa-kept", "user.large", large, sizeof large, 0) == 0);
+	XA_OK(xa_set("xa-kept", "user.link", "follow-target", 13, 0) == 0);
+	XA_OK(symlink("xa-kept", "xa-link") == 0);
+
+out:
+	if (kept >= 0)
+		close(kept);
+	if (made >= 0)
+		close(made);
+	if (live >= 0)
+		close(live);
+	if (fd >= 0)
+		close(fd);
+	if (failed_line)
+		printf("%s failed at line %d\n", "xattr", failed_line);
+	return report("xattr", ok);
+#undef XA_OK
+}
+
+/* xattr_ref runs the boundary and namespace cases and prints the exact
+ * result or errno each call returns. Run it on a real Linux kernel to pin
+ * expectations; it asserts nothing and leaves no files behind. */
+static int xattr_ref(const char *base)
+{
+	static char buf[64];
+	static char huge[65537];
+	char longname[257];
+	int fd = -1;
+
+#define REF(label, call) do { \
+	long ref_result = (call); \
+	int ref_errno = errno; \
+	if (ref_result == -1) \
+		printf("ref %s result=-1 errno=%d\n", label, ref_errno); \
+	else \
+		printf("ref %s result=%ld errno=%d\n", label, ref_result, ref_errno); \
+} while (0)
+
+	if (geteuid() == 0 && (setgid(1000) != 0 || setuid(1000) != 0))
+		return 1;
+	if (chdir(base) != 0)
+		return 1;
+	unlink("xa-ref-file");
+	unlink("xa-ref-link");
+	memset(huge, 'H', sizeof huge);
+	memset(longname, 'a', sizeof longname);
+	memcpy(longname, "user.", 5);
+	longname[256] = '\0';
+	fd = open("xa-ref-file", O_CREAT | O_RDWR | O_TRUNC, 0644);
+	if (fd < 0)
+		return 1;
+	if (symlink("xa-ref-file", "xa-ref-link") != 0)
+		return 1;
+	(void)xa_set("xa-ref-file", "user.present", "present", 7, 0);
+	(void)xa_set("xa-ref-link", "user.followed", "through", 7, 0);
+
+	REF("get_present_size0", xa_get("xa-ref-file", "user.present", NULL, 0));
+	REF("get_present_short", xa_get("xa-ref-file", "user.present", buf, 6));
+	REF("get_present", xa_get("xa-ref-file", "user.present", buf, sizeof buf));
+	REF("get_missing", xa_get("xa-ref-file", "user.missing", buf, sizeof buf));
+	REF("remove_missing", xa_remove("xa-ref-file", "user.missing"));
+	REF("create_existing", xa_set("xa-ref-file", "user.present", "x", 1, XA_CREATE));
+	REF("replace_missing", xa_set("xa-ref-file", "user.missing", "x", 1, XA_REPLACE));
+	REF("flags_both", xa_set("xa-ref-file", "user.present", "x", 1, XA_CREATE | XA_REPLACE));
+	REF("flags_both_missing", xa_set("xa-ref-file", "user.missing", "x", 1, XA_CREATE | XA_REPLACE));
+	REF("flags_unknown", xa_set("xa-ref-file", "user.present", "x", 1, 0x80));
+	REF("set_value_65537", xa_set("xa-ref-file", "user.huge", huge, 65537, 0));
+	REF("get_name_empty", xa_get("xa-ref-file", "", buf, sizeof buf));
+	REF("set_name_empty", xa_set("xa-ref-file", "", "x", 1, 0));
+	REF("remove_name_empty", xa_remove("xa-ref-file", ""));
+	REF("get_name_256", xa_get("xa-ref-file", longname, buf, sizeof buf));
+	REF("set_name_256", xa_set("xa-ref-file", longname, "x", 1, 0));
+	REF("remove_name_256", xa_remove("xa-ref-file", longname));
+	REF("get_name_bad_prefix", xa_get("xa-ref-file", "bogus.x", buf, sizeof buf));
+	REF("set_name_bad_prefix", xa_set("xa-ref-file", "bogus.x", "x", 1, 0));
+	REF("remove_name_bad_prefix", xa_remove("xa-ref-file", "bogus.x"));
+	REF("get_name_user_dot", xa_get("xa-ref-file", "user.", buf, sizeof buf));
+	REF("set_name_user_dot", xa_set("xa-ref-file", "user.", "x", 1, 0));
+	REF("remove_name_user_dot", xa_remove("xa-ref-file", "user."));
+	REF("symlink_lget", xa_lget("xa-ref-link", "user.followed", buf, sizeof buf));
+	REF("symlink_llist", xa_llist("xa-ref-link", buf, sizeof buf));
+	REF("symlink_lset", xa_lset("xa-ref-link", "user.sym", "v", 1, 0));
+	REF("symlink_lremove", xa_lremove("xa-ref-link", "user.sym"));
+	REF("symlink_path_get", xa_get("xa-ref-link", "user.followed", buf, sizeof buf));
+	REF("trusted_get", xa_get("xa-ref-file", "trusted.t", buf, sizeof buf));
+	REF("trusted_set", xa_set("xa-ref-file", "trusted.t", "v", 1, 0));
+	REF("trusted_remove", xa_remove("xa-ref-file", "trusted.t"));
+	REF("security_get", xa_get("xa-ref-file", "security.goostest", buf, sizeof buf));
+	REF("security_set", xa_set("xa-ref-file", "security.goostest", "v", 1, 0));
+	REF("security_remove", xa_remove("xa-ref-file", "security.goostest"));
+	REF("system_get", xa_get("xa-ref-file", "system.goostest", buf, sizeof buf));
+	REF("system_set", xa_set("xa-ref-file", "system.goostest", "v", 1, 0));
+	REF("system_remove", xa_remove("xa-ref-file", "system.goostest"));
+	REF("acl_get", xa_get("xa-ref-file", "system.posix_acl_access", buf, sizeof buf));
+	REF("acl_set", xa_set("xa-ref-file", "system.posix_acl_access", "v", 1, 0));
+	REF("acl_remove", xa_remove("xa-ref-file", "system.posix_acl_access"));
+
+	close(fd);
+	unlink("xa-ref-link");
+	unlink("xa-ref-file");
+#undef REF
+	return 0;
+}
+
 int main(int argc, char **argv)
 {
 	const char *mode = getenv("GOOS_LINUX_PROBE");
@@ -5665,6 +6054,10 @@ int main(int argc, char **argv)
 			return ext4_rw_test(argv[2]);
 		if (!strcmp(argv[1], "metadata") && argc >= 3)
 			return metadata_test(argv[2]);
+		if (!strcmp(argv[1], "xattr") && argc >= 3)
+			return xattr_test(argv[2]);
+		if (!strcmp(argv[1], "xattr-ref") && argc >= 3)
+			return xattr_ref(argv[2]);
 		if (!strcmp(argv[1], "ext4-links") && argc >= 4)
 			return ext4_links_test(argv[2], strtoull(argv[3], NULL, 10));
 		if (argc == 3 && !strcmp(argv[1], "credentials"))

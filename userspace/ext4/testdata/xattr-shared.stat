@@ -1,0 +1,34 @@
+Inode: 13   Type: regular    Mode:  0644   Flags: 0x80000
+Generation: 0    Version: 0x00000000:00000002
+User:     0   Group:     0   Project:     0   Size: 9
+File ACL: 339
+Links: 1   Blockcount: 16
+Fragment:  Address: 0    Number: 0    Size: 0
+ ctime: 0x6b27b5df:b1dc3cd0 -- Sun Dec 20 11:02:55 2026
+ atime: 0x6955b900:00000000 -- Thu Jan  1 00:00:00 2026
+ mtime: 0x6955b900:00000000 -- Thu Jan  1 00:00:00 2026
+crtime: 0x6955b900:00000000 -- Thu Jan  1 00:00:00 2026
+Size of extra inode fields: 32
+Extended attributes:
+  user.shared2 (10) = "shared-two"
+  user.shared (700)
+Inode checksum: 0xea887246
+EXTENTS:
+(0):336
+Inode: 14   Type: regular    Mode:  0644   Flags: 0x80000
+Generation: 0    Version: 0x00000000:00000002
+User:     0   Group:     0   Project:     0   Size: 9
+File ACL: 339
+Links: 1   Blockcount: 16
+Fragment:  Address: 0    Number: 0    Size: 0
+ ctime: 0x6b27b5df:b1dc3cd0 -- Sun Dec 20 11:02:55 2026
+ atime: 0x6955b900:00000000 -- Thu Jan  1 00:00:00 2026
+ mtime: 0x6955b900:00000000 -- Thu Jan  1 00:00:00 2026
+crtime: 0x6955b900:00000000 -- Thu Jan  1 00:00:00 2026
+Size of extra inode fields: 32
+Extended attributes:
+  user.shared2 (10) = "shared-two"
+  user.shared (700)
+Inode checksum: 0xbf968766
+EXTENTS:
+(0):337

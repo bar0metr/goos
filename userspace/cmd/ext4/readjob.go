@@ -24,3 +24,14 @@ func adoptReadJob(request fsproto.Request, correlation uint64) readJob {
 	job.request.Name = job.name[:n]
 	return job
 }
+
+// readOnly reports whether the operation may run on a worker. Everything
+// else, including every extended attribute operation, runs on the owner so
+// the volume's single mutation owner serializes it.
+func readOnly(operation fsproto.Operation) bool {
+	switch operation {
+	case fsproto.OperationStat, fsproto.OperationOpen, fsproto.OperationRead, fsproto.OperationFilesystemInfo:
+		return true
+	}
+	return false
+}

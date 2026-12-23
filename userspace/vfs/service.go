@@ -483,6 +483,13 @@ func (service *Service) ForgetAuthority(owner vfs.Owner) { service.namespace.For
 // Dispatch serves one request from the session owner. File handles are the
 // session's own: another session's handle is not found.
 func (service *Service) Dispatch(owner vfs.Owner, request vfs.Request) vfs.Reply {
+	return service.DispatchData(owner, request, nil)
+}
+
+// DispatchData serves one request with data, the attached value buffer of an
+// extended attribute request: the value to set, or the capacity the get and
+// list operations may fill. Other operations ignore data.
+func (service *Service) DispatchData(owner vfs.Owner, request vfs.Request, data []byte) vfs.Reply {
 	reply := vfs.Reply{Operation: request.Operation}
 	// A path over the native limits is refused as such, not as a malformed
 	// request, so a client can say what is wrong (ADR 0110).
@@ -626,10 +633,106 @@ func (service *Service) Dispatch(owner vfs.Owner, request vfs.Request) vfs.Reply
 			reply.MountID, reply.Filesystem = mount.ID, mount.Filesystem
 			reply.Name = mount.Path[:mount.PathSize]
 		}
+	case vfs.OperationGetXattr, vfs.OperationListXattr, vfs.OperationSetXattr, vfs.OperationRemoveXattr:
+		service.dispatchXattr(owner, request, data, &reply)
 	default:
 		reply.Status = vfs.StatusInvalidArgument
 	}
 	return reply
+}
+
+// dispatchXattr serves one extended attribute request. data is the attached
+// value buffer whose capacity is request.Size; the namespace applies the
+// namespace, scope and protection policy. Get and list report the full
+// required length in reply.Size.
+func (service *Service) dispatchXattr(owner vfs.Owner, request vfs.Request, data []byte, reply *vfs.Reply) {
+	capacity := int(request.Size)
+	if capacity < 0 || capacity > ramfs.MaxXattrValue {
+		reply.Status = vfs.StatusInvalidArgument
+		return
+	}
+	name := request.Target
+	noFollow := request.Rights&vfs.NoFollow != 0
+	switch request.Operation {
+	case vfs.OperationGetXattr, vfs.OperationListXattr:
+		if capacity != 0 && len(data) < capacity {
+			reply.Status = vfs.StatusInvalidArgument
+			return
+		}
+		var target []byte
+		if capacity != 0 {
+			target = data[:capacity]
+		}
+		var required int
+		var status vfs.Status
+		switch {
+		case len(request.Path) == 0:
+			if request.Handle == 0 {
+				status = vfs.StatusInvalidArgument
+			} else if request.Operation == vfs.OperationGetXattr {
+				required, status = service.namespace.GetXattrOpen(owner, request.Handle, name, target)
+			} else {
+				required, status = service.namespace.ListXattrOpen(owner, request.Handle, target)
+			}
+		case request.Handle != 0:
+			if request.Operation == vfs.OperationGetXattr {
+				required, status = service.namespace.GetXattrAt(owner, request.Handle, request.Path, name, target, noFollow)
+			} else {
+				required, status = service.namespace.ListXattrAt(owner, request.Handle, request.Path, target, noFollow)
+			}
+		default:
+			if request.Operation == vfs.OperationGetXattr {
+				required, status = service.namespace.GetXattr(owner, request.Path, name, target)
+			} else {
+				required, status = service.namespace.ListXattr(owner, request.Path, target)
+			}
+		}
+		reply.Status = status
+		if status == vfs.StatusOK {
+			if required < 0 || required > int(ramfs.MaxXattrValue) {
+				reply.Status = vfs.StatusBackendError
+				return
+			}
+			reply.Size = uint64(required)
+		}
+	case vfs.OperationSetXattr:
+		if capacity != 0 && len(data) < capacity {
+			reply.Status = vfs.StatusInvalidArgument
+			return
+		}
+		value := data[:capacity]
+		switch {
+		case len(request.Path) == 0:
+			if request.Handle == 0 {
+				reply.Status = vfs.StatusInvalidArgument
+			} else {
+				reply.Status = service.namespace.SetXattrOpen(owner, request.Handle, name, value, request.XattrFlags)
+			}
+		case request.Handle != 0:
+			reply.Status = service.namespace.SetXattrAt(owner, request.Handle, request.Path, name, value, request.XattrFlags, noFollow)
+		default:
+			reply.Status = service.namespace.SetXattr(owner, request.Path, name, value, request.XattrFlags)
+		}
+	case vfs.OperationRemoveXattr:
+		if capacity != 0 {
+			reply.Status = vfs.StatusInvalidArgument
+			return
+		}
+		switch {
+		case len(request.Path) == 0:
+			if request.Handle == 0 {
+				reply.Status = vfs.StatusInvalidArgument
+			} else {
+				reply.Status = service.namespace.RemoveXattrOpen(owner, request.Handle, name)
+			}
+		case request.Handle != 0:
+			reply.Status = service.namespace.RemoveXattrAt(owner, request.Handle, request.Path, name, noFollow)
+		default:
+			reply.Status = service.namespace.RemoveXattr(owner, request.Path, name)
+		}
+	default:
+		reply.Status = vfs.StatusInvalidArgument
+	}
 }
 
 // tooLong reports whether a path is longer than PathMax or has a component
@@ -665,7 +768,8 @@ func tooLong(path []byte) bool {
 func (service *Service) expand(owner vfs.Owner, request *vfs.Request) vfs.Status {
 	followPath, target := false, false
 	switch request.Operation {
-	case vfs.OperationOpen, vfs.OperationStat, vfs.OperationSetMetadata, vfs.OperationLink, vfs.OperationCreate:
+	case vfs.OperationOpen, vfs.OperationStat, vfs.OperationSetMetadata, vfs.OperationLink, vfs.OperationCreate,
+		vfs.OperationGetXattr, vfs.OperationListXattr, vfs.OperationSetXattr, vfs.OperationRemoveXattr:
 		followPath = request.Rights&vfs.NoFollow == 0
 		if request.Operation == vfs.OperationOpen && request.OpenFlags&(vfs.OpenCreate|vfs.OpenExclusive) == vfs.OpenCreate|vfs.OpenExclusive {
 			followPath = false
@@ -720,6 +824,22 @@ func (service *Service) authorize(owner vfs.Owner, request vfs.Request) vfs.Stat
 			return vfs.StatusInvalidArgument
 		}
 		if len(request.Path) == 0 || request.Handle != 0 {
+			return vfs.StatusOK
+		}
+		rights = vfs.Write
+	case vfs.OperationGetXattr, vfs.OperationListXattr:
+		if len(request.Path) == 0 {
+			return vfs.StatusOK
+		}
+		if request.Handle != 0 {
+			return vfs.StatusOK
+		}
+		rights = vfs.Read
+	case vfs.OperationSetXattr, vfs.OperationRemoveXattr:
+		if len(request.Path) == 0 {
+			return vfs.StatusOK
+		}
+		if request.Handle != 0 {
 			return vfs.StatusOK
 		}
 		rights = vfs.Write

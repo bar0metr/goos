@@ -78,7 +78,7 @@ func serve() {
 	var reply fsproto.Reply
 	if !valid {
 		operation := fsproto.Operation(requestMessage.Payload[0])
-		if requestMessage.Correlation == 0 || operation < fsproto.OperationMount || operation > fsproto.OperationUnmount {
+		if requestMessage.Correlation == 0 || !fsproto.ValidOperation(operation) {
 			return
 		}
 		reply = fsproto.Reply{Operation: operation, Status: ramfs.StatusInvalidArgument}

@@ -22,7 +22,13 @@ KVM on the same node.
 | `make -j3 test-ext4-read-restart` | four reader processes, a synchronized active-worker fault, descriptor revocation, replacement and correct reads after recovery; guest images pass recovery and `e2fsck` | TCG, Docker |
 | `make test-pve-ext4` | `fsbench` five times on a 1 GiB read-write volume with the settled page count after each, 10000 names in one directory, the volume filled to `ENOSPC` and written again, then RAMFS and FAT32 for comparison | KVM |
 | `tools/ext4fixture/linux-ext4-reference.sh` | the same `fsbench` on Linux 6.12 | KVM |
+| `make test-ext4-xattr-unit` | xattr name/flag rules, inode-body/external placement, repack, hashes and checksums, shared-block copy-on-write, reference decrement/free, ENOSPC rollback, crash cuts, namespace policy, fsproto and GVF1 codecs, Linux ABI translation and native `xattr` command (ADR 0236) | host |
+| `make test-ext4-xattr-fixtures` | `xattr-mixed` and `xattr-shared` fixtures: `e2fsck -fn`, raw headers and values, Linux-created shared block with reference count 2 | host, Docker |
+| `make test-ext4-xattr-vm` | native `xattr` command and Linux `abi-probe xattr` on writable ext4 partitions, shared COW and peer preservation, final free, extracted images checked by `debugfs` and `e2fsck -fn` | TCG, Docker |
+| `make test-ext4-xattr-mutations` | five clean xattr-mutated images and eleven deterministic crash cuts (torn primary included) checked by pinned `e2fsck` and `debugfs`, with GoOS recovered images and repeated replay | host, Docker |
+| `make test-ext4-xattr-roundtrip` | real Linux 6.12 guest reads and modifies GoOS-written attributes on mixed and shared partitions; second GoOS boot verifies Linux changes and copies the Linux-created shared block; pinned `e2fsck -fn`/`debugfs` at each clean handoff | TCG, Docker |
 
+`test-all` and `release-check` run the five `test-ext4-xattr-*` gates: unit, fixtures, VM, mutations and roundtrip.
 `test-all` and `release-check` run `test-ext4-concurrency`, including its
 `test-ext4-read-equivalence` prerequisite, alongside the pre-M3 host and TCG
 gates. `release-check` also runs `test-ext4-read-restart` after `test-ext4-rw`.
@@ -51,6 +57,95 @@ release-candidate tree.
 `make release-check` on the tagged commit is the release gate; its
 result goes in the GitHub release, since writing it here would change the
 commit it ran on.
+
+## M7 extended attribute results
+
+M7 landed on `feat/ext4-xattr-write` from main `806cf8f8`. The code and test
+candidate is commit `5fc4211c`; the validation notes land in documentation-only
+commits on top of it. Host gates used the pinned Go/TinyGo toolchain and
+e2fsprogs 1.47.2. The roundtrip guest ran Linux 6.12.115-0-virt under QEMU TCG.
+
+| Gate | Result | Evidence run |
+|---|---|---|
+| `make test-ext4-xattr-unit` | pass | `20261221-204202-final-5fc-gates/test-ext4-xattr-unit` |
+| `make test-ext4-xattr-fixtures` | pass | `20261221-203143-final-5fc-cheap/test-ext4-xattr-fixtures` |
+| `make test-ext4-xattr-vm` | pass | `20261221-201653-vm-xattr-final-auth3` |
+| `make test-ext4-xattr-mutations` | pass | `20261221-204202-final-5fc-gates/test-ext4-xattr-mutations` |
+| `make test-ext4-xattr-roundtrip` | pass | `20261221-202343-roundtrip-final-auth` |
+| `make test-ext4-unit` | pass | `20261221-204202-final-5fc-gates/test-ext4-unit` |
+| `make test-ext4-mutations` | pass | `20261221-204202-final-5fc-gates/test-ext4-mutations` |
+| `make test-ext4-stress` | pass, 2033.285 s under external host load | `20261221-211452-final-5fc-stress` |
+| `make test-ext4-concurrency` | pass, race ext4 2613.833 s, cmd/ext4 1.328 s, equivalence 15.993 s under external host load | `20261221-222242-final-5fc-concurrency3` |
+| `make lint`, `make docs`, `make test-unit`, `make test-resource-policy`, `make test-concurrency-audit` | pass | `20261221-203143-final-5fc-cheap/<target>` |
+
+Both final-candidate xattr VM gates passed. `test-ext4-xattr-vm` ran the
+native `xattr` commands and Linux `abi-probe xattr` on the final kernel and
+checked the extracted images with pinned `debugfs` and `e2fsck -fn`.
+`test-ext4-xattr-roundtrip` passed the first GoOS boot, the Linux 6.12 guest,
+the second GoOS boot and every pinned checker. The earlier `roundtrip3` run on
+commit `8a1ef7b` preceded the kernel stack split and supplies no evidence for
+the final candidate. One authorized `test-ext4-xattr-vm` invocation
+(`20261221-201307-vm-xattr-final-auth2`) failed during kernel boot validation
+with `CLOCK_CALIBRATION_FAILED` before any service or xattr workload started;
+it is an invalid environment boot failure, and the retry above passed.
+
+Five earlier VM regression gates passed on commit `6f6cc4d`:
+`test-unix-metadata-vm` (`20261220-194224-unix-metadata-vm2`),
+`test-linux-boot` (`20261220-195215-linux-boot1`), `test-ext4-rw`
+(`20261220-195924-ext4-rw1`), `test-remote` (`20261220-202208-remote1`) and
+`test-boot` (`20261220-213410-boot2`). The diff from `6f6cc4d` to `5fc4211c`
+changes three xattr-only paths. `kernel/vfs/xattr.go` checks backend xattr
+support before authority and protection. `userspace/ext4/xattr.go` rejects a
+non-empty suffix on ACL and richacl entries. `userspace/cmd/ext4/readjob.go`
+moves `readOnly` with the same predicate. The kernel stack split files and the
+validation kernel image (SHA-256 `b2ca66f00cc648233545236c8b89432f379b5bcdfb33828ebca3222f8d01b844`)
+are identical in both commits. Those five VM gates call no xattr operation;
+only the ext4-xattr scripts and `abi-probe xattr` do. Their results transfer
+to `5fc4211c` with that input difference, and the two final-candidate xattr VM
+gates cover the changed xattr paths.
+
+One `test-boot` run (`20261220-205444-boot1`) failed at `poweroff.machine-off`
+after all earlier phases passed. The guest printed `Powering off...`, and QEMU
+stayed alive for the ten-second window. Attempt 2 (`20261220-213410-boot2`)
+passed all 487 checks on the same candidate and ISO, including poweroff. M7
+changes no poweroff, ACPI or native syscall code. The root cause remains
+unknown; this is an open timing observation, not a fixed defect.
+
+### Post-acceptance corrective review
+
+Corrective commit `7e060f85` replaces the greedy body fill with an exact
+bounded suffix-bitset DP and applies structural xattr validation in the
+production decoder. F-01 was reproduced red on `ff932f41` in
+`20261223-230825-f01-red`; the prompt set now places `a,c` in the body and
+`b,d` in the external block, and the incremental insertion `a,c,d,b` keeps
+the same final layout. F-02 validation covers external order, entry hashes
+(including the legacy signed variant), header hash and body hashes, and
+`dropXattrBlock` validates both stores before releasing a block. The format
+contract was checked against pinned e2fsprogs 1.47.2 and Linux
+6.12.115-0-virt (`20261223-232449-f02-reference`). Unaligned non-empty value
+offsets are accepted by both, so the decoder does not reject them; an
+unsorted external block made Linux `getxattr` return `ENODATA`; external
+zero and corrupt entry hashes were flagged by `e2fsck`; zero header hashes
+are legitimate; legacy signed entry hashes passed `e2fsck`; a corrupt body
+hash was flagged; Linux `setxattr` left a malformed external block untouched.
+
+Focused host tests, lint and policy checks passed on `7e060f85`
+(`20261223-233650-focused-final1`, `20261223-234035-focused-downstream`).
+The approved integration gates passed on the same candidate:
+`test-ext4-xattr-mutations` (`20261223-234546-xattr-mutations1`) checked five
+clean images and eleven crash cuts with pinned `e2fsck` and `debugfs`;
+`test-ext4-xattr-vm` (`20261223-234745-xattr-vm1`) passed native and Linux
+xattr workloads, shared COW/free and the independent checker with ISO
+SHA-256 `d8784c463ded7ddc0650142b3d93922987f7ce422cae950e3e74cc4be5fa438d`
+and unchanged kernel `b2ca66f0...`; `test-ext4-xattr-roundtrip`
+(`20261224-000729-xattr-roundtrip1`) passed GoOS, Linux 6.12.115-0-virt and
+GoOS again with pinned checkers at every clean handoff. The focused ext4
+suite excluded `TestXattrCrashCuts` and `TestAcceptanceXattrSharedCrashCuts`
+as requested; host crash-cut gates, stress, concurrency, boot, linux-boot,
+`test-all`, `release-check` and other VM suites were not rerun. R2-02
+name-boundary VM assertions and the server-side two-attachment cleanup test
+remain open coverage gaps. The independent corrective reviewer returned PASS
+with no blocking defect and recorded these non-blocking gaps.
 
 On the lab run, the system's settled page count after a `sync` and two
 idle seconds was 6256, 6264, 6267, 6229 and 6265 pages over the five

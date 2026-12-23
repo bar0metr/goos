@@ -31,7 +31,7 @@ a "needs recovery" error; a writable mount replays the journal first.
 | `dir_prealloc` | compat | `0x00000001` | read-write | allocation hint; never acted on |
 | `imagic_inodes` | compat | `0x00000002` | read-only | AFS inodes are not maintained |
 | `has_journal` | compat | `0x00000004` | read-write | internal journal only; required for read-write |
-| `ext_attr` | compat | `0x00000008` | read-write | existing attributes are preserved |
+| `ext_attr` | compat | `0x00000008` | read-write | inode-body and external attributes are written; unknown valid entries are preserved (ADR 0236) |
 | `resize_inode` | compat | `0x00000010` | read-write | reserved descriptor blocks are left untouched |
 | `dir_index` | compat | `0x00000020` | read-write | hash-indexed directories |
 | `lazy_bg` | compat | `0x00000040` | read-only | obsolete lazy group initialization |

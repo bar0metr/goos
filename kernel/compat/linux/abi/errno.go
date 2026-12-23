@@ -63,4 +63,5 @@ const (
 	EALREADY        Errno = 114
 	EINPROGRESS     Errno = 115
 	EUCLEAN         Errno = 117
+	ENODATA         Errno = 61
 )

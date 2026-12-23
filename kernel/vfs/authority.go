@@ -45,6 +45,12 @@ type Authority struct {
 	// ordinary Write authority also permits the request. It is installed only
 	// through the trusted session control protocol.
 	MetadataAdmin bool
+	// XattrAdmin permits reading and mutating the privileged extended
+	// attribute namespaces, but only where the session's ordinary Read or
+	// Write scope also permits the request. It is independent of
+	// MetadataAdmin and installed only through the trusted session control
+	// protocol.
+	XattrAdmin    bool
 	Grants        [MaxScopes]Rights
 	Root          [MaxRootPath]byte
 	RootSize      uint8

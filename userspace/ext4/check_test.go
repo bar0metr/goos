@@ -53,6 +53,9 @@ func verifyVolume(device Device) error {
 	if err := check.inodes(); err != nil {
 		return err
 	}
+	if err := check.xattrs(); err != nil {
+		return err
+	}
 	if err := check.bitmaps(); err != nil {
 		return err
 	}
@@ -175,6 +178,54 @@ func (check *volumeCheck) inode(inode *Inode) error {
 	return nil
 }
 
+// xattrs decodes every inode's attribute body and external block with the
+// strict checker: header, checksum, bounds, overlap, duplicates, canonical
+// block order and entry/header hashes. The public list must return every
+// decodable entry, unknown valid indexes included, in canonical order.
+func (check *volumeCheck) xattrs() error {
+	fs := check.fs
+	if fs.sb.Features.Compat&compatExtAttr == 0 {
+		return nil
+	}
+	for number, inode := range check.inUse {
+		if err := fs.verifyXattrs(inode); err != nil {
+			return fmt.Errorf("inode %d attributes: %w", number, err)
+		}
+		state, err := fs.decodeXattrs(inode)
+		if err != nil {
+			return fmt.Errorf("inode %d attributes: %w", number, err)
+		}
+		names, err := fs.XattrList(inode)
+		if err != nil {
+			return fmt.Errorf("inode %d attribute list: %w", number, err)
+		}
+		total := len(state.body) + len(state.block.entries)
+		if len(names) != total {
+			return fmt.Errorf("inode %d lists %d attributes, has %d", number, len(names), total)
+		}
+		records := make([]xattrRecord, 0, total)
+		records = append(records, state.body...)
+		records = append(records, state.block.entries...)
+		for index := 1; index < len(records); index++ {
+			current := records[index]
+			at := index
+			for at > 0 && compareXattrKey(records[at-1].index, records[at-1].suffix,
+				current.index, current.suffix) > 0 {
+				records[at] = records[at-1]
+				at--
+			}
+			records[at] = current
+		}
+		for index := range names {
+			record := &records[index]
+			if names[index].Index != record.index || !bytes.Equal(names[index].Suffix, record.suffix) {
+				return fmt.Errorf("inode %d attribute list entry %d differs from its on-disk entry", number, index)
+			}
+		}
+	}
+	return nil
+}
+
 // extentNode checks one node and claims its blocks. It returns the blocks
 // owned below it and keeps last at the end of the highest mapping.
 func (check *volumeCheck) extentNode(inode *Inode, node []byte, depth int, first uint32, last *uint64) (uint64, error) {
@@ -250,7 +301,17 @@ func (check *volumeCheck) bitmaps() error {
 		if !fs.device.ReadAt(block*uint64(fs.blockSize), data) {
 			return errIO
 		}
-		if le32(data, 4) != refs {
+		if le32(data, 0) != xattrMagic || le32(data, 8) != 1 {
+			return fmt.Errorf("attribute block %d header invalid", block)
+		}
+		stored := le32(data, 4)
+		if stored == 0 {
+			return fmt.Errorf("attribute block %d has refcount zero", block)
+		}
+		if fs.sb.HasMetadataCsum() && fs.xattrBlockChecksum(block, data) != le32(data, 0x10) {
+			return fmt.Errorf("attribute block %d checksum mismatch", block)
+		}
+		if stored != refs {
 			return fmt.Errorf("attribute block %d has refcount %d, %d users", block, le32(data, 4), refs)
 		}
 		if err := check.claim(block, 1, 0); err != nil {

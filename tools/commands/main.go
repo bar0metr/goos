@@ -235,6 +235,8 @@ func grantValue(expression ast.Expr) (commands.Grant, error) {
 		return commands.GrantIdentityLookup, nil
 	case isSelector(expression, "commands", "GrantMetadataAdmin"):
 		return commands.GrantMetadataAdmin, nil
+	case isSelector(expression, "commands", "GrantXattrAdmin"):
+		return commands.GrantXattrAdmin, nil
 	case isSelector(expression, "commands", "GrantRemote"):
 		return commands.GrantRemote, nil
 	default:

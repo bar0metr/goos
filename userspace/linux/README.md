@@ -29,6 +29,12 @@ both work;
 `metadata BASE` exercises Unix metadata mutation in a writable ext4 directory:
 exact mode and nanosecond times, `UTIME_NOW`/`UTIME_OMIT`, live descriptors,
 ownership denial without metadata-admin, and leaves one checked file;
+`xattr BASE` exercises extended attribute get, list, set and remove through
+path, no-follow and descriptor forms, create/replace flags, empty values,
+size queries, short buffers, live descriptors, namespace denial and leaves
+checked files for the xattr VM checker; `xattr-ref BASE` prints the result and
+errno of boundary and namespace calls on the running kernel for pinning Linux
+expectations;
 `exec` replaces the probe image and checks preserved identity, cwd, descriptor
 position, `CLOEXEC`, and signal state, and the initial x87 and SSE state; `fork` creates a child and checks that
 memory is private and the file position is shared; `vfork` checks that
@@ -161,7 +167,7 @@ Linker flags:
 | `prebuilt/musl-hello` | `0219392433258d1b91944fdaf4d8ee5b1bad7d6eb9ad7871bc8cc4efd7efbf5f` |
 | `prebuilt/fsprobe` | `7e1b34187f159cbf673d3a95c2ae366aba88f0aae6ad88fd284f51d1e24b3cc6` |
 | `prebuilt/dirprobe` | `4a068a52296fca685abc2a6236f66006b6040f80335b7a3e67deadb849e9f0e6` |
-| `prebuilt/abi-probe` | `f3629ec2f06063c4609f58291b467771367295ad846bc4604bc157dafc4a665f` |
+| `prebuilt/abi-probe` | `c148af56067b060cad0a37a61881863a4aedf24fdfee5d5fd58ca12510125a8f` |
 | `prebuilt/tty-probe` | `5f4db52e6f3a1fb82d45271c6165420198557b520e5fdfbc5f8140d1e693c957` |
 | `prebuilt/netprobe` | `dca2339b9c61ea9f190613aa58b6289e6166a58463e1a4441bfd8ba661d742cb` |
 | `prebuilt/pie-probe` | `4e1822fc5fd6c174726c8751cabb0c298e67adfa46e7a82c9b425732b00c7144` |

@@ -98,9 +98,12 @@ const (
 	// StatusUnsupported is an operation or an on-disk feature the backend
 	// does not implement.
 	StatusUnsupported
+	// StatusNoAttr is a node that has no extended attribute of the requested
+	// name.
+	StatusNoAttr
 	// LastStatus is the highest status a backend may report; decoders refuse
 	// anything above it.
-	LastStatus = StatusUnsupported
+	LastStatus = StatusNoAttr
 )
 
 type Kind uint8
@@ -277,6 +280,47 @@ func (change MetadataChange) Valid() bool {
 
 func validChangedTimestamp(selected bool, stamp Timestamp) bool {
 	return selected && stamp.Available && stamp.Valid() || !selected && stamp == (Timestamp{})
+}
+
+// Extended attribute bounds, matching Linux's XATTR_NAME_MAX, XATTR_SIZE_MAX
+// and XATTR_LIST_MAX. A value and a name list each fit one 64 KiB buffer.
+const (
+	MaxXattrName  = 255
+	MaxXattrValue = 1 << 16
+	MaxXattrList  = 1 << 16
+)
+
+// XattrFlags are the create and replace constraints of setting one extended
+// attribute. Zero creates or replaces; either alone requires the attribute
+// to be absent or present. Both together is a supported flag value whose
+// outcome follows Linux/ext4 semantics (existing refuses with AlreadyExists,
+// missing with NoAttr); only bits outside this mask are invalid.
+type XattrFlags uint8
+
+const (
+	XattrCreate XattrFlags = 1 << iota
+	XattrReplace
+	xattrFlagsMask = XattrCreate | XattrReplace
+)
+
+// Valid reports whether flags are a supported explicit constraint.
+func (flags XattrFlags) Valid() bool {
+	return flags&^xattrFlagsMask == 0
+}
+
+// ValidXattrName reports whether name is a full extended attribute name a
+// request may address: one to MaxXattrName bytes without NUL. The namespace
+// policy is the VFS's; a backend or codec checks only this bound.
+func ValidXattrName(name []byte) bool {
+	if len(name) == 0 || len(name) > MaxXattrName {
+		return false
+	}
+	for _, value := range name {
+		if value == 0 {
+			return false
+		}
+	}
+	return true
 }
 
 func (stamp Timestamp) Valid() bool {

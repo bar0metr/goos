@@ -238,17 +238,46 @@ func (s *vfsSession[T, P]) exchangeDeadline(request vfs.Request, attached handle
 	return s.exchangeObserved(request, attached, ticks, attempts, deadline, now, nil)
 }
 
+// exchangeAttachments names the memory objects one request attaches. staging
+// is a caller-owned bulk staging handle sent instead of the path page; data
+// is an extended attribute value or buffer object sent after the path object
+// when both are present. releaseData retires a reusable data page after an
+// exchange whose send outcome is unknown.
+type vfsAttachments struct {
+	staging     handle.ID
+	data        handle.ID
+	releaseData func()
+}
+
 // exchangeObserved captures the failing stage before reject/abandon clears
 // endpoint/reply state. It never changes timeout, retry or attachment policy.
 func (s *vfsSession[T, P]) exchangeObserved(request vfs.Request, attached handle.ID, ticks uint64, attempts int, deadline uint64, now func() (uint64, kcall.Status), failure *VFSFailure) (vfs.Reply, bool) {
+	return s.exchangeAttachments(request, vfsAttachments{staging: attached}, ticks, attempts, deadline, now, failure)
+}
+
+// exchangeAttachments is exchangeObserved with the extended attribute data
+// object. The path page, when the request needs one, is attached first and
+// the data object second. Attachments whose send never happened are closed;
+// pages whose send outcome is unknown are retired so a late server access
+// cannot reach a later request.
+func (s *vfsSession[T, P]) exchangeAttachments(request vfs.Request, attachments vfsAttachments, ticks uint64, attempts int, deadline uint64, now func() (uint64, kcall.Status), failure *VFSFailure) (vfs.Reply, bool) {
 	if failure != nil {
 		failure.Phase, failure.Status = "bound", kcall.StatusPeerDied
 	}
-	usesPage := attached == 0
-	if s.bound() == 0 {
-		if attached != 0 {
-			s.io.close(attached)
+	pathHandle, dataHandle := attachments.staging, attachments.data
+	usesPage := attachments.staging == 0
+	closeUnsent := func() {
+		if pathHandle != 0 {
+			s.io.close(pathHandle)
+			pathHandle = 0
 		}
+		if dataHandle != 0 {
+			s.io.close(dataHandle)
+			dataHandle = 0
+		}
+	}
+	if s.bound() == 0 {
+		closeUnsent()
 		return vfs.Reply{}, false
 	}
 	if usesPage {
@@ -256,15 +285,28 @@ func (s *vfsSession[T, P]) exchangeObserved(request vfs.Request, attached handle
 		if failure != nil {
 			failure.Phase, failure.Status = "prepare", kcall.StatusResourceExhausted
 		}
-		if attached, ok = s.paths.Prepare(&request); !ok {
+		if pathHandle, ok = s.paths.Prepare(&request); !ok {
+			closeUnsent()
 			return vfs.Reply{}, false
 		}
 	}
+	if dataHandle != 0 {
+		request.XattrData = true
+	}
+	pathAttached := pathHandle != 0
+	dataAttached := dataHandle != 0
 	correlation := s.next()
 	var ok bool
 	s.outgoing, ok = vfs.EncodeRequest(request, correlation)
-	if ok && attached != 0 {
-		s.outgoing.HandleCount, s.outgoing.Handles[0] = 1, attached
+	if ok {
+		if pathAttached {
+			s.outgoing.Handles[s.outgoing.HandleCount] = pathHandle
+			s.outgoing.HandleCount++
+		}
+		if dataAttached {
+			s.outgoing.Handles[s.outgoing.HandleCount] = dataHandle
+			s.outgoing.HandleCount++
+		}
 	}
 	if failure != nil {
 		failure.Phase, failure.Status = "encode", kcall.StatusInvalidArgument
@@ -273,11 +315,11 @@ func (s *vfsSession[T, P]) exchangeObserved(request vfs.Request, attached handle
 		}
 	}
 	if !ok || now != nil && remaining(deadline, now) == 0 || !s.sendObserved(&s.outgoing, failure) {
-		if attached != 0 {
-			s.io.close(attached)
-		}
+		closeUnsent()
 		return vfs.Reply{}, false
 	}
+	// A successful send moved both handles to the server.
+	pathHandle, dataHandle = 0, 0
 	for attempt := 0; attempt < attempts; attempt++ {
 		if now != nil {
 			ticks = remaining(deadline, now)
@@ -313,8 +355,11 @@ func (s *vfsSession[T, P]) exchangeObserved(request vfs.Request, attached handle
 		break
 	}
 	s.abandon()
-	if usesPage && attached != 0 {
+	if usesPage && pathAttached {
 		s.paths.Abandon()
+	}
+	if dataAttached && attachments.releaseData != nil {
+		attachments.releaseData()
 	}
 	return vfs.Reply{}, false
 }

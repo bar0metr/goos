@@ -333,19 +333,39 @@ func serve(owner vfs.Owner, session uint64, message ipc.Message) {
 	beginServing(owner, session)
 	request, ok := vfs.DecodeRequest(message)
 	// A bulk operation, and a request whose paths or listed name travel in
-	// memory, carry exactly one handle, and nothing else carries any.
-	// Whatever arrived is this process's now and is closed once the request
-	// is answered, so a client cannot fill the handle table.
+	// memory, carry a handle for that object; an extended attribute request
+	// whose value or buffer is nonzero carries one for it after the path
+	// object when both are present. Whatever arrived is this process's now
+	// and is closed once the request is answered, so a client cannot fill the
+	// handle table.
 	attached := message.Handles[:message.HandleCount]
-	if ok && request.Attaches() != (len(attached) == 1) {
+	if ok && len(attached) != request.AttachedCount() {
 		ok = false
 	}
 	var object []byte
 	var base, size uint64
+	var xattrObject []byte
+	var xattrBase, xattrSize uint64
 	if ok && (request.PathsAttached || request.NameReturn) {
 		object, base, size, ok = mapPathObject(&request, attached[0])
 	}
+	if ok && request.PathsAttached && !request.Valid() {
+		ok = false
+	}
+	if ok && request.XattrData {
+		index := 0
+		if request.PathsAttached {
+			index = 1
+		}
+		xattrObject, xattrBase, xattrSize, ok = mapXattrObject(&request, attached[index])
+	}
 	if !ok {
+		if object != nil {
+			sys.VMUnmap(base, size)
+		}
+		if xattrObject != nil {
+			sys.VMUnmap(xattrBase, xattrSize)
+		}
 		closeAttached(attached)
 		// Answer unusable requests: a silent drop strands the caller, which is
 		// waiting for exactly this correlation.
@@ -378,7 +398,7 @@ func serve(owner vfs.Owner, session uint64, message ipc.Message) {
 			reportListing()
 		}
 	} else {
-		answer = service.Dispatch(owner, request)
+		answer = service.DispatchData(owner, request, xattrObject)
 		if diag.Enabled && request.Operation == vfs.OperationReadDir && answer.Status == vfs.StatusNotFound {
 			reportListing()
 		}
@@ -388,6 +408,9 @@ func serve(owner vfs.Owner, session uint64, message ipc.Message) {
 	}
 	if object != nil {
 		sys.VMUnmap(base, size)
+	}
+	if xattrObject != nil {
+		sys.VMUnmap(xattrBase, xattrSize)
 	}
 	closeAttached(attached)
 	if validation.Enabled && openCrash(request, answer) {
@@ -635,6 +658,10 @@ func serveExecutable(owner vfs.Owner, request vfs.Request) vfs.Reply {
 // maxPathObject bounds the object a client may attach for paths or a name.
 const maxPathObject = uint64(64 << 10)
 
+// maxXattrObject bounds the memory object carrying an extended attribute
+// value or buffer: one 64 KiB value or list.
+const maxXattrObject = uint64(ramfs.MaxXattrValue)
+
 // pathCopy and targetCopy hold the paths a request carried in memory, copied
 // out of it before they are checked (ADR 0110).
 var pathCopy, targetCopy [limits.PathMax]byte
@@ -660,6 +687,25 @@ func mapPathObject(request *vfs.Request, object handle.ID) ([]byte, uint64, uint
 		return nil, 0, 0, false
 	}
 	return memory, base, size, true
+}
+
+// mapXattrObject maps the object a request attached for an extended attribute
+// value or buffer. The get and list operations receive a writable target of
+// exactly request.Size bytes; set receives the value bytes. The object must
+// be at least request.Size bytes and no larger than one value.
+func mapXattrObject(request *vfs.Request, object handle.ID) ([]byte, uint64, uint64, bool) {
+	writable := request.Operation == vfs.OperationGetXattr || request.Operation == vfs.OperationListXattr
+	base, size, status := sys.MemoryMapAnywhere(object, writable)
+	if status != kcall.StatusOK {
+		return nil, 0, 0, false
+	}
+	need := uint64(request.Size)
+	if need == 0 || need > maxXattrObject || size < need || size > maxXattrObject ||
+		!writable && request.Operation != vfs.OperationSetXattr {
+		sys.VMUnmap(base, size)
+		return nil, 0, 0, false
+	}
+	return sys.Window(base, size)[:need], base, size, true
 }
 
 // returnName delivers a listed name too long for the message: in the object
