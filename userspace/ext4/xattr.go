@@ -254,6 +254,9 @@ func (fs *FS) decodeXattrs(inode *Inode) (xattrState, error) {
 		if err != nil {
 			return state, err
 		}
+		if err := validateXattrRecords(records, xattrWhereInode); err != nil {
+			return xattrState{}, err
+		}
 		state.body = records
 	}
 	if inode.FileACL != 0 {
@@ -312,7 +315,58 @@ func (fs *FS) decodeXattrBlock(block uint64, data []byte) (uint32, uint32, []xat
 	if err != nil {
 		return 0, 0, nil, err
 	}
-	return refs, le32(data, 0x0c), records, nil
+	if err := validateXattrRecords(records, xattrWhereBlock); err != nil {
+		return 0, 0, nil, err
+	}
+	headerHash := le32(data, 0x0c)
+	hashes := make([]uint32, len(records))
+	for index := range records {
+		hashes[index] = records[index].hash
+	}
+	if headerHash != 0 && headerHash != xattrBlockHash(hashes) {
+		return 0, 0, nil, corrupt("attribute block hash mismatch")
+	}
+	return refs, headerHash, records, nil
+}
+
+// validateXattrRecords applies the on-disk entry rules shared by every read
+// and mutation path. External entries are strictly sorted by key and carry
+// the unsigned or legacy signed hash, except ea_inode entries whose hash is
+// not computed. Body entries may be unsorted and must leave e_hash zero
+// unless the value lives in an inode.
+func validateXattrRecords(records []xattrRecord, where xattrWhere) error {
+	if where == xattrWhereBlock {
+		for index := 1; index < len(records); index++ {
+			previous, current := &records[index-1], &records[index]
+			if compareXattrKey(previous.index, previous.suffix, current.index, current.suffix) >= 0 {
+				return corrupt("attribute block entries out of order")
+			}
+		}
+	}
+	for index := range records {
+		record := &records[index]
+		if record.inodeValue != 0 {
+			continue
+		}
+		if where == xattrWhereInode {
+			if record.hash != 0 {
+				return corrupt("inode attribute entry hash nonzero")
+			}
+			continue
+		}
+		unsigned := xattrEntryHash(record.suffix, record.value)
+		signed := xattrEntryHashSigned(record.suffix, record.value)
+		if record.hash == 0 {
+			if unsigned != 0 && signed != 0 {
+				return corrupt("attribute block entry hash zero")
+			}
+			continue
+		}
+		if record.hash != unsigned && record.hash != signed {
+			return corrupt("attribute block entry hash mismatch")
+		}
+	}
+	return nil
 }
 
 // parseXattrEntries decodes one entry area. entries starts at entryStart
@@ -497,48 +551,16 @@ func (fs *FS) xattrBlockChecksum(block uint64, data []byte) uint32 {
 	return crc32c(crc, data[0x14:])
 }
 
-// verifyXattrs is the strict checker used by verifyVolume: it decodes every
-// entry, validates body and block hashes and the block's canonical order.
+// verifyXattrs is the strict checker used by verifyVolume: decodeXattrs
+// validates body and block hashes and the block's canonical order, and an
+// external block must carry at least one entry.
 func (fs *FS) verifyXattrs(inode *Inode) error {
 	state, err := fs.decodeXattrs(inode)
 	if err != nil {
 		return err
 	}
-	for index := range state.body {
-		record := &state.body[index]
-		if record.inodeValue == 0 && record.hash != 0 {
-			return corrupt("inode attribute entry hash nonzero")
-		}
-	}
-	if state.block.block == 0 {
-		return nil
-	}
-	entries := state.block.entries
-	if len(entries) == 0 {
+	if state.block.block != 0 && len(state.block.entries) == 0 {
 		return corrupt("attribute block has no entries")
-	}
-	for index := 1; index < len(entries); index++ {
-		if compareXattrKey(entries[index-1].index, entries[index-1].suffix,
-			entries[index].index, entries[index].suffix) >= 0 {
-			return corrupt("attribute block entries out of order")
-		}
-	}
-	hashes := make([]uint32, len(entries))
-	for index := range entries {
-		record := &entries[index]
-		if record.inodeValue == 0 {
-			want := xattrEntryHash(record.suffix, record.value)
-			if record.hash != want {
-				return corrupt("attribute block entry hash mismatch")
-			}
-		}
-		hashes[index] = record.hash
-	}
-	want := xattrBlockHash(hashes)
-	// e2fsprogs debugfs leaves h_hash zero on blocks it creates without
-	// sharing; a nonzero header hash must match the entries.
-	if state.block.headerHash != want && state.block.headerHash != 0 {
-		return corrupt("attribute block hash mismatch")
 	}
 	return nil
 }
@@ -551,19 +573,16 @@ func (fs *FS) dropXattrBlock(inode *Inode) error {
 	if block <= uint64(fs.sb.FirstDataBlock) || block >= fs.sb.BlocksCount {
 		return corrupt("attribute block outside the volume")
 	}
+	if _, err := fs.decodeXattrs(inode); err != nil {
+		return err
+	}
 	data, err := fs.stage(block)
 	if err != nil {
 		return err
 	}
-	if le32(data, 0) != xattrMagic || le32(data, 8) != 1 {
-		return corrupt("attribute block header invalid")
-	}
-	if fs.sb.HasMetadataCsum() && fs.xattrBlockChecksum(block, data) != le32(data, 0x10) {
-		return corrupt("attribute block checksum mismatch")
-	}
-	refs := le32(data, 4)
-	if refs == 0 {
-		return corrupt("attribute block refcount zero")
+	refs, _, _, err := fs.decodeXattrBlock(block, data)
+	if err != nil {
+		return err
 	}
 	perBlock := uint64(fs.blockSize / 512)
 	if inode.Blocks512 < perBlock {

@@ -39,21 +39,28 @@ type xattrPlan struct {
 }
 
 // planXattrLayout applies the deterministic placement rule: canonical sort,
-// then fill the inode body greedily while entries, terminator and padded
-// values fit, and put everything else in the external block. Geometry is
-// passed in so 1, 2 and 4 KiB layouts are checked by the same math; only
-// 4 KiB volumes are writable in this milestone.
+// then choose the fullest reachable inode body cost that leaves the rest
+// fitting one external block. Equal body costs prefer earlier canonical
+// entries. Geometry is passed in so 1, 2 and 4 KiB layouts are checked by
+// the same math; only 4 KiB volumes are writable in this milestone.
 func planXattrLayout(entries []xattrEntry, blockSize, inodeSize, extraIsize int) (xattrPlan, error) {
 	var plan xattrPlan
 	if inodeSize < goodOldIsize || extraIsize < 0 || extraIsize&3 != 0 ||
 		goodOldIsize+extraIsize > inodeSize || blockSize < xattrBlockHeader+4 {
 		return plan, corrupt("attribute geometry invalid")
 	}
+	if len(entries) > 2*maxXattrEntries {
+		return plan, fail(KindNoSpace, "too many attribute entries")
+	}
 	sorted := append([]xattrEntry(nil), entries...)
 	sortXattrEntries(sorted)
-	bodyCap := inodeSize - (goodOldIsize + extraIsize + 4)
-	entriesUsed, valuesUsed := 0, 0
-	blockEntries, blockValues := 0, 0
+	bodyBytes := inodeSize - goodOldIsize - extraIsize - 8
+	if bodyBytes < 0 {
+		bodyBytes = 0
+	}
+	blockBytes := blockSize - xattrBlockHeader - 4
+	costs := make([]int, len(sorted))
+	totalUnits := 0
 	for index := range sorted {
 		entry := &sorted[index]
 		if entry.index == 0 {
@@ -67,21 +74,90 @@ func planXattrLayout(entries []xattrEntry, blockSize, inodeSize, extraIsize int)
 		}
 		entryCost := xattrEntryHeader + round4(len(entry.suffix))
 		valueCost := round4(len(entry.value))
-		if entriesUsed+entryCost+4+valuesUsed+valueCost <= bodyCap {
-			plan.body = append(plan.body, *entry)
-			entriesUsed += entryCost
-			valuesUsed += valueCost
+		costs[index] = entryCost + valueCost
+		totalUnits += costs[index] / 4
+	}
+	bodyUnits, blockUnits := bodyBytes/4, blockBytes/4
+	bitCount := bodyUnits + 1
+	words := (bitCount + 63) / 64
+	rows := len(sorted) + 1
+	reach := make([]uint64, rows*words)
+	reach[len(sorted)*words] = 1
+	for index := len(sorted) - 1; index >= 0; index-- {
+		next := reach[(index+1)*words : (index+2)*words]
+		current := reach[index*words : (index+1)*words]
+		copy(current, next)
+		shift := costs[index] / 4
+		if shift > bodyUnits {
 			continue
 		}
-		plan.block = append(plan.block, *entry)
-		blockEntries += entryCost
-		blockValues += valueCost
+		wordShift := shift / 64
+		bitShift := uint(shift % 64)
+		for word := 0; word < words; word++ {
+			value := next[word]
+			if value == 0 {
+				continue
+			}
+			target := word + wordShift
+			if target >= words {
+				continue
+			}
+			current[target] |= value << bitShift
+			if bitShift != 0 && target+1 < words {
+				current[target+1] |= value >> (64 - bitShift)
+			}
+		}
+	}
+	lower := totalUnits - blockUnits
+	if lower < 0 {
+		lower = 0
+	}
+	upper := totalUnits
+	if upper > bodyUnits {
+		upper = bodyUnits
+	}
+	target := -1
+	if lower <= upper {
+		first := reach[0:words]
+		for unit := upper; unit >= lower; unit-- {
+			if first[unit/64]&(uint64(1)<<uint(unit%64)) != 0 {
+				target = unit
+				break
+			}
+		}
+	}
+	if target < 0 {
+		return xattrPlan{}, fail(KindNoSpace, "attributes do not fit the attribute block")
+	}
+	body := make([]bool, len(sorted))
+	remaining := target
+	for index := range sorted {
+		next := reach[(index+1)*words : (index+2)*words]
+		shift := costs[index] / 4
+		if shift <= remaining {
+			after := remaining - shift
+			if next[after/64]&(uint64(1)<<uint(after%64)) != 0 {
+				body[index] = true
+				remaining = after
+				continue
+			}
+		}
+		if next[remaining/64]&(uint64(1)<<uint(remaining%64)) == 0 {
+			return xattrPlan{}, fail(KindInternal, "attribute layout reconstruction failed")
+		}
+	}
+	if remaining != 0 {
+		return xattrPlan{}, fail(KindInternal, "attribute layout reconstruction failed")
+	}
+	for index := range sorted {
+		if body[index] {
+			plan.body = append(plan.body, sorted[index])
+		} else {
+			plan.block = append(plan.block, sorted[index])
+		}
 	}
 	if len(plan.body) > maxXattrEntries || len(plan.block) > maxXattrEntries {
 		return xattrPlan{}, fail(KindNoSpace, "too many attribute entries")
-	}
-	if xattrBlockHeader+blockEntries+4+blockValues > blockSize {
-		return xattrPlan{}, fail(KindNoSpace, "attributes do not fit the attribute block")
 	}
 	return plan, nil
 }
@@ -92,6 +168,30 @@ func xattrEntryHash(name []byte, value []byte) uint32 {
 	var hash uint32
 	for _, char := range name {
 		hash = (hash << 5) ^ (hash >> 27) ^ uint32(char)
+	}
+	for at := 0; at < len(value); at += 4 {
+		word := uint32(value[at])
+		if at+1 < len(value) {
+			word |= uint32(value[at+1]) << 8
+		}
+		if at+2 < len(value) {
+			word |= uint32(value[at+2]) << 16
+		}
+		if at+3 < len(value) {
+			word |= uint32(value[at+3]) << 24
+		}
+		hash = (hash << 16) ^ (hash >> 16) ^ word
+	}
+	return hash
+}
+
+// xattrEntryHashSigned is the legacy signed-char variant of the entry hash.
+// Old writers folded name bytes through a signed char before widening them;
+// value words are unchanged.
+func xattrEntryHashSigned(name []byte, value []byte) uint32 {
+	var hash uint32
+	for _, char := range name {
+		hash = (hash << 5) ^ (hash >> 27) ^ uint32(int32(int8(char)))
 	}
 	for at := 0; at < len(value); at += 4 {
 		word := uint32(value[at])
