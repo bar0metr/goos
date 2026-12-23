@@ -111,6 +111,42 @@ passed all 487 checks on the same candidate and ISO, including poweroff. M7
 changes no poweroff, ACPI or native syscall code. The root cause remains
 unknown; this is an open timing observation, not a fixed defect.
 
+### Post-acceptance corrective review
+
+Corrective commit `7e060f85` replaces the greedy body fill with an exact
+bounded suffix-bitset DP and applies structural xattr validation in the
+production decoder. F-01 was reproduced red on `ff932f41` in
+`20261223-230825-f01-red`; the prompt set now places `a,c` in the body and
+`b,d` in the external block, and the incremental insertion `a,c,d,b` keeps
+the same final layout. F-02 validation covers external order, entry hashes
+(including the legacy signed variant), header hash and body hashes, and
+`dropXattrBlock` validates both stores before releasing a block. The format
+contract was checked against pinned e2fsprogs 1.47.2 and Linux
+6.12.115-0-virt (`20261223-232449-f02-reference`). Unaligned non-empty value
+offsets are accepted by both, so the decoder does not reject them; an
+unsorted external block made Linux `getxattr` return `ENODATA`; external
+zero and corrupt entry hashes were flagged by `e2fsck`; zero header hashes
+are legitimate; legacy signed entry hashes passed `e2fsck`; a corrupt body
+hash was flagged; Linux `setxattr` left a malformed external block untouched.
+
+Focused host tests, lint and policy checks passed on `7e060f85`
+(`20261223-233650-focused-final1`, `20261223-234035-focused-downstream`).
+The approved integration gates passed on the same candidate:
+`test-ext4-xattr-mutations` (`20261223-234546-xattr-mutations1`) checked five
+clean images and eleven crash cuts with pinned `e2fsck` and `debugfs`;
+`test-ext4-xattr-vm` (`20261223-234745-xattr-vm1`) passed native and Linux
+xattr workloads, shared COW/free and the independent checker with ISO
+SHA-256 `d8784c463ded7ddc0650142b3d93922987f7ce422cae950e3e74cc4be5fa438d`
+and unchanged kernel `b2ca66f0...`; `test-ext4-xattr-roundtrip`
+(`20261224-000729-xattr-roundtrip1`) passed GoOS, Linux 6.12.115-0-virt and
+GoOS again with pinned checkers at every clean handoff. The focused ext4
+suite excluded `TestXattrCrashCuts` and `TestAcceptanceXattrSharedCrashCuts`
+as requested; host crash-cut gates, stress, concurrency, boot, linux-boot,
+`test-all`, `release-check` and other VM suites were not rerun. R2-02
+name-boundary VM assertions and the server-side two-attachment cleanup test
+remain open coverage gaps. The independent corrective reviewer returned PASS
+with no blocking defect and recorded these non-blocking gaps.
+
 On the lab run, the system's settled page count after a `sync` and two
 idle seconds was 6256, 6264, 6267, 6229 and 6265 pages over the five
 rounds, with the kernel at 1517 pages each time and the ext4 service at

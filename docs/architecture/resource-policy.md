@@ -114,6 +114,11 @@ one fixed 64 KiB `xattrList` buffer for filtering a listing, and each
 `vfs.Namespace` owns one fixed 64 KiB `xattrList` buffer (the kernel
 validation `bootVFS` instance accounts for one more in BSS). The new `xattr`
 command owns one 64 KiB value buffer and one 2 KiB hex buffer per process.
+The ext4 placement planner uses a local reachability bitset bounded by
+`(n + 1) * ceil((U / 4 + 1) / 64)` words, with `n <= 512` entries and
+`U <= 4096` body bytes: at most 513 rows of 16 `uint64` words, about 66 KiB
+for one planning call, released before staging. It adds no transaction
+credits or persistent buffers.
 All decode loops are bounded by those lengths and entry counts.
 
 ## Implementation artifacts

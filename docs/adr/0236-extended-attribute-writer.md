@@ -29,9 +29,18 @@ One decoder reads the inode body at `128 + ExtraIsize` and the external
 block. It validates magic, `h_blocks == 1`, `h_refcount >= 1`, the metadata
 checksum, terminators, entry and value bounds, padding, overlaps,
 duplicates across both stores, name lengths, NUL bytes and the 256-entry
-limit. Empty suffixes are valid only for the POSIX ACL and rich ACL indexes.
-Entries with an unknown valid index survive every rewrite; `ea_inode`
-entries fail closed for value reads and every mutation. `KindNoAttr`
+limit. External entries must be in strict canonical order; body entries
+need no order. For entries without an inode value, a body hash must be zero,
+while an external hash must be zero only when the computed hash is zero, or
+match the unsigned or legacy signed-char hash. `ea_inode` entries skip hash
+comparison. A zero header `h_hash` is valid; a nonzero one must equal the
+block hash over the stored entry hashes. Both Linux 6.12 and e2fsprogs 1.47.2
+accept unaligned non-empty value offsets, so the decoder checks bounds but
+does not reject them; the writer still repacks values aligned. Empty suffixes
+are valid only for the POSIX ACL and rich ACL indexes. Entries with an
+unknown valid index survive every rewrite; `ea_inode` entries fail closed
+for value reads and every mutation. `dropXattrBlock` applies the same body
+and external validation before it releases or decrements a block. `KindNoAttr`
 distinguishes a missing name; `ea_inode` remains read-only.
 
 The planner applies existence and flag rules like Linux: an existing name
@@ -42,14 +51,17 @@ without changing ctime or the pending transaction. An empty value is a
 stored entry with length zero.
 
 Entries keep the Linux block order: index, suffix length, suffix bytes.
-A greedy pass fills the inode body using the inode's actual size and extra
-inode size: each entry costs 16 bytes plus its suffix rounded to four,
-each value costs its length rounded to four, and the terminator costs four.
-Overflow entries and values go to one external block whose capacity is
-`32 + entries + 4 + values <= blockSize`. Value offsets count from the
-inode attribute area for the body and from the block start for the external
-store. Every entry and header hash uses the Linux algorithm; the block
-checksum uses the existing `xattrBlockChecksum`. The inode checksum is
+The planner uses an exact bounded suffix-bitset DP over the inode body
+budget: each entry costs 16 bytes plus its suffix rounded to four, each
+value costs its length rounded to four, and the terminator costs four. It
+chooses the largest reachable body cost that leaves the remaining entries
+fitting one external block of `blockSize - 36` usable bytes, preferring
+earlier canonical entries on equal costs. The DP stores at most
+`(n + 1) * ceil((U / 4 + 1) / 64)` words, with `n <= 512` and
+`U <= 4096` bytes; it never uses exponential search. Value offsets count
+from the inode attribute area for the body and from the block start for the
+external store. Every entry and header hash uses the Linux algorithm; the
+block checksum uses the existing `xattrBlockChecksum`. The inode checksum is
 resealed by the existing inode writer. There are no hard-coded 4096-byte
 layouts: the planner reads `blockSize`, inode size and extra inode size.
 Writable mounts remain 4 KiB only; 1 and 2 KiB volumes stay read-only.
