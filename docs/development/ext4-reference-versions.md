@@ -60,7 +60,7 @@ committed bytes of the others alone.
 
 `tools/ext4fixture/make-xattr-fixtures.sh` rebuilds the two xattr images.
 It pins and verifies the Alpine 3.22.8 `vmlinuz-virt` (sha256
-`8ce908a8cb28d55adcacf8a16609fa400e07a8826f0084ae5b13b8cb91b9ab`),
+`8ce908a8cb28d55adcacacf8a16609fa400e07a8826f0084ae5b13b8cb91b9ab`),
 `modloop-virt` (sha256
 `34e9118b3932de15962a35d3b9adc59982a577d74d25418575e1ec596f4ef969`) and the
 static BusyBox (sha256
