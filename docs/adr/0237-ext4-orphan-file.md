@@ -51,10 +51,12 @@ reused linked regular inode is indistinguishable from an interrupted
 truncate; it follows the Linux trim rule. Code comments record that limit.
 GoOS treats an entry naming the orphan file inode itself as corrupt, whether
 the entry comes from an orphan-file slot or the classic chain. Linux
-`ext4_orphan_get` and e2fsck tolerate that linked regular self-reference and
-normalize it. Here the orphan file inode is cleanup metadata, so accepting it
-as a target would let recovery mutate the orphan file or its own slot.
-Validation rejects the self-reference before any cleanup transaction.
+`ext4_orphan_get` calls `ext4_iget` without `EXT4_IGET_SPECIAL`, so
+`__ext4_iget` rejects the orphan-file inode as illegal; e2fsck tolerates a
+linked regular self-reference and normalizes it. Here the orphan file inode
+is cleanup metadata, so accepting it as a target would let recovery mutate
+the orphan file or its own slot. Validation rejects the self-reference before
+any cleanup transaction, aligned with Linux and stricter than e2fsck.
 
 ### Feature and recovery state
 

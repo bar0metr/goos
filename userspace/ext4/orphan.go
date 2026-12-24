@@ -46,9 +46,11 @@ func (fs *FS) isOrphan(number uint32) bool {
 // orphanInode reads an allocated inode whether or not it has links.
 func (fs *FS) orphanInode(number uint32) (*Inode, error) {
 	// The orphan file is metadata for the cleanup structures, not a cleanup
-	// target. Linux and e2fsck tolerate a linked regular reference to it and
-	// normalize it, but GoOS validates entries before cleanup and rejects
-	// this self-reference with the other corrupt orphan references.
+	// target. Linux v6.12 rejects it in ext4_orphan_get because __ext4_iget
+	// refuses s_orphan_file_inum without EXT4_IGET_SPECIAL. e2fsck tolerates
+	// a linked regular reference and normalizes it; GoOS validates entries
+	// before cleanup and rejects this self-reference with the other corrupt
+	// orphan references.
 	if fs.sb.Features.Compat&compatOrphanFile != 0 && number == fs.sb.OrphanFileInode {
 		return nil, corrupt("orphan reference names the orphan file inode")
 	}

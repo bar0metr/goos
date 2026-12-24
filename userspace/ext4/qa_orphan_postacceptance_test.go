@@ -56,9 +56,9 @@ func qaReviewExpectCleanCorrupt(t testing.TB, data []byte, what string) {
 }
 
 // TestQAOrphanSelfReferenceRejected covers the orphan file inode appearing as
-// a cleanup target. Linux v6.12 and e2fsck tolerate a linked regular inode
-// here and normalize it; GoOS fail-closed validation rejects this special
-// inode before any cleanup transaction.
+// a cleanup target. Linux v6.12 rejects it in ext4_orphan_get through
+// __ext4_iget; e2fsck tolerates and normalizes a linked regular inode. GoOS
+// fail-closed validation rejects this special inode before cleanup.
 func TestQAOrphanSelfReferenceRejected(t *testing.T) {
 	base := fixture(t, "orphan-clean").data
 	state := qaOrphanStateAt(t, base)
