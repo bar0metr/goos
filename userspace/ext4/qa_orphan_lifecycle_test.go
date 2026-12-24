@@ -509,3 +509,124 @@ func TestQAOrphanExhaustionFallback(t *testing.T) {
 	}
 	checkVolume(t, device)
 }
+
+// TestQAOrphanFullStorageRecovery crashes with every orphan-file slot and
+// the classic fallback both occupied. The next mount must finish both
+// structures before it accepts requests, then leave a clean reusable volume.
+func TestQAOrphanFullStorageRecovery(t *testing.T) {
+	fs, device := scratch(t, "orphan-small")
+	work, err := fs.Mkdir(root(t, fs), []byte("work"), 0o755, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	baselineBlocks := fs.Info().FreeBlocks
+	baselineInodes := fs.Info().FreeInodes
+	const capacity = 1022
+	pinned := make([]*Inode, 0, capacity)
+	for index := 0; index < capacity; index++ {
+		name := []byte(fmt.Sprintf("f%04d", index))
+		file, err := fs.Create(work, name, ModeRegular|0o644, 0, 0)
+		if err != nil {
+			t.Fatalf("create %d: %v", index, err)
+		}
+		if _, err := fs.WriteFile(file, 0, []byte("x")); err != nil {
+			t.Fatalf("write %d: %v", index, err)
+		}
+		if err := fs.Pin(file); err != nil {
+			t.Fatalf("pin %d: %v", index, err)
+		}
+		if err := fs.Unlink(work, name); err != nil {
+			t.Fatalf("unlink %d: %v", index, err)
+		}
+		pinned = append(pinned, file)
+	}
+	overflow, err := fs.Create(work, []byte("overflow"), ModeRegular|0o644, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fs.WriteFile(overflow, 0, []byte("overflow")); err != nil {
+		t.Fatal(err)
+	}
+	if err := fs.Pin(overflow); err != nil {
+		t.Fatal(err)
+	}
+	if err := fs.Unlink(work, []byte("overflow")); err != nil {
+		t.Fatal(err)
+	}
+	if err := fs.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	state := qaOrphanStateAt(t, device.data)
+	if len(state.slots) != capacity {
+		t.Fatalf("full-storage crash setup has %d slots, want %d", len(state.slots), capacity)
+	}
+	_, _, _, _, last, _ := qaOrphanFeatureBits(device.data)
+	if last != overflow.Number {
+		t.Fatalf("full-storage crash classic head=%d, want overflow inode %d", last, overflow.Number)
+	}
+
+	roDev := &scratchDevice{data: append([]byte(nil), device.data...)}
+	_, err = Mount(roDev, Options{})
+	wantKind(t, err, KindNeedsRecovery)
+	qaMustNoWrites(t, roDev, "full orphan storage read-only refusal")
+
+	crashed := &scratchDevice{data: append([]byte(nil), device.data...)}
+	recovered, err := Mount(crashed, Options{Writable: true, Clock: testClock()})
+	if err != nil {
+		t.Fatalf("full orphan storage recovery: %v", err)
+	}
+	if replay := recovered.Recovery(); replay.Orphans != capacity+1 {
+		t.Fatalf("full orphan storage recovery finished %d orphans, want %d", replay.Orphans, capacity+1)
+	}
+	if got := recovered.Info().FreeBlocks; got != baselineBlocks {
+		t.Fatalf("full orphan storage recovery left free blocks %d, want %d", got, baselineBlocks)
+	}
+	if got := recovered.Info().FreeInodes; got != baselineInodes {
+		t.Fatalf("full orphan storage recovery left free inodes %d, want %d", got, baselineInodes)
+	}
+	if _, err := recovered.HeldInode(pinned[0].Number); err == nil {
+		t.Fatal("full orphan storage recovery left an unlinked pinned inode alive")
+	}
+	if err := recovered.Unmount(); err != nil {
+		t.Fatalf("unmount after full orphan storage recovery: %v", err)
+	}
+	compat, incompat, ro, sbstate, last, inode := qaOrphanFeatureBits(crashed.data)
+	if compat&qaOrphanCompatFile == 0 || inode == 0 || ro&qaOrphanROPresent != 0 ||
+		incompat&0x4 != 0 || sbstate&0x1 == 0 || last != 0 {
+		t.Fatalf("full orphan storage clean state: compat=%#x incompat=%#x ro=%#x state=%#x last=%d",
+			compat, incompat, ro, sbstate, last)
+	}
+	if state := qaOrphanStateAt(t, crashed.data); len(state.slots) != 0 {
+		t.Fatalf("full orphan storage recovery left %d occupied slots", len(state.slots))
+	}
+	for path, want := range map[string]string{
+		"/keep.txt":        "linked sentinel\n",
+		"/linux-clean.txt": "clean from linux\n",
+	} {
+		if got := string(qaRawReadPath(t, crashed.data, path)); got != want {
+			t.Fatalf("full orphan storage recovery changed %s: %q", path, got)
+		}
+	}
+	checkVolume(t, crashed)
+	roAfter := &scratchDevice{data: append([]byte(nil), crashed.data...)}
+	reread, err := Mount(roAfter, Options{})
+	if err != nil {
+		t.Fatalf("read-only mount after full orphan storage recovery: %v", err)
+	}
+	if err := reread.Unmount(); err != nil {
+		t.Fatal(err)
+	}
+	qaMustNoWrites(t, roAfter, "read-only mount after full orphan storage recovery")
+	again := &scratchDevice{data: append([]byte(nil), crashed.data...)}
+	repeated, err := Mount(again, Options{Writable: true, Clock: testClock()})
+	if err != nil {
+		t.Fatalf("repeated full orphan storage recovery: %v", err)
+	}
+	if replay := repeated.Recovery(); replay.Orphans != 0 || replay.Transactions != 0 {
+		t.Fatalf("repeated full orphan storage recovery repeated work: %+v", replay)
+	}
+	if err := repeated.Unmount(); err != nil {
+		t.Fatal(err)
+	}
+	checkVolume(t, again)
+}

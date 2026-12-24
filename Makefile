@@ -1080,8 +1080,8 @@ test-ext4-orphan-mutations:
 	$(BUILD_ENV) tools/ext4fixture/check-orphan-mutations.sh
 
 # M8a guest interoperability gate: GoOS handles orphan_file, open-unlinked
-# and truncate workloads on real partitions, then pinned debugfs/e2fsck -fn
-# inspect the clean extracted images.
+# handles and native namespace workloads on real partitions, then pinned
+# debugfs/e2fsck -fn inspect the clean extracted images.
 test-ext4-orphan-vm:
 	@$(MAKE) --no-print-directory iso system-tree VALIDATION=1
 	@MEMORY=$(MEMORY) tests/boot/ext4-orphan.sh $(ISO) $(OVMF_CODE) $(BUILD_DIR)/ext4-orphan
