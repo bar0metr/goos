@@ -1,8 +1,20 @@
 package ext4
 
 const (
-	groupInodeUninit = 0x1
-	groupBlockUninit = 0x2
+	groupInodeUninit  = 0x1
+	groupBlockUninit  = 0x2
+	groupItableZeroed = 0x4
+	groupKnownFlags   = groupInodeUninit | groupBlockUninit | groupItableZeroed
+)
+
+// Packed metadata intervals. The low two bits name the kind; the rest is
+// the first block. A block number fits in 62 bits because a block is at
+// least 1 KiB and the volume fits in a 64-bit byte count.
+const (
+	rangeBlockBitmap = iota
+	rangeInodeBitmap
+	rangeInodeTable
+	rangeKindMask = 3
 )
 
 // Group is one decoded block group descriptor.
@@ -117,52 +129,238 @@ func (fs *FS) groupBlocks(group uint32) uint64 {
 	return remaining
 }
 
-// validateGroups checks every descriptor once at mount: checksums, metadata
-// locations inside the volume and outside the superblock and descriptor
-// table, and counts within the group's size. Free counts are summed so a
-// mismatch with the superblock is reported as damage only on writable
-// mounts; Linux tolerates the lag after an unclean shutdown.
-func (fs *FS) validateGroups() error {
-	tableBlocks := (fs.groups*uint64(fs.sb.DescriptorSize) + uint64(fs.blockSize) - 1) / uint64(fs.blockSize)
-	reservedEnd := uint64(fs.sb.FirstDataBlock) + 1 + tableBlocks
-	itableBlocks := uint64(fs.sb.InodesPerGroup) * uint64(fs.sb.InodeSize) / uint64(fs.blockSize)
-	inside := func(start uint64, count uint64) bool {
-		end, ok := addOK(start, count)
-		return ok && start >= reservedEnd && end <= fs.sb.BlocksCount
+// descriptorTableBlocks is the number of blocks one copy of the group
+// descriptor table occupies.
+func (fs *FS) descriptorTableBlocks() uint64 {
+	return (fs.groups*uint64(fs.sb.DescriptorSize) + uint64(fs.blockSize) - 1) / uint64(fs.blockSize)
+}
+
+// inodeTableBlocks is the number of blocks one group's inode table occupies.
+func (fs *FS) inodeTableBlocks() uint64 {
+	return uint64(fs.sb.InodesPerGroup) * uint64(fs.sb.InodeSize) / uint64(fs.blockSize)
+}
+
+// baseMetaBounds returns the reserved superblock, descriptor table and
+// reserved GDT interval at the start of a group that carries a backup. The
+// first block is the boot area of a 1 KiB volume, which precedes group 0.
+func (fs *FS) baseMetaBounds(group uint32) (uint64, uint64) {
+	start := fs.groupStart(group)
+	first := start
+	if group == 0 {
+		first = 0
 	}
+	return first, start + 1 + fs.descriptorTableBlocks() + uint64(fs.sb.ReservedGDTBlocks)
+}
+
+func packRange(start uint64, kind uint64) uint64 { return start<<2 | kind }
+
+// rangeBounds decodes a packed interval into [start, end).
+func (fs *FS) rangeBounds(value uint64) (uint64, uint64) {
+	start := value >> 2
+	if value&rangeKindMask == rangeInodeTable {
+		return start, start + fs.inodeTableBlocks()
+	}
+	return start, start + 1
+}
+
+// groupMetadataRanges lists the block bitmap, inode bitmap and inode table
+// interval of every group, packed as a block and its kind. It is bounded by
+// three entries per group (24 MB at the 1M group ceiling) and used only
+// transiently by mount validation. Base superblock areas are ordered by
+// group and merged with this list without storing them.
+func (fs *FS) groupMetadataRanges() ([]uint64, error) {
+	ranges := make([]uint64, 0, int(fs.groups)*3)
+	for group := uint32(0); uint64(group) < fs.groups; group++ {
+		desc, err := fs.group(group)
+		if err != nil {
+			return nil, err
+		}
+		ranges = append(ranges,
+			packRange(desc.BlockBitmap, rangeBlockBitmap),
+			packRange(desc.InodeBitmap, rangeInodeBitmap),
+			packRange(desc.InodeTable, rangeInodeTable))
+	}
+	return ranges, nil
+}
+
+// groupClip returns the part of [first, last) inside [start, end).
+func groupClip(first, last, start, end uint64) (uint64, uint64, bool) {
+	if first < start {
+		first = start
+	}
+	if last > end {
+		last = end
+	}
+	return first, last, first < last
+}
+
+// markGroupRun sets in bits the blocks of [start, end) that [first, last)
+// covers. Validation, protected-bit checks and initBlockBitmap all derive
+// group overhead through this clipping.
+func markGroupRun(bits []byte, start, end, first, last uint64) {
+	first, last, ok := groupClip(first, last, start, end)
+	if !ok {
+		return
+	}
+	for block := first; block < last; block++ {
+		setBit(bits, block-start)
+	}
+}
+
+// validateGroups checks every descriptor once at mount: checksums, legal
+// group flags, metadata locations inside the volume and outside every
+// superblock, descriptor and reserved GDT area, and disjoint metadata
+// intervals across groups, including flex_bg placement. An uninitialized
+// block group must agree with the free count its geometry derives. Counts
+// are checked against each group and against the initialized flags before
+// any mount mutation; verifyGroupCounts checks initialized bitmap bits on
+// writable mounts. Complete free-count sums against the superblock are
+// deliberately left to writable mounts: Linux tolerates their lag after
+// an unclean shutdown.
+func (fs *FS) validateGroups() error {
+	itableBlocks := fs.inodeTableBlocks()
+	ranges := make([]uint64, 0, int(fs.groups)*3)
 	for group := uint32(0); uint64(group) < fs.groups; group++ {
 		desc, err := fs.group(group)
 		if err != nil {
 			return err
 		}
-		if !inside(desc.BlockBitmap, 1) || !inside(desc.InodeBitmap, 1) || !inside(desc.InodeTable, itableBlocks) {
-			return corrupt("group metadata outside the volume or over the descriptor table")
+		if desc.Flags&^groupKnownFlags != 0 {
+			return corrupt("unknown block group flags")
 		}
-		if desc.BlockBitmap == desc.InodeBitmap ||
-			(desc.BlockBitmap >= desc.InodeTable && desc.BlockBitmap < desc.InodeTable+itableBlocks) ||
-			(desc.InodeBitmap >= desc.InodeTable && desc.InodeBitmap < desc.InodeTable+itableBlocks) {
-			return corrupt("group bitmaps overlap each other or the inode table")
-		}
-		if fs.sb.Features.Incompat&incompatFlexBG == 0 {
-			start := uint64(fs.sb.FirstDataBlock) + uint64(group)*uint64(fs.sb.BlocksPerGroup)
-			end := start + fs.groupBlocks(group)
-			if desc.BlockBitmap < start || desc.BlockBitmap >= end ||
-				desc.InodeBitmap < start || desc.InodeBitmap >= end ||
-				desc.InodeTable < start || desc.InodeTable+itableBlocks > end {
-				return corrupt("group metadata outside its group without flex_bg")
+		if !fs.groupsInitialized() {
+			if desc.Flags&(groupInodeUninit|groupBlockUninit) != 0 {
+				return corrupt("uninitialized group flags without group checksums")
+			}
+			if desc.ItableUnused != 0 {
+				return corrupt("itable_unused without group checksums")
 			}
 		}
+		if group == 0 && desc.Flags&(groupInodeUninit|groupBlockUninit) != 0 {
+			return corrupt("first block group marked uninitialized")
+		}
+		if uint64(group)+1 == fs.groups && desc.Flags&groupBlockUninit != 0 {
+			return corrupt("last block group marked block uninitialized")
+		}
+		if desc.Flags&groupInodeUninit != 0 &&
+			(desc.FreeInodes != fs.sb.InodesPerGroup || desc.UsedDirs != 0) {
+			return corrupt("uninitialized inode group with inodes in use")
+		}
 		if uint64(desc.FreeBlocks) > fs.groupBlocks(group) || desc.FreeInodes > fs.sb.InodesPerGroup ||
-			desc.UsedDirs > fs.sb.InodesPerGroup || desc.ItableUnused > fs.sb.InodesPerGroup {
+			desc.UsedDirs > fs.sb.InodesPerGroup || desc.ItableUnused > fs.sb.InodesPerGroup ||
+			desc.ItableUnused > desc.FreeInodes {
 			return corrupt("group counts larger than the group")
 		}
-		if !fs.groupsInitialized() && desc.Flags&(groupInodeUninit|groupBlockUninit) != 0 {
-			return corrupt("uninitialized group flags without group checksums")
+		if fs.groupHasSuper(group) {
+			first, end := fs.baseMetaBounds(group)
+			groupEnd := fs.groupStart(group) + fs.groupBlocks(group)
+			if end < first || end > groupEnd {
+				return corrupt("backup superblock or descriptor table outside its group")
+			}
+		}
+		for _, entry := range [...]struct {
+			start uint64
+			kind  uint64
+		}{
+			{desc.BlockBitmap, rangeBlockBitmap},
+			{desc.InodeBitmap, rangeInodeBitmap},
+			{desc.InodeTable, rangeInodeTable},
+		} {
+			length := uint64(1)
+			if entry.kind == rangeInodeTable {
+				length = itableBlocks
+			}
+			end, ok := addOK(entry.start, length)
+			if !ok || end > fs.sb.BlocksCount {
+				return corrupt("group metadata outside the volume")
+			}
+			if fs.sb.Features.Incompat&incompatFlexBG == 0 {
+				start := fs.groupStart(group)
+				if entry.start < start || end > start+fs.groupBlocks(group) {
+					return corrupt("group metadata outside its group without flex_bg")
+				}
+			}
+			ranges = append(ranges, packRange(entry.start, entry.kind))
+		}
+	}
+	sortBlocks(ranges)
+	var previousEnd uint64
+	for index, value := range ranges {
+		start, end := fs.rangeBounds(value)
+		if end < start || end > fs.sb.BlocksCount {
+			return corrupt("group metadata outside the volume")
+		}
+		if index > 0 && start < previousEnd {
+			return corrupt("group metadata ranges overlap")
+		}
+		previousEnd = end
+	}
+	// Every reserved base area fits in its own group, so the areas are
+	// ordered and disjoint. Merge them with the sorted metadata intervals
+	// without allocating a second range list.
+	mi := 0
+	for group := uint32(0); uint64(group) < fs.groups; group++ {
+		if !fs.groupHasSuper(group) {
+			continue
+		}
+		first, last := fs.baseMetaBounds(group)
+		for mi < len(ranges) {
+			_, end := fs.rangeBounds(ranges[mi])
+			if end > first {
+				break
+			}
+			mi++
+		}
+		if mi < len(ranges) {
+			start, _ := fs.rangeBounds(ranges[mi])
+			if start < last {
+				return corrupt("group metadata overlaps a superblock, descriptor table or reserved GDT area")
+			}
+		}
+	}
+	// A block bitmap the descriptor marks uninitialized must agree with the
+	// free count its geometry derives: group blocks minus every reserved
+	// base block and every group's metadata interval physically inside it.
+	baseBlocks := 1 + fs.descriptorTableBlocks() + uint64(fs.sb.ReservedGDTBlocks)
+	mi = 0
+	for group := uint32(0); uint64(group) < fs.groups; group++ {
+		desc, err := fs.group(group)
+		if err != nil {
+			return err
 		}
 		if fs.sb.HasMetadataCsum() {
 			if err := fs.verifyBitmaps(group, &desc); err != nil {
 				return err
 			}
+		}
+		if desc.Flags&groupBlockUninit == 0 {
+			continue
+		}
+		start := fs.groupStart(group)
+		end := start + fs.groupBlocks(group)
+		for mi < len(ranges) {
+			_, rangeEnd := fs.rangeBounds(ranges[mi])
+			if rangeEnd > start {
+				break
+			}
+			mi++
+		}
+		overhead := uint64(0)
+		if fs.groupHasSuper(group) {
+			overhead += baseBlocks
+		}
+		for index := mi; index < len(ranges); index++ {
+			first, last := fs.rangeBounds(ranges[index])
+			if first >= end {
+				break
+			}
+			first, last, ok := groupClip(first, last, start, end)
+			if ok {
+				overhead += last - first
+			}
+		}
+		if fs.groupBlocks(group)-overhead != uint64(desc.FreeBlocks) {
+			return corrupt("uninitialized group free count disagrees with its metadata")
 		}
 	}
 	return nil

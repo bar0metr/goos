@@ -211,7 +211,7 @@ func TestAcceptanceXattrReadOnlyAndNoPromotion(t *testing.T) {
 	if ro.Pending() {
 		t.Fatal("read-only xattr calls left pending state")
 	}
-	for _, name := range []string{"legacy", "blockmap-1k"} {
+	for _, name := range []string{"blockmap-1k"} {
 		_, err := Mount(fixture(t, name), Options{Writable: true, Clock: testClock()})
 		if KindOf(err) != KindReadOnly {
 			t.Fatalf("writable mount of %s = %v, want read-only (no feature promotion)", name, err)

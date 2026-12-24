@@ -1,10 +1,9 @@
 package ext4
 
 // Block and inode allocation. Every bitmap, descriptor and counter change
-// goes through the open transaction; descriptor and bitmap checksums are
-// recomputed whenever one changes.
-
-const groupItableZeroed = 0x4
+// goes through the open transaction. A group descriptor checksum is
+// recomputed whenever one changes; metadata_csum profiles also refresh the
+// bitmap checksum fields, while GDT_CSUM-only leaves those fields alone.
 
 func setBit(bitmap []byte, bit uint64)       { bitmap[bit/8] |= 1 << (bit % 8) }
 func clearBit(bitmap []byte, bit uint64)     { bitmap[bit/8] &^= 1 << (bit % 8) }
@@ -35,9 +34,10 @@ func isPowerOf(value uint32, base uint32) bool {
 	return value == 1
 }
 
-// sealGroup recomputes the bitmap checksums and the descriptor checksum of
-// group and stages the descriptor with desc's counts and flags. Bitmaps are
-// read through the transaction, so staged changes are covered.
+// sealGroup recomputes the descriptor checksum of group and stages the
+// descriptor with desc's counts and flags. On metadata_csum volumes it also
+// recomputes the bitmap checksums from the transaction, so staged changes
+// are covered; the CRC16 profile writes no CRC32C fields.
 func (fs *FS) sealGroup(group uint32, desc *Group) error {
 	wide := fs.sb.DescriptorSize >= 64
 	if fs.sb.HasMetadataCsum() {
@@ -90,51 +90,38 @@ func (fs *FS) sealGroup(group uint32, desc *Group) error {
 }
 
 // initBlockBitmap builds and stages the block bitmap of a group whose
-// descriptor marks it uninitialized: the bits of its superblock backup,
-// descriptor table copy and reserved descriptor blocks, of every group's
-// bitmaps and inode table that lie inside it, and the padding past its last
-// block. The result must agree with the descriptor's free count.
+// descriptor marks it uninitialized: every reserved metadata block that
+// lies inside it, including other groups' flex metadata, and the padding
+// past its last block. The overhead comes from the same intervals
+// validateGroups checked, and the result must agree with the descriptor's
+// free count. Clearing BLOCK_UNINIT does not mark the group's inode table
+// zeroed.
 func (fs *FS) initBlockBitmap(group uint32, desc *Group) error {
 	data, err := fs.stageZero(desc.BlockBitmap, true)
 	if err != nil {
 		return err
 	}
-	start, count := fs.groupStart(group), fs.groupBlocks(group)
-	mark := func(first uint64, length uint64) {
-		for block := first; block < first+length; block++ {
-			if block >= start && block-start < count {
-				setBit(data, block-start)
-			}
-		}
-	}
+	start := fs.groupStart(group)
+	count := fs.groupBlocks(group)
+	end := start + count
 	if fs.groupHasSuper(group) {
-		tableBlocks := (fs.groups*uint64(fs.sb.DescriptorSize) + uint64(fs.blockSize) - 1) / uint64(fs.blockSize)
-		first := start
-		if group == 0 {
-			first = 0
-		}
-		mark(first, start-first+1+tableBlocks+uint64(fs.sb.ReservedGDTBlocks))
+		first, last := fs.baseMetaBounds(group)
+		markGroupRun(data, start, end, first, last)
 	}
-	itableBlocks := uint64(fs.sb.InodesPerGroup) * uint64(fs.sb.InodeSize) / uint64(fs.blockSize)
+	itableBlocks := fs.inodeTableBlocks()
 	for other := uint32(0); uint64(other) < fs.groups; other++ {
 		otherDesc, err := fs.group(other)
 		if err != nil {
 			return err
 		}
-		mark(otherDesc.BlockBitmap, 1)
-		mark(otherDesc.InodeBitmap, 1)
-		mark(otherDesc.InodeTable, itableBlocks)
+		markGroupRun(data, start, end, otherDesc.BlockBitmap, otherDesc.BlockBitmap+1)
+		markGroupRun(data, start, end, otherDesc.InodeBitmap, otherDesc.InodeBitmap+1)
+		markGroupRun(data, start, end, otherDesc.InodeTable, otherDesc.InodeTable+itableBlocks)
 	}
 	for bit := count; bit < uint64(fs.blockSize)*8; bit++ {
 		setBit(data, bit)
 	}
-	free := uint64(0)
-	for bit := uint64(0); bit < count; bit++ {
-		if !testBit(data, bit) {
-			free++
-		}
-	}
-	if free != uint64(desc.FreeBlocks) {
+	if clearBits(data, 0, count) != uint64(desc.FreeBlocks) {
 		return corrupt("uninitialized group free count disagrees with its metadata")
 	}
 	desc.Flags &^= groupBlockUninit
@@ -142,7 +129,10 @@ func (fs *FS) initBlockBitmap(group uint32, desc *Group) error {
 }
 
 // initInodeBitmap stages an empty inode bitmap for a group whose descriptor
-// marks it uninitialized; bits past the group's inodes are padding.
+// marks it uninitialized; bits past the group's inodes are padding. First
+// use resets the unused-table high-water mark: the old value in an
+// uninitialized group has no meaning. The inode table bytes are still not
+// zeroed, so INODE_ZEROED stays exactly as the descriptor had it.
 func (fs *FS) initInodeBitmap(desc *Group) error {
 	data, err := fs.stageZero(desc.InodeBitmap, true)
 	if err != nil {
@@ -152,6 +142,7 @@ func (fs *FS) initInodeBitmap(desc *Group) error {
 		setBit(data, bit)
 	}
 	desc.Flags &^= groupInodeUninit
+	desc.ItableUnused = fs.sb.InodesPerGroup
 	return nil
 }
 
@@ -197,6 +188,7 @@ func (fs *FS) allocBlocks(goal uint64, want uint64) (uint64, uint64, error) {
 		}
 		var bitmap []byte
 		var unlock func()
+		wasUninit := desc.Flags&groupBlockUninit != 0
 		if desc.Flags&groupBlockUninit != 0 {
 			if err := fs.initBlockBitmap(group, &desc); err != nil {
 				return 0, 0, err
@@ -215,6 +207,11 @@ func (fs *FS) allocBlocks(goal uint64, want uint64) (uint64, uint64, error) {
 		}
 		unlock()
 		if run == 0 {
+			if wasUninit {
+				// The staged initialization must not reach a commit
+				// without the descriptor clearing BLOCK_UNINIT.
+				return 0, 0, corrupt("uninitialized group free count disagrees with its bitmap")
+			}
 			continue
 		}
 		if run > uint64(desc.FreeBlocks) {
@@ -423,17 +420,49 @@ func (fs *FS) freeInode(inode *Inode) error {
 
 // verifyGroupCounts checks every initialized bitmap against its
 // descriptor before a volume is opened for mutation: the free counts must
-// equal the clear bits, padding bits must be set, and no inode in the
+// equal the clear bits, padding bits must be set, protected metadata and
+// group 0's reserved inodes must stay allocated, and no inode in the
 // unused table tail may be in use. The allocators trust the counts, so a
 // checksum-consistent image whose counts disagree is refused here rather
-// than letting a count wrap.
+// than letting a count wrap. The metadata ranges are sorted once and
+// swept alongside groups in block order.
 func (fs *FS) verifyGroupCounts() error {
+	ranges, err := fs.groupMetadataRanges()
+	if err != nil {
+		return err
+	}
+	sortBlocks(ranges)
+	overhead := make([]byte, fs.blockSize)
+	mi := 0
 	for group := uint32(0); uint64(group) < fs.groups; group++ {
+		start := fs.groupStart(group)
+		end := start + fs.groupBlocks(group)
+		for mi < len(ranges) {
+			_, rangeEnd := fs.rangeBounds(ranges[mi])
+			if rangeEnd > start {
+				break
+			}
+			mi++
+		}
 		desc, err := fs.group(group)
 		if err != nil {
 			return err
 		}
 		if desc.Flags&groupBlockUninit == 0 {
+			for index := range overhead {
+				overhead[index] = 0
+			}
+			if fs.groupHasSuper(group) {
+				first, last := fs.baseMetaBounds(group)
+				markGroupRun(overhead, start, end, first, last)
+			}
+			for index := mi; index < len(ranges); index++ {
+				first, last := fs.rangeBounds(ranges[index])
+				if first >= end {
+					break
+				}
+				markGroupRun(overhead, start, end, first, last)
+			}
 			if err := fs.cache.withBlock(desc.BlockBitmap, func(bitmap []byte) error {
 				count := fs.groupBlocks(group)
 				if free := clearBits(bitmap, 0, count); free != uint64(desc.FreeBlocks) {
@@ -441,6 +470,11 @@ func (fs *FS) verifyGroupCounts() error {
 				}
 				if clearBits(bitmap, count, uint64(fs.blockSize)*8) != 0 {
 					return corrupt("block bitmap padding bits clear")
+				}
+				for bit := uint64(0); bit < count; bit++ {
+					if testBit(overhead, bit) && !testBit(bitmap, bit) {
+						return corrupt("protected metadata block marked free")
+					}
 				}
 				return nil
 			}); err != nil {
@@ -455,6 +489,17 @@ func (fs *FS) verifyGroupCounts() error {
 				}
 				if clearBits(bitmap, inodes, uint64(fs.blockSize)*8) != 0 {
 					return corrupt("inode bitmap padding bits clear")
+				}
+				if group == 0 {
+					reserved := uint64(fs.sb.FirstInode - 1)
+					if reserved > inodes {
+						reserved = inodes
+					}
+					for bit := uint64(0); bit < reserved; bit++ {
+						if !testBit(bitmap, bit) {
+							return corrupt("reserved inode marked free")
+						}
+					}
 				}
 				used := inodes - uint64(desc.ItableUnused)
 				if clearBits(bitmap, used, inodes) != inodes-used {

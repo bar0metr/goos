@@ -52,6 +52,11 @@ committed bytes of the others alone.
 | `orphan-dirty` | same as `orphan-clean` | Linux leaves an open-unlinked inode in one orphan-file slot and sets `orphan_present`; `e2fsck -fn` fails before recovery |
 | `orphan-classic` | same profile without `orphan_file` | the same open-unlinked workload on the classic `s_last_orphan` chain |
 | `orphan-small` | same as `orphan-clean` with `orphan_file_size=1` | one-block orphan file with 1022 slots for exhaustion and classic fallback |
+| `uninit-32` | GDT_CSUM (`uninit_bg`), no `metadata_csum`, 32-byte descriptors, 4 KiB blocks, 8 groups | small tree, lazy inode tables, real `BLOCK_UNINIT` and `INODE_UNINIT` groups, partial last group |
+| `uninit-wide` | same as `uninit-32` plus `64bit` and 128-byte descriptors | same tree and lazy group layout |
+| `uninit-control` | `metadata_csum` + `64bit`, 128-byte descriptors, same geometry | matching CRC32C control for the lazy group layout |
+| `uninit-orphan` | `uninit_bg` + `orphan_file` + `64bit`, 64-byte descriptors | valid combined CRC16 profile with a four-block orphan file |
+| `uninit-seed` | `metadata_csum` + `metadata_csum_seed` + `64bit`, 64-byte descriptors | stored checksum seed control |
 
 `tools/ext4fixture/make-xattr-fixtures.sh` rebuilds the two xattr images.
 It pins and verifies the Alpine 3.22.8 `vmlinuz-virt` (sha256
@@ -68,3 +73,14 @@ with the same pinned container, kernel, modloop and BusyBox. It records raw
 orphan-block geometry, slot counts, magic, e2fsck results and recovery in
 `orphan-fixtures.txt` and `orphan-fixtures.tsv`; `SHA256SUMS` pins the
 committed images.
+
+`tools/ext4fixture/make-uninit-fixtures.sh` rebuilds the five M8b images
+with the pinned e2fsprogs container. It records raw group flags, free
+counts, directory counts, `itable_unused`, descriptor checksums and tool or
+geometry provenance in `uninit-fixtures.tsv` and `uninit-fixtures.txt`;
+`SHA256SUMS` pins all committed images. `check-uninit-fixture.sh` rechecks
+the raw profiles and every image with `e2fsck -fn`.
+As with the other `mke2fs -d` images, the source inode change time comes
+from the container build clock, so rebuilt raw bytes can differ in inode
+timestamps even with fixed UUIDs, seeds, geometry and `E2FSPROGS_FAKE_TIME`.
+The committed gzip hashes are the reference.

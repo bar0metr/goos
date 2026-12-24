@@ -18,7 +18,7 @@ when an instance fails.
 
 ## What the reader accepts
 
-The writable target profile is the one `mke2fs` builds with:
+The CRC32C writable profile is the one `mke2fs` builds with:
 
 ```sh
 mke2fs -t ext4 -b 4096 -I 256 \
@@ -31,16 +31,32 @@ GoOS writes that orphan file and falls back to the classic `s_last_orphan`
 chain when it is full. Check the result with `dumpe2fs -h IMAGE` before you
 rely on it.
 
+M8b also writes 4 KiB volumes with `uninit_bg` (GDT_CSUM) and no
+`metadata_csum` (ADR 0238). Build that profile with the same feature list
+minus `metadata_csum`: `uninit_bg` supplies CRC16 descriptor checksums and
+the lazy `BLOCK_UNINIT`, `INODE_UNINIT` and `INODE_ZEROED` group flags. On
+this profile GoOS writes CRC16 descriptors only, uses the default
+unchecksummed JBD2 log, and leaves the CRC32C metadata fields absent.
+`metadata_csum_seed` requires `metadata_csum`. A volume with both
+`metadata_csum` and `uninit_bg`, or with neither, mounts read-only; GoOS
+does not remove a feature bit to make it writable. Linux default mount
+options work with the CRC16 profile. A journal written with Linux
+`journal_checksum` uses the compat CRC32 v1 format, which GoOS refuses; a
+checksummed v2 or v3 journal on a `uninit_bg`-only volume is also refused
+read-write before any write.
+
 docs/development/ext4-feature-matrix.md lists every feature bit and what
-the reader does with it. Older volumes with `uninit_bg`, block-mapped
-ext3-style files, and 1 or 2 KiB blocks mount read-only.
+the reader does with it. Block-mapped ext3-style files and 1 or 2 KiB
+blocks mount read-only.
 
 ## What it refuses
 
 The reader refuses volumes it cannot interpret: unknown incompat or
 ro_compat bits, encryption, casefold, `inline_data`, `bigalloc`,
 `meta_bg`, external journals, multi-mount protection, and checksum
-mismatches in the superblock, group descriptors or bitmaps. A volume Linux
+mismatches in the superblock, group descriptors or bitmaps. Group flags,
+reserved metadata placement, initialization counts and protected bitmap
+bits are validated before a writable mount changes the volume. A volume Linux
 did not unmount cleanly, or one whose journal holds transactions, is
 refused read-only as needing recovery. Mount it with `-o rw` once, which
 replays the journal, or mount it on Linux or run `e2fsck -fy`, then try
@@ -177,3 +193,15 @@ boots real orphan_file partitions and checks the results. `make
 test-ext4-orphan-roundtrip` runs GoOS, Linux 6.12 and GoOS with independent
 clean handoff inspection. These targets are wired into `test-all` and
 `release-check`.
+
+`make test-ext4-uninit-unit` runs the CRC16 profile, descriptor vector,
+group-flag and bitmap, first-use allocation, stale inode, journal mode,
+rollback and crash-cut host tests. `make test-ext4-uninit-fixtures` checks
+the pinned `uninit-32`, `uninit-wide`, `uninit-control`, `uninit-orphan`
+and `uninit-seed` images. `make test-ext4-uninit-mutations` exports clean
+and crash-cut images and checks them with pinned `e2fsck` and `debugfs`.
+`make test-ext4-uninit-vm` boots real GDT_CSUM partitions, triggers first
+use and validates the clean extracted images. `make
+test-ext4-uninit-roundtrip` runs Linux 6.12, GoOS, Linux and GoOS again,
+then preserves a raw dirty cut and recovers it. These targets are wired
+into `test-all` and `release-check`.

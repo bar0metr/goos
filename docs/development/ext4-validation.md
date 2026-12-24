@@ -32,8 +32,15 @@ KVM on the same node.
 | `make test-ext4-orphan-mutations` | exported clean and crash-cut orphan_file images: preserved raw hashes, pinned `e2fsck -fy` recovery, clean `-fn`, debugfs tree match and repeated replay | host, Docker |
 | `make test-ext4-orphan-vm` | writable orphan_file partitions, native namespace operations, Linux `abi-probe ext4-rw` live handles, read-only remount and clean unmount; extracted images checked by pinned `debugfs` and `e2fsck -fn` | TCG, Docker |
 | `make test-ext4-orphan-roundtrip` | GoOS, real Linux 6.12 guest and GoOS again on orphan_file partitions with pinned `debugfs` and `e2fsck -fn` at every clean handoff | TCG, Docker |
+| `make test-ext4-uninit-unit` | CRC16 profile negotiation, descriptor vectors and sizes, lazy group flags/bitmaps, protected metadata bits, first-use allocation, stale inode safety, journal-mode refusals, ENOSPC/credits rollback and deterministic crash cuts | host |
+| `make test-ext4-uninit-fixtures` | pinned `uninit-32`, `uninit-wide`, `uninit-control`, `uninit-orphan` and `uninit-seed` raw profiles, flags, geometry, provenance and `e2fsck -fn` | host, Docker |
+| `make test-ext4-uninit-mutations` | exported clean and deterministic crash-cut GDT_CSUM images checked by pinned `e2fsck -fn`/`-fy` and `debugfs`, raw preservation and repeated recovery | host, Docker |
+| `make test-ext4-uninit-vm` | GoOS first-use allocation on 32-byte and wide GDT_CSUM partitions plus CRC32C control, Linux `abi-probe ext4-rw`, read-only remount, pinned `debugfs`/`e2fsck -fn` | TCG, Docker |
+| `make test-ext4-uninit-roundtrip` | Linux 6.12 → GoOS → Linux → GoOS handoff on GDT_CSUM partitions, clean pinned checks, then raw dirty cut and GoOS/e2fsck recovery | TCG, Docker |
 
-`test-all` and `release-check` run the five `test-ext4-xattr-*` gates and the five `test-ext4-orphan-*` gates: unit, fixtures, VM, mutations and roundtrip.
+`test-all` and `release-check` run the five `test-ext4-xattr-*` gates, the five
+`test-ext4-orphan-*` gates and the five `test-ext4-uninit-*` gates: unit,
+fixtures, VM, mutations and roundtrip.
 `test-all` and `release-check` run `test-ext4-concurrency`, including its
 `test-ext4-read-equivalence` prerequisite, alongside the pre-M3 host and TCG
 gates. `release-check` also runs `test-ext4-read-restart` after `test-ext4-rw`.

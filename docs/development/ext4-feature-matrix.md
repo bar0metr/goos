@@ -16,10 +16,32 @@ Bits the table does not list count as unknown. An unknown `incompat` or
 read-only mount only, because compat features such as `fast_commit` can
 change what a writer must maintain.
 
-A read-write mount also needs all of `has_journal`, `extent`, `filetype`
-and `metadata_csum`, 4 KiB blocks, and a version 2 journal superblock
-without async commit, fast commit or the CRC32 commit checksum (ADR 0225).
-The ext4 service mounts a volume read-write only for a `rw` mount (ADR 0226).
+A read-write mount needs `has_journal`, `extent`, `filetype`, 4 KiB blocks,
+and a version 2 journal superblock without async commit, fast commit or the
+compat CRC32 commit checksum (ADR 0225). It also needs one group-descriptor
+checksum profile, either `metadata_csum` or `uninit_bg` (ADR 0238). The ext4
+service mounts a volume read-write only for a `rw` mount (ADR 0226).
+
+`metadata_csum` selects the CRC32C profile: CRC32C descriptor, bitmap, inode,
+extent, directory, hash-tree, xattr, orphan-file and superblock checksums,
+with JBD2 checksum v3. `metadata_csum_seed` supplies the stored seed for that
+profile. `uninit_bg` alone selects the CRC16 profile: CRC16 covers group
+descriptors, and the volume carries no CRC32C metadata fields. On that
+profile the writer uses an unchecksummed JBD2 log with revoke records and
+64-bit tags when `64bit` is set, which matches Linux with default mount
+options. A journal advertising checksum v2 or v3 on a `uninit_bg`-only
+volume is refused read-write before any write; a clean volume remains
+readable read-only. Linux `journal_checksum` writes the compat CRC32 v1 log,
+which GoOS refuses in both writable profiles. CRC16 does not protect the
+journal, primary superblock, bitmaps, inodes, directories, extents, xattrs or
+orphan file; those lack a checksum in this profile.
+
+Volumes with both `metadata_csum` and `uninit_bg` mount read-only: e2fsck
+reports the pair as redundant, and GoOS never clears a feature bit to enable
+writes. `metadata_csum_seed` without `metadata_csum` also mounts read-only.
+The two `uninit_bg`-only conditions preserve GoOS's previous read-only
+policy for the `uninit_bg` and seed-only fixtures. A volume with neither
+group-descriptor checksum feature mounts read-only.
 
 `needs_recovery` describes the mount state, so negotiation ignores it. A
 read-only mount refuses a volume that has it, or a non-empty journal, with
@@ -50,7 +72,7 @@ structures are empty.
 | `large_file` | ro_compat | `0x00000002` | read-write | 64-bit file sizes |
 | `btree_dir` | ro_compat | `0x00000004` | reject | never implemented by Linux |
 | `huge_file` | ro_compat | `0x00000008` | read-write | block counts in filesystem-block units when flagged |
-| `uninit_bg` | ro_compat | `0x00000010` | read-only | CRC16 descriptor checksums are verified, not written |
+| `uninit_bg` | ro_compat | `0x00000010` | read-write | CRC16 descriptor checksums and lazy group initialization |
 | `dir_nlink` | ro_compat | `0x00000020` | read-write | directory link counts saturate at 1 |
 | `extra_isize` | ro_compat | `0x00000040` | read-write | extended inode fields |
 | `snapshot` | ro_compat | `0x00000080` | reject | snapshots are not implemented |
@@ -85,6 +107,21 @@ structures are empty.
 
 | Condition | Behaviour |
 |---|---|
+| `uninit_bg` only | read-write with CRC16 descriptors; no CRC32C metadata field and no JBD2 log checksum |
+| `metadata_csum`, with or without `metadata_csum_seed` | read-write with CRC32C metadata and JBD2 checksum v3 |
+| Both `uninit_bg` and `metadata_csum` | read-only: the features are redundant and GoOS does not clear one |
+| `metadata_csum_seed` without `metadata_csum` | read-only: the stored seed has no meaning for CRC16 |
+| Neither `uninit_bg` nor `metadata_csum` | read-only |
+| Descriptor size | 32 bytes without `64bit`; 64, 128, 256, 512 or 1024 bytes with `64bit` and at most the block size |
+| Group flags other than `INODE_UNINIT`, `BLOCK_UNINIT`, `INODE_ZEROED` | reject as corrupt |
+| `INODE_UNINIT` or `BLOCK_UNINIT` without a group-checksum feature | reject as corrupt |
+| `BLOCK_UNINIT` on group 0 or the last partial group | reject as corrupt |
+| `INODE_UNINIT` on group 0 | reject as corrupt |
+| `INODE_UNINIT` with used inodes or directories | reject as corrupt |
+| `BLOCK_UNINIT` free count different from geometry-derived post-init free blocks | reject as corrupt before writing |
+| Metadata pointers outside the volume, outside their group without `flex_bg`, overlapping each other, a backup superblock, descriptor table or reserved GDT area | reject as corrupt |
+| Initialized block bitmap marks a reserved metadata block free | reject as corrupt before writing |
+| Reserved inodes in group 0 marked free | reject as corrupt before writing |
 | Block size other than 1, 2 or 4 KiB | reject |
 | More than 2^20 block groups | reject |
 | `s_state` without the clean bit | read-only: refuse as needing recovery; writable: recover |

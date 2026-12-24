@@ -129,7 +129,7 @@ var Features = [...]Feature{
 	{"large_file", ROCompat, roCompatLargeFile, ReadWrite, "64-bit file sizes"},
 	{"btree_dir", ROCompat, roCompatBtreeDir, Reject, "never implemented by Linux"},
 	{"huge_file", ROCompat, roCompatHugeFile, ReadWrite, "block counts in filesystem-block units when flagged"},
-	{"uninit_bg", ROCompat, roCompatGDTCsum, ReadOnly, "CRC16 descriptor checksums are verified, not written"},
+	{"uninit_bg", ROCompat, roCompatGDTCsum, ReadWrite, "CRC16 descriptor checksums and lazy group initialization"},
 	{"dir_nlink", ROCompat, roCompatDirNlink, ReadWrite, "directory link counts saturate at 1"},
 	{"extra_isize", ROCompat, roCompatExtraIsize, ReadWrite, "extended inode fields"},
 	{"snapshot", ROCompat, roCompatHasSnapshot, Reject, "snapshots are not implemented"},
@@ -202,7 +202,7 @@ type Negotiation struct {
 
 // requiredForWrite lists the features the writable profile cannot work
 // without.
-var requiredForWrite = [...]string{"has_journal", "extent", "filetype", "metadata_csum"}
+var requiredForWrite = [...]string{"has_journal", "extent", "filetype"}
 
 // Negotiate matches set against the matrix. needs_recovery and
 // orphan_present are states, not format features, and the mount sequence
@@ -218,9 +218,15 @@ func Negotiate(set FeatureSet) Negotiation {
 	orphanPresent := set.ROCompat&roCompatOrphanPresent != 0
 	set.Incompat &^= incompatRecover
 	set.ROCompat &^= roCompatOrphanPresent
+	metadataCsum := set.ROCompat&roCompatMetadataCsum != 0
+	groupCsum := set.ROCompat&roCompatGDTCsum != 0
 	for index := range Features {
 		feature := &Features[index]
 		if set.word(feature.Class)&feature.Mask == 0 {
+			continue
+		}
+		if feature.Name == "uninit_bg" && metadataCsum {
+			lower(ReadOnly, "ro_compat feature metadata_csum supersedes uninit_bg; never clear a feature bit")
 			continue
 		}
 		switch feature.Support {
@@ -246,6 +252,12 @@ func Negotiate(set FeatureSet) Negotiation {
 		if !set.Has(name) {
 			lower(ReadOnly, "read-write requires feature "+name)
 		}
+	}
+	if set.Incompat&incompatCsumSeed != 0 && !metadataCsum {
+		lower(ReadOnly, "incompat feature metadata_csum_seed requires metadata_csum")
+	}
+	if !metadataCsum && !groupCsum {
+		lower(ReadOnly, "read-write requires metadata_csum or uninit_bg")
 	}
 	return result
 }

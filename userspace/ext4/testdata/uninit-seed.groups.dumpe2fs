@@ -1,0 +1,123 @@
+Filesystem volume name:   uninit-seed
+Last mounted on:          <not available>
+Filesystem UUID:          6f6f7367-6578-7434-0000-000000000035
+Filesystem magic number:  0xEF53
+Filesystem revision #:    1 (dynamic)
+Filesystem features:      has_journal ext_attr resize_inode dir_index filetype extent 64bit flex_bg metadata_csum_seed sparse_super large_file huge_file dir_nlink extra_isize metadata_csum
+Filesystem flags:         signed_directory_hash 
+Default mount options:    user_xattr acl
+Filesystem state:         clean
+Errors behavior:          Continue
+Filesystem OS type:       Linux
+Inode count:              8192
+Block count:              30000
+Reserved block count:     1500
+Overhead clusters:        2147
+Free blocks:              27834
+Free inodes:              8168
+First block:              0
+Block size:               4096
+Fragment size:            4096
+Group descriptor size:    64
+Reserved GDT blocks:      117
+Blocks per group:         4096
+Fragments per group:      4096
+Inodes per group:         1024
+Inode blocks per group:   64
+Flex block group size:    16
+Filesystem created:       Thu Jan  1 00:00:00 2026
+Last mount time:          n/a
+Last write time:          Thu Jan  1 00:00:00 2026
+Mount count:              0
+Maximum mount count:      -1
+Last checked:             Thu Jan  1 00:00:00 2026
+Check interval:           0 (<none>)
+Lifetime writes:          565 kB
+Reserved blocks uid:      0 (user root)
+Reserved blocks gid:      0 (group root)
+First inode:              11
+Inode size:               256
+Required extra isize:     32
+Desired extra isize:      32
+Journal inode:            8
+Default directory hash:   half_md4
+Directory Hash Seed:      6f6f7367-6578-7434-0000-0000000000e5
+Journal backup:           inode blocks
+Checksum type:            crc32c
+Checksum:                 0x455675e1
+Checksum seed:            0x473eb2a6
+Journal features:         (none)
+Total journal size:       4096k
+Total journal blocks:     1024
+Max transaction length:   1024
+Fast commit length:       0
+Journal sequence:         0x00000001
+Journal start:            0
+
+
+Group 0: (Blocks 0-4095) csum 0xb400
+  Primary superblock at 0, Group descriptors at 1-1
+  Reserved GDT blocks at 2-118
+  Block bitmap at 119 (+119), csum 0x2130ad60
+  Inode bitmap at 127 (+127), csum 0x2b84a109
+  Inode table at 135-198 (+135)
+  3430 free blocks, 1000 free inodes, 4 directories, 1000 unused inodes
+  Free blocks: 666-4095
+  Free inodes: 25-1024
+Group 1: (Blocks 4096-8191) csum 0x53ae [INODE_UNINIT]
+  Backup superblock at 4096, Group descriptors at 4097-4097
+  Reserved GDT blocks at 4098-4214
+  Block bitmap at 120 (bg #0 + 120), csum 0xec92c43e
+  Inode bitmap at 128 (bg #0 + 128), csum 0x00000000
+  Inode table at 199-262 (bg #0 + 199)
+  3977 free blocks, 1024 free inodes, 0 directories, 1024 unused inodes
+  Free blocks: 4215-8191
+  Free inodes: 1025-2048
+Group 2: (Blocks 8192-12287) csum 0x9501 [INODE_UNINIT]
+  Block bitmap at 121 (bg #0 + 121), csum 0xa5bfaba7
+  Inode bitmap at 129 (bg #0 + 129), csum 0x00000000
+  Inode table at 263-326 (bg #0 + 263)
+  3072 free blocks, 1024 free inodes, 0 directories, 1024 unused inodes
+  Free blocks: 9216-12287
+  Free inodes: 2049-3072
+Group 3: (Blocks 12288-16383) csum 0xcf58 [INODE_UNINIT]
+  Backup superblock at 12288, Group descriptors at 12289-12289
+  Reserved GDT blocks at 12290-12406
+  Block bitmap at 122 (bg #0 + 122), csum 0xec92c43e
+  Inode bitmap at 130 (bg #0 + 130), csum 0x00000000
+  Inode table at 327-390 (bg #0 + 327)
+  3977 free blocks, 1024 free inodes, 0 directories, 1024 unused inodes
+  Free blocks: 12407-16383
+  Free inodes: 3073-4096
+Group 4: (Blocks 16384-20479) csum 0x0786 [INODE_UNINIT, BLOCK_UNINIT]
+  Block bitmap at 123 (bg #0 + 123), csum 0x00000000
+  Inode bitmap at 131 (bg #0 + 131), csum 0x00000000
+  Inode table at 391-454 (bg #0 + 391)
+  4096 free blocks, 1024 free inodes, 0 directories, 1024 unused inodes
+  Free blocks: 16384-20479
+  Free inodes: 4097-5120
+Group 5: (Blocks 20480-24575) csum 0x6dfa [INODE_UNINIT]
+  Backup superblock at 20480, Group descriptors at 20481-20481
+  Reserved GDT blocks at 20482-20598
+  Block bitmap at 124 (bg #0 + 124), csum 0xec92c43e
+  Inode bitmap at 132 (bg #0 + 132), csum 0x00000000
+  Inode table at 455-518 (bg #0 + 455)
+  3977 free blocks, 1024 free inodes, 0 directories, 1024 unused inodes
+  Free blocks: 20599-24575
+  Free inodes: 5121-6144
+Group 6: (Blocks 24576-28671) csum 0xc75d [INODE_UNINIT, BLOCK_UNINIT]
+  Block bitmap at 125 (bg #0 + 125), csum 0x00000000
+  Inode bitmap at 133 (bg #0 + 133), csum 0x00000000
+  Inode table at 519-582 (bg #0 + 519)
+  4096 free blocks, 1024 free inodes, 0 directories, 1024 unused inodes
+  Free blocks: 24576-28671
+  Free inodes: 6145-7168
+Group 7: (Blocks 28672-29999) csum 0x0250 [INODE_UNINIT]
+  Backup superblock at 28672, Group descriptors at 28673-28673
+  Reserved GDT blocks at 28674-28790
+  Block bitmap at 126 (bg #0 + 126), csum 0xd2adcaa1
+  Inode bitmap at 134 (bg #0 + 134), csum 0x00000000
+  Inode table at 583-646 (bg #0 + 583)
+  1209 free blocks, 1024 free inodes, 0 directories, 1024 unused inodes
+  Free blocks: 28791-29999
+  Free inodes: 7169-8192

@@ -112,6 +112,13 @@ func (fs *FS) loadLog(inode *Inode) (*journalLog, error) {
 	if journal.Compat&jbd2CompatChecksum != 0 {
 		return nil, fail(KindUnsupported, "journal uses CRC32 commit checksums")
 	}
+	// A GDT_CSUM-only volume writes an unchecksummed journal. Replaying a
+	// checksummed log would work, but the writer could not preserve its
+	// format, so refuse before replay or any feature change.
+	if !fs.sb.HasMetadataCsum() &&
+		journal.Incompat&(jbd2IncompatCsumV2|jbd2IncompatCsumV3) != 0 {
+		return nil, fail(KindUnsupported, "journal checksum requires metadata_csum")
+	}
 	if journal.ROCompat != 0 {
 		return nil, fail(KindUnsupported, "journal has read-only compatible features")
 	}
@@ -319,7 +326,10 @@ func (fs *FS) writeLogSuper(start uint32, seq uint32) bool {
 
 // enableFeatures sets the journal features the writer uses: revoke
 // records always, 64-bit tags on a 64bit volume, and checksum v3 on a
-// metadata_csum volume and none otherwise, as Linux does. It runs only
+// metadata_csum volume. A GDT_CSUM-only volume writes no journal checksum:
+// CRC16 protects descriptors only, and loadLog refuses a log advertising
+// checksum v2 or v3 there. The primary superblock and log blocks carry
+// only structural and ordering protection in that profile. It runs only
 // while the log is empty.
 func (fs *FS) enableFeatures() {
 	log := fs.log

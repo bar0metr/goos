@@ -66,7 +66,10 @@ func (fs *FS) setChecksumSeed(inode *Inode) {
 
 // putInode encodes inode into its raw bytes and stages them in the inode
 // table. Bytes the decoder does not interpret, in-inode extended
-// attributes among them, are kept as read.
+// attributes among them, are kept as read. A new inode starts from a zero
+// raw buffer, and the whole slot is overwritten here, so first use cannot
+// expose stale fields, extents, xattrs or padding even when the group's
+// INODE_ZEROED flag is clear.
 func (fs *FS) putInode(inode *Inode) error {
 	if fs.sb.Features.ROCompat&roCompatHugeFile == 0 && inode.Blocks512 > 0xFFFFFFFF {
 		return fail(KindNoSpace, "block count needs huge_file")
@@ -179,7 +182,10 @@ func decDirLinks(dir *Inode) {
 
 // newInode builds a fresh inode for number, which the allocator has just
 // marked in use. The generation is one past the slot's previous value, so
-// a handle naming the inode's last life no longer matches.
+// a handle naming the inode's last life no longer matches. The raw buffer
+// is zero: uninitialized or non-zeroed table bytes never reach the object,
+// and the group's INODE_ZEROED flag stays clear unless the whole table is
+// actually zeroed.
 func (fs *FS) newInode(number uint32, mode uint16, uid uint32, gid uint32) (*Inode, error) {
 	group, index, err := fs.inodeLocation(number)
 	if err != nil {
