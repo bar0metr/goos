@@ -158,6 +158,7 @@ done
 crash_count=0
 sync_count=0
 batch_count=0
+truncate_count=0
 for img in /w/crash/*.img; do
 	[ -f "$img" ] || continue
 	base=${img%.img}
@@ -170,6 +171,7 @@ for img in /w/crash/*.img; do
 	case "$label" in
 	sync-*) sync_count=$((sync_count + 1)) ;;
 	batch-*) batch_count=$((batch_count + 1)) ;;
+	truncate-*) truncate_count=$((truncate_count + 1)) ;;
 	*) fail "$label: unknown crash prefix" ;;
 	esac
 	# The raw cut must remain recovery-required and contain orphan work.
@@ -227,4 +229,5 @@ done
 [ "$crash_count" -ge 4 ] || fail "expected at least 4 crash images, checked $crash_count"
 [ "$sync_count" -ge 2 ] || fail "expected at least 2 sync crash images, got $sync_count"
 [ "$batch_count" -ge 2 ] || fail "expected at least 2 batch crash images, got $batch_count"
+[ "$truncate_count" -ge 1 ] || fail "expected at least 1 truncated linked-file crash image, got $truncate_count"
 echo "orphan mutations: $clean_count clean images and $crash_count crash cuts verified independently"

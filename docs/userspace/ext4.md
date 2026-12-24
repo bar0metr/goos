@@ -51,7 +51,9 @@ device whose flush succeeds; 1 and 2 KiB block volumes stay read-only. An
 `orphan_file` volume must have a valid orphan-file inode, mapping, tails and
 slots; a file larger than 512 blocks is refused. `orphan_present` is recovery
 state, not a standalone feature: a read-only mount refuses pending orphan
-work without writing, and a writable mount validates and finishes it.
+work without writing, and a writable mount validates and finishes it. An
+orphan entry naming the orphan-file inode itself is corrupt and is rejected
+before cleanup.
 
 Damage found after the mount, in an inode, extent block, directory block or
 hash-tree node, fails the operation that read it with a corrupt-metadata

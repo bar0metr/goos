@@ -220,3 +220,107 @@ func TestQAExportOrphanCrashImages(t *testing.T) {
 		t.Fatalf("exported %d orphan crash cuts, want at least 4", total)
 	}
 }
+
+// TestQAExportOrphanTruncateCrashImages exports one deterministic commit-fence
+// cut while a multi-transaction linked truncate is still running. The cut is
+// taken after the first commit's home writes and before the next transaction
+// writes its log, so recovery must finish the remaining trim from the orphan
+// entry and remove it.
+func TestQAExportOrphanTruncateCrashImages(t *testing.T) {
+	out := os.Getenv("GOOS_EXT4_ORPHAN_EXPORT")
+	if out == "" {
+		t.Skip("GOOS_EXT4_ORPHAN_EXPORT not set")
+	}
+	dir := filepath.Join(out, "crash")
+	device := newCrashDevice(fixture(t, "orphan-clean").data)
+	fs, err := mountScratch(device, testClock())
+	if err != nil {
+		t.Fatal(err)
+	}
+	const target = 64 * 8192
+	file, expected := qaFragmentFile(t, fs, "trunc.bin", 1024)
+	if file.Size <= target {
+		t.Fatalf("fragment size %d does not exceed truncate target %d", file.Size, target)
+	}
+	start := len(device.events)
+	if err := fs.Truncate(file, target); err != nil {
+		t.Fatalf("truncate: %v", err)
+	}
+	if len(device.events) <= start {
+		t.Fatal("truncate emitted no events")
+	}
+	classes := device.classify()
+	commit := -1
+	for index := start; index < len(classes); index++ {
+		if classes[index] == classCommit {
+			commit = index
+			break
+		}
+	}
+	if commit < 0 {
+		t.Fatal("multi-transaction truncate emitted no commit")
+	}
+	// The home writes follow the commit fence. Stop at the next transaction's
+	// first journal write; everything before it belongs to the completed first
+	// truncate transaction and its checkpoint.
+	point := len(device.events)
+	for index := commit + 1; index < len(classes); index++ {
+		switch classes[index] {
+		case classCopy, classDescriptor, classData:
+			point = index
+		}
+		if point != len(device.events) {
+			break
+		}
+	}
+	if point <= commit+1 {
+		t.Fatalf("no checkpoint boundary after commit %d (point %d)", commit, point)
+	}
+	image := device.landed(point)
+	state := qaOrphanStateAt(t, image)
+	if _, ok := qaOrphanSlotFor(state.slots, file.Number); !ok {
+		t.Fatalf("exported truncate cut %d lacks victim orphan slot %d: %s",
+			point, file.Number, qaOrphanSlotSummary(state))
+	}
+	_, links, _, size := qaRawInodeFacts(t, image, file.Number)
+	if links != 1 || size != target {
+		t.Fatalf("exported truncate cut raw victim links=%d size=%d, want 1/%d", links, size, target)
+	}
+	recoveredDev := &scratchDevice{data: append([]byte(nil), image...)}
+	recovered, err := mountScratch(recoveredDev, testClock())
+	if err != nil {
+		t.Fatalf("GoOS recovery of exported truncate cut: %v", err)
+	}
+	if replay := recovered.Recovery(); replay.Transactions == 0 || replay.Orphans != 1 {
+		t.Fatalf("GoOS truncate cut recovery: %+v", replay)
+	}
+	victim, _, err := recovered.Lookup(root(t, recovered), []byte("trunc.bin"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	inode, err := recovered.Inode(victim)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if inode.Size != target || inode.Links != 1 {
+		t.Fatalf("recovered truncate victim size=%d links=%d, want %d/1", inode.Size, inode.Links, target)
+	}
+	if got := readAll(t, recovered, inode); !bytes.Equal(got, expected[:target]) {
+		t.Fatal("recovered truncate victim payload differs")
+	}
+	tree := volumeManifest(t, recovered)
+	if err := recovered.Unmount(); err != nil {
+		t.Fatal(err)
+	}
+	const name = "truncate-00"
+	qaOrphanWriteExport(t, dir, name, image, tree)
+	if err := os.WriteFile(filepath.Join(dir, name+".recovered"), recoveredDev.data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256(image)
+	if err := os.WriteFile(filepath.Join(dir, name+".raw.sha256"),
+		[]byte(fmt.Sprintf("%x  %s.img\n", sum, name)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("truncate cut %d: exported interrupted linked truncate at target %d", point, target)
+}

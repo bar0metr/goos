@@ -49,6 +49,12 @@ its current size; an unlinked inode must be releasable and recovers by
 freeing. Linux stores only inode numbers, so a stale entry that now names a
 reused linked regular inode is indistinguishable from an interrupted
 truncate; it follows the Linux trim rule. Code comments record that limit.
+GoOS treats an entry naming the orphan file inode itself as corrupt, whether
+the entry comes from an orphan-file slot or the classic chain. Linux
+`ext4_orphan_get` and e2fsck tolerate that linked regular self-reference and
+normalize it. Here the orphan file inode is cleanup metadata, so accepting it
+as a target would let recovery mutate the orphan file or its own slot.
+Validation rejects the self-reference before any cleanup transaction.
 
 ### Feature and recovery state
 
@@ -124,7 +130,9 @@ Host tests cover negotiation, refusal without writes, pin and open-unlinked
 lifetime, multi-transaction truncate recovery, exhaustion and classic
 fallback, slot reuse, malformed inode/mapping/tail/checksum/references,
 deterministic power cuts and repeated replay. The mutation gate exports
-GoOS clean and crash images for independent e2fsck checks. The VM and
+GoOS clean and crash images, including a deterministic commit-fence cut in
+the middle of a multi-transaction linked truncate, for independent e2fsck
+checks. The VM and
 round-trip gates exercise real partitions with debugfs, e2fsck and Linux.
 Observed results belong in `docs/development/ext4-validation.md`.
 

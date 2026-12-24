@@ -467,99 +467,123 @@ func qaOrphanReferenceSetup(t *testing.T) (*FS, *scratchDevice, uint64, *Inode, 
 	return fs, device, victimFree, victim, held
 }
 
-func qaOrphanFinishReference(t *testing.T, fs *FS, device *scratchDevice) {
-	t.Helper()
-	if err := fs.Unmount(); err != nil {
-		t.Fatal(err)
-	}
-	_ = device
-}
-
 func TestQAOrphanInvalidReferences(t *testing.T) {
-	for _, tc := range []struct {
-		name  string
-		value func(data []byte, victim, held *Inode) uint32
-	}{
-		{"out_of_range", func(data []byte, victim, held *Inode) uint32 {
-			return le32(data[superblockOffset:], 0) + 1
-		}},
-		{"free_inode", func(data []byte, victim, held *Inode) uint32 { return 4095 }},
-		{"linked_stale", func(data []byte, victim, held *Inode) uint32 { return victim.Number }},
-		{"duplicate", func(data []byte, victim, held *Inode) uint32 { return held.Number }},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			fs, device, initialFree, victim, held := qaOrphanReferenceSetup(t)
-			snapshot := append([]byte(nil), device.data...)
-			victimBefore := append([]byte(nil), qaRawReadPath(t, snapshot, "/victim")...)
-			victimFactsBefore := func() (uint16, uint16, uint64, uint64) {
-				return qaRawInodeFacts(t, snapshot, victim.Number)
-			}
-			vm, vl, vb, vs := victimFactsBefore()
-			qaOrphanFinishReference(t, fs, device)
+	cleanSetup := func(t *testing.T) (base []byte, victim *Inode, victimFree uint64) {
+		t.Helper()
+		fs, device, free, victim, _ := qaOrphanReferenceSetup(t)
+		if err := fs.Unmount(); err != nil {
+			t.Fatal(err)
+		}
+		return append([]byte(nil), device.data...), victim, free
+	}
 
+	reject := []struct {
+		name  string
+		craft func(t *testing.T, base, snapshot []byte, victim *Inode)
+	}{
+		{"out_of_range", func(t *testing.T, base, snapshot []byte, victim *Inode) {
 			state := qaOrphanStateAt(t, snapshot)
 			block, index := qaOrphanEmptySlot(t, state)
-			extra := tc.value(snapshot, victim, held)
-			qaOrphanWriteSlot(t, snapshot, block, index, extra)
-			snapFree := qaRawFreeBlocks(t, snapshot)
+			qaOrphanWriteSlot(t, snapshot, block, index, le32(snapshot[superblockOffset:], 0)+1)
+		}},
+		{"free_inode", func(t *testing.T, base, snapshot []byte, victim *Inode) {
+			if mode, _, _, _ := qaRawInodeFacts(t, snapshot, 4095); mode != 0 {
+				t.Fatalf("precondition: inode 4095 is allocated with mode %#o", mode)
+			}
+			state := qaOrphanStateAt(t, snapshot)
+			block, index := qaOrphanEmptySlot(t, state)
+			qaOrphanWriteSlot(t, snapshot, block, index, 4095)
+		}},
+		{"duplicate_orphan_file", func(t *testing.T, base, snapshot []byte, victim *Inode) {
+			state := qaOrphanStateAt(t, snapshot)
+			block, index := qaOrphanEmptySlot(t, state)
+			qaOrphanWriteSlot(t, snapshot, block, index, victim.Number)
+			state = qaOrphanStateAt(t, snapshot)
+			block, index = qaOrphanEmptySlot(t, state)
+			qaOrphanWriteSlot(t, snapshot, block, index, victim.Number)
+		}},
+		{"classic_and_orphan_file_duplicate", func(t *testing.T, base, snapshot []byte, victim *Inode) {
+			state := qaOrphanStateAt(t, snapshot)
+			block, index := qaOrphanEmptySlot(t, state)
+			qaOrphanWriteSlot(t, snapshot, block, index, victim.Number)
+			qaReviewClassicHead(t, base, snapshot, victim.Number, 0)
+		}},
+	}
+	for _, tc := range reject {
+		t.Run(tc.name, func(t *testing.T) {
+			base, victim, _ := cleanSetup(t)
+			snapshot := append([]byte(nil), base...)
+			victimBefore := append([]byte(nil), qaRawReadPath(t, snapshot, "/victim")...)
+			vm, vl, vb, vs := qaRawInodeFacts(t, snapshot, victim.Number)
+			tc.craft(t, base, snapshot, victim)
+			qaReviewExpectCleanCorrupt(t, snapshot, "corrupt "+tc.name+" reference")
 
-			rwDev := &scratchDevice{data: append([]byte(nil), snapshot...)}
-			recovered, err := mountScratch(rwDev, testClock())
-			if err != nil {
-				if kind := KindOf(err); kind != KindCorrupt && kind != KindInvalid && kind != KindUnsupported && kind != KindNeedsRecovery {
-					t.Fatalf("unsafe error kind %v: %v", kind, err)
+			vm2, vl2, vb2, vs2 := qaRawInodeFacts(t, snapshot, victim.Number)
+			if vm2 != vm || vl2 != vl || vb2 != vb || vs2 != vs {
+				t.Fatal("rejected corrupt reference changed the linked victim inode")
+			}
+			if got := qaRawReadPath(t, snapshot, "/victim"); !bytes.Equal(got, victimBefore) {
+				t.Fatalf("rejected corrupt reference changed victim content: %q", got)
+			}
+			for path, want := range map[string]string{
+				"/keep.txt":        "linked sentinel\n",
+				"/dir/child.txt":   "child sentinel\n",
+				"/linux-clean.txt": "clean from linux\n",
+			} {
+				if got := string(qaRawReadPath(t, snapshot, path)); got != want {
+					t.Fatalf("rejected corrupt reference changed %s", path)
 				}
-				if got := qaRawFreeBlocks(t, rwDev.data); got > snapFree {
-					t.Fatalf("rejected corrupt reference freed blocks: %d -> %d", snapFree, got)
-				}
-				vm2, vl2, vb2, vs2 := qaRawInodeFacts(t, rwDev.data, victim.Number)
-				if vm2 != vm || vl2 != vl || vb2 != vb || vs2 != vs {
-					t.Fatalf("rejected reference changed linked victim inode")
-				}
-				if got := qaRawReadPath(t, rwDev.data, "/victim"); !bytes.Equal(got, victimBefore) {
-					t.Fatalf("rejected reference changed victim content: %q", got)
-				}
-				for path, want := range map[string]string{
-					"/keep.txt":        "linked sentinel\n",
-					"/dir/child.txt":   "child sentinel\n",
-					"/linux-clean.txt": "clean from linux\n",
-				} {
-					if got := string(qaRawReadPath(t, rwDev.data, path)); got != want {
-						t.Fatalf("rejected reference changed %s", path)
-					}
-				}
-				return
-			}
-
-			victimNow := resolve(t, recovered, "/victim")
-			if victimNow.Number != victim.Number || victimNow.Links != 1 {
-				t.Fatalf("linked victim changed after recovery: inode=%d links=%d", victimNow.Number, victimNow.Links)
-			}
-			if got := string(readAll(t, recovered, victimNow)); got != string(victimBefore) {
-				t.Fatalf("linked victim content changed: %q", got)
-			}
-			if _, err := recovered.HeldInode(held.Number); err == nil {
-				t.Fatalf("held orphan was not cleaned")
-			}
-			if err := recovered.Unmount(); err != nil {
-				t.Fatal(err)
-			}
-			clean := qaRawFreeBlocks(t, rwDev.data)
-			if clean != initialFree {
-				t.Fatalf("safe cleanup left free blocks %d, want %d", clean, initialFree)
-			}
-			compat, incompat, ro, sbstate, last, inodeNumber := qaOrphanFeatureBits(rwDev.data)
-			if compat&qaOrphanCompatFile == 0 || inodeNumber == 0 || ro&qaOrphanROPresent != 0 ||
-				incompat&0x4 != 0 || sbstate&0x1 == 0 || last != 0 {
-				t.Fatalf("safe cleanup left non-clean superblock: compat=%#x incompat=%#x ro=%#x state=%#x last=%d", compat, incompat, ro, sbstate, last)
-			}
-			final := qaOrphanStateAt(t, rwDev.data)
-			if len(final.slots) != 0 {
-				t.Fatalf("safe cleanup left %d orphan slots", len(final.slots))
-			}
-			if err := verifyVolume(rwDev); err != nil {
-				t.Fatalf("safe cleanup volume check: %v", err)
 			}
 		})
 	}
+
+	t.Run("linked_stale_interrupted_truncate", func(t *testing.T) {
+		base, victim, victimFree := cleanSetup(t)
+		snapshot := append([]byte(nil), base...)
+		victimBefore := append([]byte(nil), qaRawReadPath(t, snapshot, "/victim")...)
+		vm, vl, vb, vs := qaRawInodeFacts(t, snapshot, victim.Number)
+		state := qaOrphanStateAt(t, snapshot)
+		block, index := qaOrphanEmptySlot(t, state)
+		qaOrphanWriteSlot(t, snapshot, block, index, victim.Number)
+		snapFree := qaRawFreeBlocks(t, snapshot)
+		if snapFree != victimFree {
+			t.Fatalf("snapshot free blocks %d, want %d", snapFree, victimFree)
+		}
+
+		rwDev := &scratchDevice{data: append([]byte(nil), snapshot...)}
+		recovered, err := mountScratch(rwDev, testClock())
+		if err != nil {
+			t.Fatalf("linked regular orphan must recover: %v", err)
+		}
+		if replay := recovered.Recovery(); replay.Orphans != 1 {
+			t.Fatalf("linked regular recovery finished %d orphans, want 1", replay.Orphans)
+		}
+		victimNow := resolve(t, recovered, "/victim")
+		if victimNow.Number != victim.Number || victimNow.Links != 1 {
+			t.Fatalf("linked victim changed after recovery: inode=%d links=%d", victimNow.Number, victimNow.Links)
+		}
+		if got := string(readAll(t, recovered, victimNow)); got != string(victimBefore) {
+			t.Fatalf("linked victim content changed: %q", got)
+		}
+		if vm2, vl2, vb2, vs2 := qaRawInodeFacts(t, rwDev.data, victim.Number); vm2 != vm || vl2 != vl || vb2 != vb || vs2 != vs {
+			t.Fatal("linked victim inode changed after interrupted-truncate cleanup")
+		}
+		if err := recovered.Unmount(); err != nil {
+			t.Fatal(err)
+		}
+		if clean := qaRawFreeBlocks(t, rwDev.data); clean != victimFree {
+			t.Fatalf("linked cleanup left free blocks %d, want %d", clean, victimFree)
+		}
+		compat, incompat, ro, sbstate, last, inodeNumber := qaOrphanFeatureBits(rwDev.data)
+		if compat&qaOrphanCompatFile == 0 || inodeNumber == 0 || ro&qaOrphanROPresent != 0 ||
+			incompat&0x4 != 0 || sbstate&0x1 == 0 || last != 0 {
+			t.Fatalf("linked cleanup left non-clean superblock: compat=%#x incompat=%#x ro=%#x state=%#x last=%d", compat, incompat, ro, sbstate, last)
+		}
+		if final := qaOrphanStateAt(t, rwDev.data); len(final.slots) != 0 {
+			t.Fatalf("linked cleanup left %d orphan slots", len(final.slots))
+		}
+		if err := verifyVolume(rwDev); err != nil {
+			t.Fatalf("linked cleanup volume check: %v", err)
+		}
+	})
 }

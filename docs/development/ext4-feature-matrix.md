@@ -93,6 +93,7 @@ structures are empty.
 | `s_last_orphan` not zero | read-only: refuse as needing recovery; writable: finish the orphan list |
 | `orphan_present` without `orphan_file` | reject: orphan state requires its file layout |
 | `orphan_present` set, or a non-empty orphan file | read-only: refuse as needing recovery without writes; writable: validate every entry and clean both orphan structures |
+| Orphan entry names the orphan-file inode itself, in a slot or the classic chain | reject as corrupt before cleanup mutations |
 | Invalid orphan file inode, size, mapping, tail magic, checksum, duplicate or invalid slot | refuse the mount or fail the operation before cleanup; never free an unrelated inode |
 | Orphan file larger than 512 blocks | reject as corrupt; the writer never grows or shrinks it |
 | Orphan file full | record new orphans on the classic `s_last_orphan` chain |

@@ -28,6 +28,7 @@ clean_count=$(find "$work/out/clean" -maxdepth 1 -name '*.img' 2>/dev/null | wc 
 crash_count=$(find "$work/out/crash" -maxdepth 1 -name '*.img' 2>/dev/null | wc -l | tr -d ' ')
 sync_count=$(find "$work/out/crash" -maxdepth 1 -name 'sync-*.img' 2>/dev/null | wc -l | tr -d ' ')
 batch_count=$(find "$work/out/crash" -maxdepth 1 -name 'batch-*.img' 2>/dev/null | wc -l | tr -d ' ')
+truncate_count=$(find "$work/out/crash" -maxdepth 1 -name 'truncate-*.img' 2>/dev/null | wc -l | tr -d ' ')
 [ "$clean_count" -ge 2 ] || {
 	echo "check-orphan-mutations: expected at least 2 clean images, found $clean_count" >&2
 	exit 1
@@ -36,8 +37,8 @@ batch_count=$(find "$work/out/crash" -maxdepth 1 -name 'batch-*.img' 2>/dev/null
 	echo "check-orphan-mutations: expected at least 4 crash images, found $crash_count" >&2
 	exit 1
 }
-[ "$sync_count" -ge 2 ] && [ "$batch_count" -ge 2 ] || {
-	echo "check-orphan-mutations: expected at least 2 sync and 2 batch cuts, found $sync_count and $batch_count" >&2
+[ "$sync_count" -ge 2 ] && [ "$batch_count" -ge 2 ] && [ "$truncate_count" -ge 1 ] || {
+	echo "check-orphan-mutations: expected at least 2 sync, 2 batch and 1 truncate cuts, found $sync_count, $batch_count and $truncate_count" >&2
 	exit 1
 }
 cp -R "$work/out/clean" "$work/in/clean"

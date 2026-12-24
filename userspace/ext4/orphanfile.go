@@ -83,7 +83,8 @@ func (fs *FS) verifyOrphanBlock(data []byte, seed uint32, physical uint64) error
 // new regular file is indistinguishable from a truncate that never removed
 // its entry. Linux v6.12 treats such a reference as valid: the linked regular
 // file is trimmed to its current size and the slot cleared. This code keeps
-// that rule; only structurally invalid references fail.
+// that rule except for the orphan file inode itself, which orphanInode rejects
+// before cleanup as a corrupt self-reference.
 func (fs *FS) loadOrphanFile(writable bool) error {
 	fs.orphanFile = nil
 	fs.orphanSlots = nil
