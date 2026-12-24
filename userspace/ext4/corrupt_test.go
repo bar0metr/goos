@@ -41,7 +41,7 @@ func TestSuperblockRefusals(t *testing.T) {
 		{"bigalloc", func(d []byte) { setLE32(d, sbAt+0x64, le32(d, sbAt+0x64)|roCompatBigalloc) }, true, KindUnsupported},
 		{"meta_bg", func(d []byte) { setLE32(d, sbAt+0x60, le32(d, sbAt+0x60)|incompatMetaBG) }, true, KindUnsupported},
 		{"journal_dev", func(d []byte) { setLE32(d, sbAt+0x60, le32(d, sbAt+0x60)|incompatJournalDev) }, true, KindUnsupported},
-		{"orphan_present", func(d []byte) { setLE32(d, sbAt+0x64, le32(d, sbAt+0x64)|roCompatOrphanPresent) }, true, KindUnsupported},
+		{"orphan_present without orphan_file", func(d []byte) { setLE32(d, sbAt+0x64, le32(d, sbAt+0x64)|roCompatOrphanPresent) }, true, KindUnsupported},
 		{"needs recovery", func(d []byte) { setLE32(d, sbAt+0x60, le32(d, sbAt+0x60)|incompatRecover) }, true, KindNeedsRecovery},
 		{"not clean", func(d []byte) { d[sbAt+0x3A] = 0 }, true, KindNeedsRecovery},
 		{"64 KiB blocks", func(d []byte) { setLE32(d, sbAt+0x18, 6) }, true, KindUnsupported},

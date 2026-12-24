@@ -17,11 +17,11 @@ func (attributesUnchanged) Error() string { return "ext4: attributes unchanged" 
 //
 // The operations need a writable mount. Every path that drops an inode's
 // last link (Unlink, Rmdir, and Rename over a last link) removes the name
-// and puts the inode on the orphan list in one transaction, then frees its
-// blocks in release, whose steps may each commit; a shrinking Truncate
-// lists the inode with its new size the same way. A crash between those
-// commits leaves the work on the orphan list, and the next writable mount
-// finishes it (orphan.go).
+// and records the inode in the orphan structures in one transaction, then
+// frees its blocks in release, whose steps may each commit; a shrinking
+// Truncate records the inode with its new size the same way. A crash between
+// those commits leaves the work in the orphan file or the classic list, and
+// the next writable mount finishes it (orphanfile.go, orphan.go).
 
 // Metadata credits, in blocks, at most depth-5 extent trees and 4 KiB
 // blocks. A descriptor block is counted with every bitmap even when two
@@ -49,20 +49,26 @@ const (
 	creditsMkdir   = creditsCreate + 1 + creditsAllocRun
 	creditsSymlink = creditsMkdir
 	creditsLink    = creditsDirInsert
-	// creditsRemove: the leaf holding the name.
-	creditsRemove = 1
+	// creditsOrphanBlock is the orphan file metadata block that recording
+	// or clearing an entry may stage: one per inode.
+	creditsOrphanBlock = 1
+	// creditsRemove: the leaf holding the name and the orphan file block
+	// that may receive the inode when its last link goes.
+	creditsRemove = 1 + creditsOrphanBlock
 	// creditsRename: the insert, the removal, the replaced record and the
-	// moved directory's first block.
-	creditsRename = creditsDirInsert + 3
+	// moved directory's first block, plus the orphan file block a replaced
+	// last link may need.
+	creditsRename = creditsDirInsert + 3 + creditsOrphanBlock
 	// creditsWriteStep: one run allocated and mapped.
 	creditsWriteStep = creditsAllocRun + creditsExtentEdit
 	// creditsTrimStep: one extent freed, the path, every node on it freed
 	// as it empties, and the root collapsing level by level.
 	creditsTrimStep = creditsFreeRun + extentMaxDepth + extentMaxDepth*creditsFreeBlock +
 		extentMaxDepth*(1+creditsFreeBlock)
-	// creditsFreeInode: inode bitmap, descriptor, and the attribute block
-	// with its bitmap and descriptor.
-	creditsFreeInode = 2 + 1 + creditsFreeBlock
+	// creditsFreeInode: inode bitmap, descriptor, the attribute block with
+	// its bitmap and descriptor, and the orphan file block that removes the
+	// final orphan entry.
+	creditsFreeInode = 2 + 1 + creditsFreeBlock + creditsOrphanBlock
 	// txnHeadroom is kept free for the inode table blocks and superblock
 	// commit adds.
 	txnHeadroom = 8
@@ -779,7 +785,8 @@ func (fs *FS) trimTo(inode *Inode, size uint64) error {
 	blockSize := uint64(fs.blockSize)
 	end := uint32((size + blockSize - 1) / blockSize)
 	for {
-		if _, err := fs.reserve(creditsTrimStep, 0); err != nil {
+		// The final step may also clear the inode's orphan file entry.
+		if _, err := fs.reserve(creditsTrimStep+creditsOrphanBlock, 0); err != nil {
 			return err
 		}
 		done, err := fs.trimStep(inode, end)
@@ -821,12 +828,20 @@ func (fs *FS) Truncate(file *Inode, size uint64) error {
 		if err := fs.zeroTail(inode, size); err != nil {
 			return err
 		}
+		// Reserve the orphan file block before the new size is staged. The
+		// reservation may commit the running transaction, and the size
+		// change and its orphan entry must commit together.
+		if _, err := fs.reserve(creditsOrphanBlock, 0); err != nil {
+			return err
+		}
 		inode.Size = size
 		inode.Mode &^= 0o6000
 		fs.touch(inode, "mc")
 		// The orphan entry commits with the new size, so a crash part way
 		// through still frees the blocks past it.
-		fs.addOrphan(inode)
+		if err := fs.addOrphan(inode); err != nil {
+			return err
+		}
 		return fs.trimTo(inode, size)
 	})
 }

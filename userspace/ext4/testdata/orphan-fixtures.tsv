@@ -1,0 +1,6 @@
+image	inode	size	blocks	slots	nonzero	tail_magic	raw_state	raw_fsck
+orphan-clean	12	16384	4	4088	0	0b10ca04	clean	clean
+orphan-small	12	4096	1	1022	0	0b10ca04	clean	clean
+orphan-dirty	12	16384	4	4088	1	0b10ca04	recovery-required	fail
+orphan-classic	16	0	0	0	0	n/a	recovery-required	fail
+orphan-dirty-recovered	12	16384	4	4088	0	0b10ca04	clean	clean

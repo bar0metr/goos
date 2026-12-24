@@ -22,13 +22,14 @@ The writable target profile is the one `mke2fs` builds with:
 
 ```sh
 mke2fs -t ext4 -b 4096 -I 256 \
-  -O none,has_journal,ext_attr,resize_inode,dir_index,filetype,extent,flex_bg,sparse_super,large_file,huge_file,dir_nlink,extra_isize,metadata_csum,64bit \
+  -O none,has_journal,ext_attr,resize_inode,dir_index,orphan_file,filetype,extent,flex_bg,sparse_super,large_file,huge_file,dir_nlink,extra_isize,metadata_csum,64bit \
   IMAGE
 ```
 
-Spell out the feature list. Recent e2fsprogs defaults add `orphan_file`,
-which mounts read-only at most. Check the result with `dumpe2fs -h IMAGE`
-before you rely on it.
+Spell out the feature list. Recent e2fsprogs defaults include `orphan_file`;
+GoOS writes that orphan file and falls back to the classic `s_last_orphan`
+chain when it is full. Check the result with `dumpe2fs -h IMAGE` before you
+rely on it.
 
 docs/development/ext4-feature-matrix.md lists every feature bit and what
 the reader does with it. Older volumes with `uninit_bg`, block-mapped
@@ -46,7 +47,11 @@ replays the journal, or mount it on Linux or run `e2fsck -fy`, then try
 again.
 
 A read-write mount also needs 4 KiB blocks, an internal journal and a
-device whose flush succeeds; 1 and 2 KiB block volumes stay read-only.
+device whose flush succeeds; 1 and 2 KiB block volumes stay read-only. An
+`orphan_file` volume must have a valid orphan-file inode, mapping, tails and
+slots; a file larger than 512 blocks is refused. `orphan_present` is recovery
+state, not a standalone feature: a read-only mount refuses pending orphan
+work without writing, and a writable mount validates and finishes it.
 
 Damage found after the mount, in an inode, extent block, directory block or
 hash-tree node, fails the operation that read it with a corrupt-metadata
@@ -115,6 +120,12 @@ the read-only mount accept it. If the service or the machine dies first,
 the next read-write mount, Linux, or `e2fsck -fy` replays the journal.
 Do not mount one partition in GoOS and Linux at the same time.
 
+On an `orphan_file` volume, the writable mount records its open-unlinked
+and shrinking-truncate inodes in the orphan file and clears each entry when
+the work finishes. It sets `orphan_present` while mounted and clears that bit
+after a clean unmount leaves both orphan structures empty. A full orphan file
+uses the classic chain without growing the file (ADR 0237).
+
 ## Tests
 
 `make test-ext4-unit` runs the reader and adapter tests against images that
@@ -153,3 +164,14 @@ again on the mixed and shared partitions, checking `e2fsck -fn` and `debugfs`
 at every clean handoff. `tools/ext4fixture/check-xattr-fixture.sh` checks the
 committed fixtures independently. All five `test-ext4-xattr-*` targets are
 wired into `test-all` and `release-check`.
+
+`make test-ext4-orphan-unit` runs the orphan-file format, mount, pin,
+truncate, exhaustion, corruption, crash-cut, replay and ext4vol host tests.
+`make test-ext4-orphan-fixtures` checks the pinned `orphan-clean`,
+`orphan-dirty`, `orphan-classic` and `orphan-small` images independently.
+`make test-ext4-orphan-mutations` exports GoOS clean and crash-cut images and
+checks them with pinned `e2fsck` and `debugfs`. `make test-ext4-orphan-vm`
+boots real orphan_file partitions and checks the results. `make
+test-ext4-orphan-roundtrip` runs GoOS, Linux 6.12 and GoOS with independent
+clean handoff inspection. These targets are wired into `test-all` and
+`release-check`.

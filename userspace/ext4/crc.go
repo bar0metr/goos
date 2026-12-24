@@ -62,6 +62,14 @@ func crc32cLE32(crc uint32, value uint32) uint32 {
 	return crc32c(crc, buffer[:])
 }
 
+// crc32cLE64 continues crc over the little-endian encoding of value.
+func crc32cLE64(crc uint32, value uint64) uint32 {
+	var buffer [8]byte
+	putLE32(buffer[:], uint32(value))
+	putLE32(buffer[4:], uint32(value>>32))
+	return crc32c(crc, buffer[:])
+}
+
 func crc32cZeros(crc uint32, count int) uint32 {
 	var zero [8]byte
 	for count > 0 {

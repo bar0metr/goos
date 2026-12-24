@@ -123,7 +123,7 @@ var Features = [...]Feature{
 	{"sparse_super2", Compat, compatSparseSuper2, ReadOnly, "backup superblock placement is not maintained"},
 	{"fast_commit", Compat, compatFastCommit, ReadOnly, "clean volumes only; fast commits are never replayed"},
 	{"stable_inodes", Compat, compatStableInodes, ReadWrite, "inodes are never renumbered"},
-	{"orphan_file", Compat, compatOrphanFile, ReadOnly, "clean volumes only; the orphan file is not maintained"},
+	{"orphan_file", Compat, compatOrphanFile, ReadWrite, "inodes are tracked in the orphan file, with classic list fallback when it is full"},
 
 	{"sparse_super", ROCompat, roCompatSparseSuper, ReadWrite, "backup superblocks in groups 0, 1 and powers of 3, 5, 7"},
 	{"large_file", ROCompat, roCompatLargeFile, ReadWrite, "64-bit file sizes"},
@@ -141,7 +141,7 @@ var Features = [...]Feature{
 	{"project", ROCompat, roCompatProject, ReadOnly, "project quota is not updated"},
 	{"shared_blocks", ROCompat, roCompatSharedBlocks, ReadOnly, "shared blocks cannot be written in place"},
 	{"verity", ROCompat, roCompatVerity, ReadOnly, "file data is read; verity metadata is not checked"},
-	{"orphan_present", ROCompat, roCompatOrphanPresent, Reject, "orphan file cleanup is not implemented"},
+	{"orphan_present", ROCompat, roCompatOrphanPresent, ReadOnly, "mount state, not a format feature: requires orphan_file, cleared after cleanup"},
 
 	{"compression", Incompat, incompatCompression, Reject, "never implemented by Linux"},
 	{"filetype", Incompat, incompatFiletype, ReadWrite, "file type in directory entries; required for read-write"},
@@ -204,9 +204,10 @@ type Negotiation struct {
 // without.
 var requiredForWrite = [...]string{"has_journal", "extent", "filetype", "metadata_csum"}
 
-// Negotiate matches set against the matrix. needs_recovery is a state, not
-// a format feature, and the mount sequence handles it, so it is not
-// considered here.
+// Negotiate matches set against the matrix. needs_recovery and
+// orphan_present are states, not format features, and the mount sequence
+// handles them, so they are not matched against their rows. orphan_present
+// without orphan_file is inconsistent: it is refused outright.
 func Negotiate(set FeatureSet) Negotiation {
 	result := Negotiation{Support: ReadWrite}
 	lower := func(to Support, reason string) {
@@ -214,7 +215,9 @@ func Negotiate(set FeatureSet) Negotiation {
 			result.Support, result.Reason = to, reason
 		}
 	}
+	orphanPresent := set.ROCompat&roCompatOrphanPresent != 0
 	set.Incompat &^= incompatRecover
+	set.ROCompat &^= roCompatOrphanPresent
 	for index := range Features {
 		feature := &Features[index]
 		if set.word(feature.Class)&feature.Mask == 0 {
@@ -235,6 +238,9 @@ func Negotiate(set FeatureSet) Negotiation {
 	}
 	if unknown := set.Compat &^ knownMask(Compat); unknown != 0 {
 		lower(ReadOnly, "unknown compat feature bits "+hex32(unknown))
+	}
+	if orphanPresent && set.Compat&compatOrphanFile == 0 {
+		lower(Reject, "ro_compat feature orphan_present requires compat feature orphan_file")
 	}
 	for _, name := range requiredForWrite {
 		if !set.Has(name) {
