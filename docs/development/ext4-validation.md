@@ -227,6 +227,52 @@ production changes are confined to orphan-file support and shared orphan
 staging; their read and metadata paths remain covered by `test-ext4-unit`,
 the concurrency gate and the orphan VM roundtrip.
 
+### Post-acceptance corrective review
+
+The narrow corrective commit `81b978ee` starts from `e8d029d9` on
+`feat/ext4-orphan-file`. It leaves the previously accepted M8a evidence
+intact and adds the following focused results. Full package, stress, race,
+Docker, ISO, QEMU and VM gates were not rerun under the corrective-review
+budget.
+
+| Check | Result | Evidence run |
+|---|---|---|
+| Self-reference rejection, pre-fix red | fail: all three crafted references mounted successfully | `.dsh/runs/m8a-corr/20261224-201000-f01-red` |
+| Self-reference rejection, post-fix green | pass: orphan slot, classic head and classic next reject as corrupt with zero writes on clean snapshots | `.dsh/runs/m8a-corr/20261224-201300-f01-green` |
+| Strict invalid-reference matrix and replay order | pass: out-of-range, free, duplicate slot, classic-plus-slot duplicate, linked regular success, legitimate journal replay before validation | `.dsh/runs/m8a-corr/20261224-201800-f02-green` |
+| Focused affected regressions | pass: self-reference, invalid references, replay order, pin/unlink, truncate recovery, exhaustion, mount transitions, corrupt refusals and classic orphan cleanup | `.dsh/runs/m8a-corr/20261224-203500-focused-regressions` |
+| Targeted interrupted-truncate export, host side | pass: deterministic `truncate-00` cut at event 1174, target size 524288, raw orphan slot present, GoOS recovery finishes one orphan and leaves the linked payload intact | `.dsh/runs/m8a-corr/20261224-202500-f03-export-host` |
+
+F-01: `orphanInode` now rejects a reference to the orphan-file inode
+before cleanup, covering orphan-file slots and the classic chain (including
+self-reference after a classic head). Linux v6.12 `ext4_orphan_get` accepts
+any allocated inode that can truncate, and `ext4_truncate` plus e2fsck
+normalize a linked regular reference. GoOS treats the orphan-file inode as
+cleanup metadata and follows its fail-closed contract, rejecting the
+self-reference instead of letting recovery mutate the orphan file or its own
+slot. The regression red/green evidence is above; ADR 0237 records the
+reference divergence.
+
+F-02: `TestQAOrphanInvalidReferences` now uses clean snapshots with empty
+journals, requires `KindCorrupt` for out-of-range, free, duplicate-slot and
+classic-plus-slot duplicates, and asserts zero writes plus byte-identical
+orphan metadata and unrelated objects. A separate linked-regular case
+preserves the legitimate interrupted-truncate rule, and
+`TestQAOrphanReplayBeforeReferenceValidation` proves a committed journal
+repair precedes validation on a dirty snapshot. Rejection assertions do not
+misattribute legitimate journal replay to cleanup.
+
+F-03: exported crash cuts now include `truncate-00` from
+`TestQAExportOrphanTruncateCrashImages`. The cut is taken after the first
+commit's home writes and before the next transaction's log write, leaving
+the linked victim at target size with its orphan-file slot still set.
+`check-orphan-mutations.sh` and its inner checker accept and require the
+`truncate-` prefix. The host export test passed. Independent Docker
+`e2fsck` checking of the new export and `test-ext4-orphan-mutations` were
+not rerun because the corrective budget forbids automatic Docker gates;
+that remains the outstanding integration verification for the checker
+change.
+
 ## Performance
 
 `make test-pve-ext4` on the lab node (KVM, `cpu host`, 4 cores, 1 GiB).
