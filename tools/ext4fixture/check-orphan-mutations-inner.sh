@@ -120,7 +120,9 @@ raw_orphan_nonempty() { # image
 	inum=$(u32_at "$img" $((1024 + 0x280)))
 	[ "$inum" -ge 11 ] || fail "$img: invalid raw orphan inode $inum"
 	rm -f /tmp/orphan.bin
-	debugfs -R "dump <$inum> /tmp/orphan.bin" "$img" >/dev/null 2>/tmp/df.err || {
+	# A raw cut can have an unflushed bitmap checksum; catastrophic mode reads
+	# the on-disk orphan inode without demanding a replay first.
+	debugfs -c -R "dump <$inum> /tmp/orphan.bin" "$img" >/dev/null 2>/tmp/df.err || {
 		cat /tmp/df.err >&2
 		fail "$img: cannot dump raw orphan inode $inum"
 	}
