@@ -656,6 +656,11 @@ test-all:
 	$(MAKE) test-ext4-xattr-vm
 	$(MAKE) test-ext4-xattr-mutations
 	$(MAKE) test-ext4-xattr-roundtrip
+	$(MAKE) test-ext4-orphan-unit
+	$(MAKE) test-ext4-orphan-fixtures
+	$(MAKE) test-ext4-orphan-vm
+	$(MAKE) test-ext4-orphan-mutations
+	$(MAKE) test-ext4-orphan-roundtrip
 	$(MAKE) lint
 	$(MAKE) docs
 	$(MAKE) test-incremental
@@ -709,6 +714,11 @@ release-check:
 	$(MAKE) test-ext4-xattr-vm
 	$(MAKE) test-ext4-xattr-mutations
 	$(MAKE) test-ext4-xattr-roundtrip
+	$(MAKE) test-ext4-orphan-unit
+	$(MAKE) test-ext4-orphan-fixtures
+	$(MAKE) test-ext4-orphan-vm
+	$(MAKE) test-ext4-orphan-mutations
+	$(MAKE) test-ext4-orphan-roundtrip
 	$(MAKE) test-incremental
 	$(MAKE) test-crypto-frames
 	$(MAKE) test-storage-stress
@@ -1051,6 +1061,37 @@ test-ext4-xattr-mutations:
 test-ext4-xattr-roundtrip:
 	@$(MAKE) --no-print-directory iso system-tree VALIDATION=1
 	@MEMORY=$(MEMORY) tests/boot/ext4-xattr-roundtrip.sh $(ISO) $(OVMF_CODE) $(BUILD_DIR)/ext4-xattr-roundtrip
+
+.PHONY: test-ext4-orphan-unit test-ext4-orphan-fixtures test-ext4-orphan-mutations test-ext4-orphan-vm test-ext4-orphan-roundtrip
+# M8a orphan_file writer (ADR 0237): host proof of format, mount state,
+# open-unlinked and pin lifetime, truncate recovery, exhaustion/fallback,
+# malformed references, power cuts and repeated replay.
+test-ext4-orphan-unit:
+	$(BUILD_ENV) go test -count=1 -timeout 20m -run '^(TestQAOrphan|TestFeatureMatrix|TestNegotiateOrder|TestSuperblockRefusals|TestReadOnlyFeaturesMountReadOnly|TestReadOnlyWhitelistIsOwnerSerial)' ./userspace/ext4 ./userspace/ext4vol ./userspace/cmd/ext4
+
+# Pinned orphan-clean, orphan-dirty, orphan-classic and orphan-small images:
+# raw orphan blocks, features, e2fsck -fn and e2fsck -fy replay on copies.
+test-ext4-orphan-fixtures:
+	tools/ext4fixture/check-orphan-fixture.sh
+
+# Exported orphan-mutated and crash-cut images checked independently by
+# pinned e2fsprogs: clean e2fsck -fn, crash replay -fy and recovered -fn.
+test-ext4-orphan-mutations:
+	$(BUILD_ENV) tools/ext4fixture/check-orphan-mutations.sh
+
+# M8a guest interoperability gate: GoOS handles orphan_file, open-unlinked
+# handles and native namespace workloads on real partitions, then pinned
+# debugfs/e2fsck -fn inspect the clean extracted images.
+test-ext4-orphan-vm:
+	@$(MAKE) --no-print-directory iso system-tree VALIDATION=1
+	@MEMORY=$(MEMORY) tests/boot/ext4-orphan.sh $(ISO) $(OVMF_CODE) $(BUILD_DIR)/ext4-orphan
+	@tools/ext4fixture/check-orphan.sh $(BUILD_DIR)/ext4-orphan
+
+# Linux 6.12 -> GoOS -> Linux 6.12 -> GoOS orphan_file handoff with pinned
+# debugfs and e2fsck -fn at every clean boundary.
+test-ext4-orphan-roundtrip:
+	@$(MAKE) --no-print-directory iso system-tree VALIDATION=1
+	@MEMORY=$(MEMORY) tests/boot/ext4-orphan-roundtrip.sh $(ISO) $(OVMF_CODE) $(BUILD_DIR)/ext4-orphan-roundtrip
 
 test-ext4-read-restart:
 	@$(MAKE) --no-print-directory iso system-tree VALIDATION=1 EXT4_RESTART_GATE=1

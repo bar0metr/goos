@@ -27,8 +27,13 @@ KVM on the same node.
 | `make test-ext4-xattr-vm` | native `xattr` command and Linux `abi-probe xattr` on writable ext4 partitions, shared COW and peer preservation, final free, extracted images checked by `debugfs` and `e2fsck -fn` | TCG, Docker |
 | `make test-ext4-xattr-mutations` | five clean xattr-mutated images and eleven deterministic crash cuts (torn primary included) checked by pinned `e2fsck` and `debugfs`, with GoOS recovered images and repeated replay | host, Docker |
 | `make test-ext4-xattr-roundtrip` | real Linux 6.12 guest reads and modifies GoOS-written attributes on mixed and shared partitions; second GoOS boot verifies Linux changes and copies the Linux-created shared block; pinned `e2fsck -fn`/`debugfs` at each clean handoff | TCG, Docker |
+| `make test-ext4-orphan-unit` | orphan_file negotiation, refusal without writes, open-unlinked pins, multi-transaction truncate, 1022-slot exhaustion and classic fallback, full-storage crash recovery, malformed inode/mapping/tails/checksum/references, deterministic power cuts and replay (ADR 0237) | host |
+| `make test-ext4-orphan-fixtures` | pinned `orphan-clean`, `orphan-dirty`, `orphan-classic` and `orphan-small` images: raw features, tails, slots, `e2fsck -fn` and e2fsck recovery on copies | host, Docker |
+| `make test-ext4-orphan-mutations` | exported clean and crash-cut orphan_file images: preserved raw hashes, pinned `e2fsck -fy` recovery, clean `-fn`, debugfs tree match and repeated replay | host, Docker |
+| `make test-ext4-orphan-vm` | writable orphan_file partitions, native namespace operations, Linux `abi-probe ext4-rw` live handles, read-only remount and clean unmount; extracted images checked by pinned `debugfs` and `e2fsck -fn` | TCG, Docker |
+| `make test-ext4-orphan-roundtrip` | GoOS, real Linux 6.12 guest and GoOS again on orphan_file partitions with pinned `debugfs` and `e2fsck -fn` at every clean handoff | TCG, Docker |
 
-`test-all` and `release-check` run the five `test-ext4-xattr-*` gates: unit, fixtures, VM, mutations and roundtrip.
+`test-all` and `release-check` run the five `test-ext4-xattr-*` gates and the five `test-ext4-orphan-*` gates: unit, fixtures, VM, mutations and roundtrip.
 `test-all` and `release-check` run `test-ext4-concurrency`, including its
 `test-ext4-read-equivalence` prerequisite, alongside the pre-M3 host and TCG
 gates. `release-check` also runs `test-ext4-read-restart` after `test-ext4-rw`.
@@ -157,6 +162,123 @@ round in 0.80 to 0.91 s. `fsbench fill` wrote 922 MiB into the 973 MiB
 `df` reported free, got `ENOSPC`, saw a further write refused with
 `ENOSPC` alone, freed the file, wrote 8 MiB again, and left `df` at 50.6
 MiB used, where it started.
+
+## M8a orphan_file results
+
+M8a landed on `feat/ext4-orphan-file` from `main` at `f02084c4` (M7 PR
+#148). The implementation and documentation candidate is commit `325f73b0`;
+`65656e7b` changed only the raw-cut `debugfs` mode in the mutation checker;
+`801fe467` added full-storage crash recovery coverage and corrected a
+Makefile comment. Production code is identical in the last two candidates.
+The validation record itself is a documentation-only commit on top of
+`801fe467`. Host gates used the pinned Go/TinyGo toolchain, e2fsprogs
+1.47.2 and Linux 6.12.115-0-virt under QEMU TCG.
+
+| Gate | Result | Evidence run |
+|---|---|---|
+| `make test-ext4-orphan-unit` | pass, 74 s on `801fe467`; earlier 56 s on `325f73b0` | `20261224-203900-verify-orphan-unit2.cyR1oadM`; `20261224-175500-verify-orphan-unit.OqvsT7Pd` |
+| `make test-ext4-orphan-fixtures` | pass, 62 s; inputs unchanged since `325f73b0` | `20261224-180000-verify-orphan-fixtures.ndoRSFcY` |
+| `make test-ext4-orphan-mutations` | pass, 78 s; two clean images and four crash cuts | `20261224-183200-verify-orphan-mutations2.hK6cAwy9` |
+| `make test-ext4-orphan-vm` | pass, 1403 s; one QEMU boot and pinned checks | `20261224-190000-verify-orphan-vm.DzR4CLBI` |
+| `make test-ext4-orphan-roundtrip` | pass, 494 s; GoOS, Linux and GoOS handoffs with pinned checkers | `20261224-193000-verify-orphan-roundtrip.94ztyRdT` |
+| `make test-ext4-unit` | pass, 352 s on `801fe467`; earlier 330 s on `65656e7b` | `20261224-204300-verify-ext4-unit2.JYm5LPNJ` |
+| `make test-ext4-mutations` | pass, 635 s; five clean images, six crash cuts, foreign journals | `20261224-184100-verify-ext4-mutations.V0jxhZF6` |
+| `make test-ext4-stress` | pass, 1099.417 s | `20261224-194500-verify-ext4-stress.OwxF210C` |
+| `make test-ext4-concurrency` | pass, equivalence 17.559 s, race ext4 3202.326 s, cmd/ext4 1.383 s; new test race-targeted in 8.778 s | `20261224-200500-verify-ext4-concurrency.l05A7BYk`; `20261224-203700-dev-full-storage-race1` |
+| `make lint`, `make docs`, `make test-resource-policy`, `make test-concurrency-audit` | pass on `801fe467`; resource policy 298 bounds, concurrency audit 996 variables | `20261224-205500-final-lint`, `20261224-205600-final-docs-pre`, `20261224-205700-final-resource`, `20261224-205800-final-concurrency-audit` |
+
+The fixtures were built once by `tools/ext4fixture/make-orphan-fixtures.sh`
+with pinned e2fsprogs 1.47.2 and Linux 6.12.115-0-virt. Their committed
+hashes, raw geometry and recovery reports are in `orphan-fixtures.txt` and
+`orphan-fixtures.tsv`. The fixture checker rebuilt identical gzip bytes and
+ran `e2fsck -fn` on the clean images plus `e2fsck -fy` and `-fn` on copies of
+the dirty classic and orphan_file images. Seven earlier fixture-generation
+boots failed in the generator or verifier harness before publishing images;
+the eighth run (`20261224-163000-orphan-fixtures8`) succeeded. They are not
+product gates.
+
+`test-ext4-orphan-vm` used ISO SHA-256
+`670a3604a9a1260dacf38add4e15950fe1ffd761c62b3130e6f49503efba7c88` and
+booted two pinned orphan_file partitions, ran native namespace operations
+and Linux `abi-probe ext4-rw`, checked the read-only refusal and clean
+unmount, and inspected both extracted images with pinned `debugfs` and
+`e2fsck -fn`. `test-ext4-orphan-roundtrip` then passed three handoffs
+(GoOS boot, Linux 6.12 guest, GoOS boot) with pinned checks after each. Its
+six image SHA-256 values are recorded in the run output and archived with
+the guest logs. `TestQAOrphanFullStorageRecovery` fills all 1022 slots and
+the classic fallback, refuses a read-only mount without writes, recovers
+1023 orphans on the next writable mount, clears both structures and verifies
+the clean volume and repeated recovery. It passes normally and under the
+race detector.
+
+The first `test-ext4-orphan-mutations` attempt
+(`20261224-180300-verify-orphan-mutations.D6LfnO8t`) failed in the checker:
+normal `debugfs` refused a raw cut with an unflushed bitmap checksum.
+Commit `65656e7b` switched that raw-only inspection to `debugfs -c`; the
+rerun above passed. No product defect was reported by the failed attempt.
+
+Known M8a coverage limits: the VM scripts do not run a truncate workload,
+so multi-transaction truncate recovery rests on the host and exported-image
+gates. There is no dedicated power cut exactly at the 1022-slot to classic
+transition or an exhaustive every-event orphan stress target; full-storage
+crash recovery, ordinary slot/truncate/unpin cuts and repeated replay are
+covered. `test-ext4-rw` and `test-ext4-read-restart` were not rerun because
+production changes are confined to orphan-file support and shared orphan
+staging; their read and metadata paths remain covered by `test-ext4-unit`,
+the concurrency gate and the orphan VM roundtrip.
+
+### Post-acceptance corrective review
+
+The narrow corrective commits `81b978ee`, `d9692701` and `20b8e3a0` start
+from `e8d029d9` on `feat/ext4-orphan-file`. They leave the previously
+accepted M8a evidence intact and add the following focused results. Full
+package, stress, race, ISO, QEMU and VM gates were not rerun under the
+corrective-review budget. The Docker mutation gate was rerun once on
+`20b8e3a0` under explicit user authorization; see the table.
+
+| Check | Result | Evidence run |
+|---|---|---|
+| Self-reference rejection, pre-fix red | fail: all three crafted references mounted successfully | `.dsh/runs/m8a-corr/20261224-201000-f01-red` |
+| Self-reference rejection, post-fix green | pass: orphan slot, classic head and classic next reject as corrupt with zero writes on clean snapshots; final run on `d9692701` | `.dsh/runs/m8a-corr/20261224-201300-f01-green`; `.dsh/runs/m8a-corr/20261224-212000-focused-final` |
+| Strict invalid-reference matrix and replay order | pass: out-of-range, free, duplicate slot, classic-plus-slot duplicate, linked regular success, legitimate journal replay before validation | `.dsh/runs/m8a-corr/20261224-201800-f02-green`; `.dsh/runs/m8a-corr/20261224-212000-focused-final` |
+| Focused affected regressions | pass: self-reference, invalid references, replay order, pin/unlink, truncate recovery, exhaustion, mount transitions, corrupt refusals and classic orphan cleanup; 3.934 s | `.dsh/runs/m8a-corr/20261224-212000-focused-final`; earlier `.dsh/runs/m8a-corr/20261224-203500-focused-regressions` |
+| Targeted interrupted-truncate export, host side | pass: deterministic `truncate-00` cut at event 1174, target size 524288, raw orphan slot present, GoOS recovery finishes one orphan and leaves the linked payload intact; final run on `d9692701` | `.dsh/runs/m8a-corr/20261224-212100-f03-export-final`; `.dsh/runs/m8a-corr/20261224-202500-f03-export-host` |
+| `make lint`, `make docs` | pass on `20b8e3a0` (60 s and 55 s); earlier pass on `d9692701` | `.dsh/runs/m8a-corr/20261224-214000-corr2-lint`; `.dsh/runs/m8a-corr/20261224-214100-corr2-docs`; `.dsh/runs/m8a-corr/20261224-211500-corr-lint`; `.dsh/runs/m8a-corr/20261224-211600-corr-docs` |
+| `make -j4 test-ext4-orphan-mutations` | pass, 99 s on `20b8e3a0`; 2 clean images and all 5 crash cuts (`sync-00`, `sync-01`, `batch-00`, `batch-01`, `truncate-00`) verified independently by pinned `e2fsck` and `debugfs`, raw hashes and repeated replay | `.dsh/runs/m8a-corr/20261224-204600-authorized-orphan-mutations` |
+
+F-01: `orphanInode` now rejects a reference to the orphan-file inode
+before cleanup, covering orphan-file slots and the classic chain (including
+self-reference after a classic head). Linux v6.12 `ext4_orphan_get` calls
+`ext4_iget` without `EXT4_IGET_SPECIAL`; `__ext4_iget` rejects
+`s_orphan_file_inum`, so Linux refuses the self-reference as illegal. e2fsck
+`release_orphan_inode` tolerates a linked regular reference and normalizes
+it. GoOS treats the orphan-file inode as cleanup metadata and follows its
+fail-closed contract, rejecting the self-reference instead of letting
+recovery mutate the orphan file or its own slot. The rejection aligns with
+Linux and is stricter than e2fsck. The regression red/green evidence is
+above; ADR 0237 records the behavior.
+
+F-02: `TestQAOrphanInvalidReferences` now uses clean snapshots with empty
+journals, requires `KindCorrupt` for out-of-range, free, duplicate-slot and
+classic-plus-slot duplicates, and asserts zero writes plus byte-identical
+orphan metadata and unrelated objects. A separate linked-regular case
+preserves the legitimate interrupted-truncate rule, and
+`TestQAOrphanReplayBeforeReferenceValidation` proves a committed journal
+repair precedes validation on a dirty snapshot. Rejection assertions do not
+misattribute legitimate journal replay to cleanup.
+
+F-03: exported crash cuts now include `truncate-00` from
+`TestQAExportOrphanTruncateCrashImages`. The cut is taken after the first
+commit's home writes and before the next transaction's log write, leaving
+the linked victim at target size with its orphan-file slot still set.
+`check-orphan-mutations.sh` and its inner checker accept and require the
+`truncate-` prefix. The host export test passed. Under explicit one-time
+authorization, `make -j4 test-ext4-orphan-mutations` ran on `20b8e3a0` and
+passed in 99 s: pinned `e2fsck` and `debugfs` checked both clean images and
+all five crash cuts, including `truncate-00`; raw cuts remained
+recovery-required and preserved, recovered trees matched GoOS manifests,
+clean `-fn` passed and repeated replay was idempotent. Full package, stress,
+race, ISO, QEMU and VM gates remain not rerun on the corrective revision.
 
 ## Performance
 

@@ -1,0 +1,11 @@
+e2fsprogs: mke2fs 1.47.2 (1-Jan-2025)
+features-common: has_journal,ext_attr,resize_inode,dir_index,filetype,extent,flex_bg,sparse_super,large_file,huge_file,dir_nlink,extra_isize,metadata_csum,64bit
+blocksize: 4096 blocks: 16384 blocks-per-group: 4096 inodes: 4096 inode-size: 256 journal-mib: 4
+uuid-clean: 6f6f7367-6578-7434-0000-000000000021
+uuid-dirty: 6f6f7367-6578-7434-0000-000000000022
+uuid-classic: 6f6f7367-6578-7434-0000-000000000023
+uuid-small: 6f6f7367-6578-7434-0000-000000000024
+features-clean: orphan_file,orphan_file_size=4
+features-dirty: orphan_file,orphan_file_size=4
+features-classic: no orphan_file
+features-small: orphan_file,orphan_file_size=1

@@ -93,6 +93,12 @@ type FS struct {
 	// callers holding each inode open.
 	orphans []uint32
 	pins    map[uint32]uint32
+	// orphanFile is the validated orphan file layout, nil without the
+	// feature; orphanSlots is its committed slot table, zero for free, and
+	// orphanIndex maps a committed inode to its slot (orphanfile.go).
+	orphanFile  *orphanFileInfo
+	orphanSlots []uint32
+	orphanIndex map[uint32]int
 	// beforeReplay skips descriptor checksums while the recovery
 	// bootstrap reads the journal inode: replay may be what repairs them.
 	beforeReplay bool
@@ -142,6 +148,9 @@ func Mount(device Device, options Options) (*FS, error) {
 	}
 	if !fs.journal.Clean() {
 		return nil, fail(KindNeedsRecovery, "journal is not empty")
+	}
+	if err := fs.loadOrphanFile(false); err != nil {
+		return nil, err
 	}
 	fs.state = StateReadyRO
 	return fs, nil
@@ -268,6 +277,9 @@ func (fs *FS) mountWritable(options Options) (*FS, error) {
 	if err := fs.loadOrphans(); err != nil {
 		return nil, err
 	}
+	if err := fs.loadOrphanFile(true); err != nil {
+		return nil, err
+	}
 	fs.enableFeatures()
 	log.head = log.first
 	log.journaled = make(map[uint64]uint32)
@@ -322,19 +334,25 @@ func (fs *FS) reload() error {
 
 // markMounted changes the superblock in a journal transaction. A mounted
 // volume carries needs_recovery and lacks the valid state bit, as Linux
-// leaves it; clean unmount reverses both. The free counts become the sums
-// of the descriptors: Linux recomputes them at mount the same way.
+// leaves it, and carries orphan_present when it has an orphan file; clean
+// unmount reverses those only after the orphan structures were verified
+// empty. The free counts become the sums of the descriptors: Linux recomputes
+// them at mount the same way.
 //
 // Linux discards the log of a volume without needs_recovery. The mounting
 // transaction is safe to lose that way: the next transaction's first flush
 // makes its home write durable before that transaction can commit. The
 // unmounting one follows a reclaim, so the log holds nothing else.
 func (fs *FS) markMounted(mounted bool) error {
+	if !mounted && fs.sb.Features.Compat&compatOrphanFile != 0 && !fs.orphanStructuresEmpty() {
+		return fail(KindInternal, "orphans remain at unmount")
+	}
 	block := uint64(superblockOffset) / uint64(fs.blockSize)
 	within := superblockOffset % int(fs.blockSize)
 	var freeBlocks uint64
 	var freeInodes uint32
 	var incompat uint32
+	var roCompat uint32
 	var state uint16
 	err := fs.mutate(func() error {
 		data, err := fs.stage(block)
@@ -352,15 +370,21 @@ func (fs *FS) markMounted(mounted bool) error {
 			freeInodes += desc.FreeInodes
 		}
 		incompat = le32(raw, 0x60)
+		roCompat = le32(raw, 0x64)
 		state = le16(raw, 0x3A)
 		if mounted {
 			incompat |= incompatRecover
 			state &^= stateValid
+			if fs.sb.Features.Compat&compatOrphanFile != 0 {
+				roCompat |= roCompatOrphanPresent
+			}
 		} else {
 			incompat &^= incompatRecover
 			state |= stateValid
+			roCompat &^= roCompatOrphanPresent
 		}
 		putLE32(raw[0x60:], incompat)
+		putLE32(raw[0x64:], roCompat)
 		putLE16(raw[0x3A:], state)
 		putLE32(raw[0xC:], uint32(freeBlocks))
 		if fs.sb.Features.Incompat&incompat64Bit != 0 {
@@ -379,6 +403,7 @@ func (fs *FS) markMounted(mounted bool) error {
 	fs.sb.FreeBlocks, fs.sb.FreeInodes = freeBlocks, freeInodes
 	fs.sb.State = state
 	fs.sb.Features.Incompat = incompat
+	fs.sb.Features.ROCompat = roCompat
 	return nil
 }
 
@@ -436,10 +461,10 @@ func (fs *FS) Unmount() error {
 	return nil
 }
 
-// cleanupPinned releases the listed inodes that have no links: they were
+// cleanupPinned releases the orphaned inodes that have no links: they were
 // kept only for callers that held them open.
 func (fs *FS) cleanupPinned() error {
-	for _, number := range append([]uint32(nil), fs.orphanList()...) {
+	for _, number := range fs.orphanNumbers() {
 		err := fs.mutate(func() error {
 			inode, err := fs.liveInode(number)
 			if err != nil {

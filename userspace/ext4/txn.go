@@ -98,6 +98,10 @@ type txn struct {
 	// replaces FS.orphans at commit.
 	orphans       []uint32
 	orphansEdited bool
+	// orphanFileEdits maps a linear orphan file slot to the value this layer
+	// leaves there, zero when freed. It overrides the pending edits on fold
+	// and the committed slot table on commit (orphanfile.go).
+	orphanFileEdits map[int]uint32
 }
 
 func newTxn(orphans []uint32) *txn {
@@ -209,6 +213,14 @@ func (fs *FS) fold() error {
 	p.freeInodes += t.freeInodes
 	if t.orphansEdited {
 		p.orphans, p.orphansEdited = t.orphans, true
+	}
+	if len(t.orphanFileEdits) > 0 {
+		if p.orphanFileEdits == nil {
+			p.orphanFileEdits = make(map[int]uint32, len(t.orphanFileEdits))
+		}
+		for slot, value := range t.orphanFileEdits {
+			p.orphanFileEdits[slot] = value
+		}
 	}
 	fs.txn = nil
 	fs.cache.overlay = nil
@@ -503,6 +515,19 @@ func (fs *FS) commitPending() error {
 	if t.orphansEdited {
 		fs.orphans = t.orphans
 		fs.sb.LastOrphan = fs.orphanHead()
+	}
+	for slot, value := range t.orphanFileEdits {
+		if old := fs.orphanSlots[slot]; old != 0 {
+			delete(fs.orphanIndex, old)
+		}
+		fs.orphanSlots[slot] = value
+	}
+	// Add the new placements after every old one is gone: an inode number
+	// can move to another slot, or be reused by a new inode, within one batch.
+	for slot, value := range t.orphanFileEdits {
+		if value != 0 {
+			fs.orphanIndex[value] = slot
+		}
 	}
 	fs.pending = nil
 	fs.cache.base = nil

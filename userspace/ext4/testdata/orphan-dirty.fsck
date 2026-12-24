@@ -1,0 +1,31 @@
+e2fsck 1.47.2 (1-Jan-2025)
+Warning: skipping journal recovery because doing a read-only filesystem check.
+Pass 1: Checking inodes, blocks, and sizes
+Deleted inode 17 has zero dtime.  Fix? no
+
+Pass 2: Checking directory structure
+Pass 3: Checking directory connectivity
+Pass 4: Checking reference counts
+Pass 5: Checking group summary information
+Block bitmap differences:  -343
+Fix? no
+
+Free blocks count wrong (14887, counted=14886).
+Fix? no
+
+Inode bitmap differences:  -17
+Fix? no
+
+Free inodes count wrong (4080, counted=4079).
+Fix? no
+
+Orphan file (inode 12) block 1 is not clean.
+Clear? no
+
+Failed to initialize orphan file.
+Recreate? no
+
+
+orphan-dirty: ********** WARNING: Filesystem still has errors **********
+
+orphan-dirty: 16/4096 files (0.0% non-contiguous), 1497/16384 blocks

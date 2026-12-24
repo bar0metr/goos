@@ -459,6 +459,11 @@ func (check *volumeCheck) namespace() error {
 		if number == fs.sb.JournalInode {
 			continue
 		}
+		// The orphan file is an allocated, unreachable regular inode; its
+		// blocks and checksums are checked above and its slots by Mount.
+		if fs.sb.Features.Compat&compatOrphanFile != 0 && number == fs.sb.OrphanFileInode {
+			continue
+		}
 		links := check.names[number]
 		if inode.IsDir() {
 			want := 2 + check.subdirs[number]

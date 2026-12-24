@@ -442,6 +442,10 @@ cache borrows per-set locks. Workers use request-owned file-cache data slots;
 the owner serializes the singleton fsproto name page. `wire`, `requestMessage`,
 `replyMessage`, `requestedName` and `listedName` belong to the owner; it copies
 `Request.Name` into the job at admission, and workers answer from that owned name.
+The orphan-file layout, committed slot table, inode index and staged slot edits
+belong to the same mutation owner. Only owner-serialized unlink, truncate,
+pin/release, mount and unmount paths read or write them; workers never stage an
+orphan block or change orphan state.
 The service owns one `blockTransport` shared by the per-worker `blockClient`
 objects. Its mutex covers
 the complete encode/send/receive/decode/correlation-validation exchange. Exactly

@@ -48,6 +48,10 @@ committed bytes of the others alone.
 | `blockmap-1k` | ext3-style: no extents, no `flex_bg`, 1 KiB blocks | a file reaching triple-indirect blocks, a 300-entry indexed directory |
 | `xattr-mixed` | writable profile, 4 KiB blocks, `metadata_csum`, `64bit` | inode-body and external attributes: empty, binary, large, trusted, security, system, POSIX ACL and an unknown valid `gnu.*` index; built by pinned e2fsprogs 1.47.2 `debugfs ea_set` |
 | `xattr-shared` | writable profile, 4 KiB blocks, `metadata_csum`, `64bit` | two inodes with identical large `user.*` attributes sharing one external attribute block with `h_refcount == 2`; written by Linux 6.12.115-0-virt (Alpine 3.22.8 netboot kernel and modloop, BusyBox 1.38.0) under QEMU TCG |
+| `orphan-clean` | writable profile plus `orphan_file`, 4 KiB blocks, `orphan_file_size=4` | clean Linux 6.12.115-0-virt handoff with an empty 4-block orphan file and sentinel tree |
+| `orphan-dirty` | same as `orphan-clean` | Linux leaves an open-unlinked inode in one orphan-file slot and sets `orphan_present`; `e2fsck -fn` fails before recovery |
+| `orphan-classic` | same profile without `orphan_file` | the same open-unlinked workload on the classic `s_last_orphan` chain |
+| `orphan-small` | same as `orphan-clean` with `orphan_file_size=1` | one-block orphan file with 1022 slots for exhaustion and classic fallback |
 
 `tools/ext4fixture/make-xattr-fixtures.sh` rebuilds the two xattr images.
 It pins and verifies the Alpine 3.22.8 `vmlinuz-virt` (sha256
@@ -58,3 +62,9 @@ static BusyBox (sha256
 `9209cc9efa5840f06e0e61f78c1ca4b9a374eb6508ac0bd831cf53181a86f2db`). The
 generated `xattr-fixtures.txt` records the provenance and image hashes. The
 script leaves canonical and legacy bytes unchanged.
+
+`tools/ext4fixture/make-orphan-fixtures.sh` rebuilds the four orphan images
+with the same pinned container, kernel, modloop and BusyBox. It records raw
+orphan-block geometry, slot counts, magic, e2fsck results and recovery in
+`orphan-fixtures.txt` and `orphan-fixtures.tsv`; `SHA256SUMS` pins the
+committed images.

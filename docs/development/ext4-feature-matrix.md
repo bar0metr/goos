@@ -13,8 +13,8 @@ A mount takes the lowest support any present feature allows:
 
 Bits the table does not list count as unknown. An unknown `incompat` or
 `ro_compat` bit rejects the volume. An unknown `compat` bit allows a
-read-only mount only, because some compat features (`orphan_file`,
-`fast_commit`) change what a writer must maintain.
+read-only mount only, because compat features such as `fast_commit` can
+change what a writer must maintain.
 
 A read-write mount also needs all of `has_journal`, `extent`, `filetype`
 and `metadata_csum`, 4 KiB blocks, and a version 2 journal superblock
@@ -24,6 +24,11 @@ The ext4 service mounts a volume read-write only for a `rw` mount (ADR 0226).
 `needs_recovery` describes the mount state, so negotiation ignores it. A
 read-only mount refuses a volume that has it, or a non-empty journal, with
 a "needs recovery" error; a writable mount replays the journal first.
+`orphan_present` is mount state for `orphan_file`: negotiation requires
+`orphan_file` and strips the state bit before matching rows. A read-only
+mount refuses pending orphan work; a writable mount validates the orphan
+file, cleans it and clears the bit on clean unmount only when both orphan
+structures are empty.
 
 <!-- matrix:begin -->
 | Feature | Word | Bit | Support | Constraint |
@@ -40,7 +45,7 @@ a "needs recovery" error; a writable mount replays the journal first.
 | `sparse_super2` | compat | `0x00000200` | read-only | backup superblock placement is not maintained |
 | `fast_commit` | compat | `0x00000400` | read-only | clean volumes only; fast commits are never replayed |
 | `stable_inodes` | compat | `0x00000800` | read-write | inodes are never renumbered |
-| `orphan_file` | compat | `0x00001000` | read-only | clean volumes only; the orphan file is not maintained |
+| `orphan_file` | compat | `0x00001000` | read-write | inodes are tracked in the orphan file, with classic list fallback when it is full |
 | `sparse_super` | ro_compat | `0x00000001` | read-write | backup superblocks in groups 0, 1 and powers of 3, 5, 7 |
 | `large_file` | ro_compat | `0x00000002` | read-write | 64-bit file sizes |
 | `btree_dir` | ro_compat | `0x00000004` | reject | never implemented by Linux |
@@ -57,7 +62,7 @@ a "needs recovery" error; a writable mount replays the journal first.
 | `project` | ro_compat | `0x00002000` | read-only | project quota is not updated |
 | `shared_blocks` | ro_compat | `0x00004000` | read-only | shared blocks cannot be written in place |
 | `verity` | ro_compat | `0x00008000` | read-only | file data is read; verity metadata is not checked |
-| `orphan_present` | ro_compat | `0x00010000` | reject | orphan file cleanup is not implemented |
+| `orphan_present` | ro_compat | `0x00010000` | read-only | mount state, not a format feature: requires orphan_file, cleared after cleanup |
 | `compression` | incompat | `0x00000001` | reject | never implemented by Linux |
 | `filetype` | incompat | `0x00000002` | read-write | file type in directory entries; required for read-write |
 | `needs_recovery` | incompat | `0x00000004` | read-only | mount state, not a format feature: replay first |
@@ -86,6 +91,12 @@ a "needs recovery" error; a writable mount replays the journal first.
 | `s_state` with the error bit | writable: refuse as needing recovery |
 | `needs_recovery` set, or a journal whose `s_start` is not zero | read-only: refuse as needing recovery; writable: replay the journal |
 | `s_last_orphan` not zero | read-only: refuse as needing recovery; writable: finish the orphan list |
+| `orphan_present` without `orphan_file` | reject: orphan state requires its file layout |
+| `orphan_present` set, or a non-empty orphan file | read-only: refuse as needing recovery without writes; writable: validate every entry and clean both orphan structures |
+| Orphan entry names the orphan-file inode itself, in a slot or the classic chain | reject as corrupt before cleanup mutations |
+| Invalid orphan file inode, size, mapping, tail magic, checksum, duplicate or invalid slot | refuse the mount or fail the operation before cleanup; never free an unrelated inode |
+| Orphan file larger than 512 blocks | reject as corrupt; the writer never grows or shrinks it |
+| Orphan file full | record new orphans on the classic `s_last_orphan` chain |
 | Journal `s_errno` not zero | writable: refuse as needing recovery |
 | External journal (`s_journal_dev` or `journal_dev`) | reject |
 | Superblock, descriptor, bitmap, inode, extent, directory, hash-tree or attribute checksum mismatch | refuse the volume at mount, or fail the operation that read the structure |
