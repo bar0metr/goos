@@ -229,11 +229,12 @@ the concurrency gate and the orphan VM roundtrip.
 
 ### Post-acceptance corrective review
 
-The narrow corrective commit `81b978ee` starts from `e8d029d9` on
-`feat/ext4-orphan-file`. It leaves the previously accepted M8a evidence
-intact and adds the following focused results. Full package, stress, race,
-Docker, ISO, QEMU and VM gates were not rerun under the corrective-review
-budget.
+The narrow corrective commits `81b978ee`, `d9692701` and `20b8e3a0` start
+from `e8d029d9` on `feat/ext4-orphan-file`. They leave the previously
+accepted M8a evidence intact and add the following focused results. Full
+package, stress, race, ISO, QEMU and VM gates were not rerun under the
+corrective-review budget. The Docker mutation gate was rerun once on
+`20b8e3a0` under explicit user authorization; see the table.
 
 | Check | Result | Evidence run |
 |---|---|---|
@@ -242,7 +243,8 @@ budget.
 | Strict invalid-reference matrix and replay order | pass: out-of-range, free, duplicate slot, classic-plus-slot duplicate, linked regular success, legitimate journal replay before validation | `.dsh/runs/m8a-corr/20261224-201800-f02-green`; `.dsh/runs/m8a-corr/20261224-212000-focused-final` |
 | Focused affected regressions | pass: self-reference, invalid references, replay order, pin/unlink, truncate recovery, exhaustion, mount transitions, corrupt refusals and classic orphan cleanup; 3.934 s | `.dsh/runs/m8a-corr/20261224-212000-focused-final`; earlier `.dsh/runs/m8a-corr/20261224-203500-focused-regressions` |
 | Targeted interrupted-truncate export, host side | pass: deterministic `truncate-00` cut at event 1174, target size 524288, raw orphan slot present, GoOS recovery finishes one orphan and leaves the linked payload intact; final run on `d9692701` | `.dsh/runs/m8a-corr/20261224-212100-f03-export-final`; `.dsh/runs/m8a-corr/20261224-202500-f03-export-host` |
-| `make lint`, `make docs` | pass on `d9692701`; this reference-behavior correction and the validation addendum are docs/comments-only on top | `.dsh/runs/m8a-corr/20261224-211500-corr-lint`; `.dsh/runs/m8a-corr/20261224-211600-corr-docs` |
+| `make lint`, `make docs` | pass on `20b8e3a0` (60 s and 55 s); earlier pass on `d9692701` | `.dsh/runs/m8a-corr/20261224-214000-corr2-lint`; `.dsh/runs/m8a-corr/20261224-214100-corr2-docs`; `.dsh/runs/m8a-corr/20261224-211500-corr-lint`; `.dsh/runs/m8a-corr/20261224-211600-corr-docs` |
+| `make -j4 test-ext4-orphan-mutations` | pass, 99 s on `20b8e3a0`; 2 clean images and all 5 crash cuts (`sync-00`, `sync-01`, `batch-00`, `batch-01`, `truncate-00`) verified independently by pinned `e2fsck` and `debugfs`, raw hashes and repeated replay | `.dsh/runs/m8a-corr/20261224-204600-authorized-orphan-mutations` |
 
 F-01: `orphanInode` now rejects a reference to the orphan-file inode
 before cleanup, covering orphan-file slots and the classic chain (including
@@ -270,11 +272,13 @@ F-03: exported crash cuts now include `truncate-00` from
 commit's home writes and before the next transaction's log write, leaving
 the linked victim at target size with its orphan-file slot still set.
 `check-orphan-mutations.sh` and its inner checker accept and require the
-`truncate-` prefix. The host export test passed. Independent Docker
-`e2fsck` checking of the new export and `test-ext4-orphan-mutations` were
-not rerun because the corrective budget forbids automatic Docker gates;
-that remains the outstanding integration verification for the checker
-change.
+`truncate-` prefix. The host export test passed. Under explicit one-time
+authorization, `make -j4 test-ext4-orphan-mutations` ran on `20b8e3a0` and
+passed in 99 s: pinned `e2fsck` and `debugfs` checked both clean images and
+all five crash cuts, including `truncate-00`; raw cuts remained
+recovery-required and preserved, recovered trees matched GoOS manifests,
+clean `-fn` passed and repeated replay was idempotent. Full package, stress,
+race, ISO, QEMU and VM gates remain not rerun on the corrective revision.
 
 ## Performance
 
