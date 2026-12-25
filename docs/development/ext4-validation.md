@@ -287,6 +287,119 @@ recovery-required and preserved, recovered trees matched GoOS manifests,
 clean `-fn` passed and repeated replay was idempotent. Full package, stress,
 race, ISO, QEMU and VM gates remain not rerun on the corrective revision.
 
+## M8b uninit_bg results
+
+M8b landed on `feat/ext4-uninit-bg` from `main` at `8cef6851` (M8a PR
+#149). Commit `9edf06ae` carries the product code, five pinned fixtures,
+QA tests, script gates, ADR 0238, feature-matrix documentation and Make
+wiring. Commit `c3903fa8` corrects the pinned Linux kernel SHA-256 in the
+roundtrip helper and its reference documentation; the truncated value
+failed before QEMU started. Production, test and fixture inputs are
+identical in both commits. Host gates used Go 1.25.5 and TinyGo 0.42.0
+from `/opt/tinygo/bin`; the repository-local patched goroutine TinyGo root
+must stay off `PATH` for normal builds. Host Docker checks used the pinned
+Alpine 3.22.6 e2fsprogs 1.47.2 image, and TCG guests used QEMU 11.1.3 (the
+toolchain check accepts it with a warning against 11.0.1) and Linux
+6.12.115-0-virt. The validation ISO built for the VM gates had SHA-256
+`c05b7afa629db0356baebf0370a1cc7a23baef5a6c1ca7a55b71fb7a5ca49d73`.
+
+| Gate | Result | Evidence run |
+|---|---|---|
+| `make test-ext4-uninit-unit` | pass, 13 s; negotiation, vectors, mount/group refusal, allocation, rollback, journal mode, crash cuts | `.dsh/runs/m8b/20261225-001500-verify-uninit-unit` |
+| `make test-ext4-uninit-fixtures` | pass; five profiles, real lazy flags, geometry, provenance hashes, pinned `e2fsck -fn` | `.dsh/runs/m8b/20261225-001600-verify-uninit-fixtures` |
+| `make test-ext4-uninit-mutations` | pass; clean GDT_CSUM export and one deterministic crash cut checked by pinned `e2fsck`/`debugfs`, raw preserved | `.dsh/runs/m8b/20261225-001700-verify-uninit-mutations` |
+| `make test-ext4-uninit-vm` | pass, 328 s on `9edf06ae`; GoOS first-use on 32-byte/wide GDT_CSUM plus CRC32C control, Linux `abi-probe ext4-rw`, read-only remount, pinned checks; QEMU launches 2 in this gate (clock-invalid boot plus pass) | `.dsh/runs/m8b/20261225-003300-verify-uninit-vm3` |
+| `make test-ext4-uninit-roundtrip` | pass, 934 s on `c3903fa8`; Linux 6.12 → GoOS → Linux → GoOS, six QEMU launches, clean handoffs, dirty cut and recovery | `.dsh/runs/m8b/20261225-005500-verify-uninit-roundtrip2` |
+| `make test-ext4-unit` | pass, 209 s on `9edf06ae`; production/test/fixture inputs identical to `c3903fa8` | `.dsh/runs/m8b/20261225-001800-verify-ext4-unit` |
+| `make test-ext4-mutations` | pass, 674 s; five clean images, six crash cuts, foreign journal checks | `.dsh/runs/m8b/20261225-005000-verify-ext4-mutations` |
+| `make test-ext4-rw` | pass, 1281 s; QEMU boot, shell/VFS/block/driver restarts, volume crashes, Linux `abi-probe ext4-rw`, clean/dirty image checks | `.dsh/runs/m8b/20261225-181700-verify-ext4-rw2` |
+| `make test-ext4-stress` | pass, 1131 s; 3000 random-damage rounds, power cuts, xattr crash cuts | `.dsh/runs/m8b/20261225-183500-verify-ext4-stress` |
+| `make test-ext4-concurrency` | pass, 3184 s wall; equivalence 14.461 s + 0.410 s, race `userspace/ext4` 3111.916 s and `userspace/cmd/ext4` 1.401 s | `.dsh/runs/m8b/20261225-185500-verify-ext4-concurrency` |
+| `make test-ext4-xattr-unit` | pass, 382 s; includes full `userspace/ext4` package | `.dsh/runs/m8b/20261225-004820-verify-xattr-unit` |
+| `make test-ext4-xattr-fixtures` | pass, 64 s | `.dsh/runs/m8b/20261225-010000-verify-xattr-fixtures` |
+| `make test-ext4-xattr-mutations` | pass, 134 s; five clean images and eleven crash cuts | `.dsh/runs/m8b/20261225-010000-verify-xattr-mutations` |
+| `make test-ext4-xattr-vm` | pass, 340 s; native/Linux xattrs, shared COW/free and pinned image check | `.dsh/runs/m8b/20261225-194800-verify-xattr-vm` |
+| `make test-ext4-xattr-roundtrip` | pass, 628 s; GoOS → Linux 6.12 → GoOS with pinned checks | `.dsh/runs/m8b/20261225-200200-verify-xattr-roundtrip` |
+| `make test-ext4-orphan-unit` | pass, 51 s | `.dsh/runs/m8b/20261225-005500-verify-orphan-unit` |
+| `make test-ext4-orphan-fixtures` | pass, 75 s | `.dsh/runs/m8b/20261225-010200-verify-orphan-fixtures` |
+| `make test-ext4-orphan-mutations` | pass, 99 s; two clean images and five crash cuts | `.dsh/runs/m8b/20261225-010300-verify-orphan-mutations` |
+| `make test-ext4-orphan-vm` | pass, 412 s; orphan_file mounts, live handles, RO check and pinned checker | `.dsh/runs/m8b/20261225-195500-verify-orphan-vm` |
+| `make test-ext4-orphan-roundtrip` | pass, 640 s; GoOS → Linux 6.12 → GoOS with pinned checks | `.dsh/runs/m8b/20261225-201500-verify-orphan-roundtrip` |
+| `make lint`, `make docs`, `make test-resource-policy`, `make test-concurrency-audit` | pass on `c3903fa8` in 57 s, 53 s, 40 s and 42 s; 298 resource bounds, 996 package variables | `.dsh/runs/m8b/20261225-203000-final-lint`; `.dsh/runs/m8b/20261225-203000-final-docs`; `.dsh/runs/m8b/20261225-203000-final-test-resource-policy`; `.dsh/runs/m8b/20261225-203000-final-test-concurrency-audit` |
+
+The five committed M8b images were generated once with
+`tools/ext4fixture/make-uninit-fixtures.sh` and pinned e2fsprogs 1.47.2:
+`uninit-32` (GDT_CSUM, 32-byte descriptors), `uninit-wide` (GDT_CSUM +
+`64bit`, 128-byte descriptors), `uninit-control` (`metadata_csum` + `64bit`,
+128-byte descriptors), `uninit-orphan` (`uninit_bg` + `orphan_file`) and
+`uninit-seed` (`metadata_csum_seed`). Their flags, free counts, geometry,
+actual generation commands, tool pins, journal features and gzip hashes
+are in `uninit-fixtures.tsv` and `uninit-fixtures.txt`. The lazy fixtures
+contain real `BLOCK_UNINIT` and `INODE_UNINIT` groups without
+`INODE_ZEROED`, plus a partial last group; `uninit-control` has the matching
+CRC32C lazy layout. `mke2fs -d` copies the container build clock into inode
+change times, so rebuilds can differ in those timestamp bytes; the
+committed hashes in `SHA256SUMS` pin the reference bytes. Two rebuilds
+during development produced different gzip hashes in those timestamps only.
+
+Requirement coverage maps to the gates as follows. B01 and B02 use the five
+fixtures, negotiation/mount tests and zero-write refusal assertions. B03
+uses independent CRC16 and CRC32C vectors for 32, 64, 128, 256, 512 and
+1024-byte descriptors, field-skip/zeroing and UUID/group/trailer coverage,
+32-to-1024 bound tests at parse time and checks after remount. B04 covers
+first block/inode allocation into real lazy groups independently and
+together, flags, counters, `itable_unused`, padding, stale inode slots,
+generation advance and subsequent allocations. B05 covers reserved
+inodes/blocks, primary/backup metadata, reserved GDT, cross-group flex
+metadata, non-flex geometry checks and free-count-preserving protected-bit
+errors. B06 covers bad CRC plus independently resealed invalid counts,
+flags, pointers, overlaps and padding, all with zero device writes. B07
+covers ENOSPC, injected failure and credit exhaustion during first-use
+staging, rollback with earlier pending operations retained, sync, remount
+and retry allocation. B08 covers deterministic first-use crash cuts around
+log/data/fences/commit/checkpoint/reclaim with torn writes, old or
+committed state, repeated replay and exported pinned-e2fsck recovery. B09
+covers the Linux 6.12 → GoOS → Linux → GoOS handoff and dirty raw cut on
+32-byte and 128-byte GDT_CSUM images. B10 covers the CRC32C control,
+combined GDT_CSUM+orphan_file host test, GDT_CSUM xattr write test and the
+existing xattr, orphan, metadata, directory, extent, stress, race and RW
+regressions.
+
+Failure and evidence notes: `test-ext4-uninit-vm` attempt 1 failed before
+any VM because the repository-local patched TinyGo root was placed on
+`PATH`; using `/opt/tinygo/bin` fixed `cryptocompat`. Its next attempt
+launched QEMU and failed during the known intermittent TCG clock
+calibration (`CLOCK_CALIBRATION_FAILED`, `INIT_EXIT 0x1`) before volume
+mount; that run is INVALID and its serial log is preserved in
+`.dsh/runs/m8b/20261225-002200-verify-uninit-vm2/serial-invalid-clock.log`.
+The third attempt passed. `test-ext4-uninit-roundtrip` attempt 1 failed
+before QEMU because its helper constant carried a truncated kernel hash;
+`c3903fa8` corrected the helper and the reference document. The first
+`test-ext4-rw` run after all other gates had started was interrupted by a
+user-requested pause at the block-restart held-descriptor stage; its serial
+log is preserved in
+`.dsh/runs/m8b/20261225-010500-verify-ext4-rw/serial-interrupted-pause.log`,
+its outcome is INVALID for acceptance, and the rerun passed. Across the
+whole M8b verification there were 18 QEMU launches: one INVALID clock boot,
+one paused `test-ext4-rw` attempt, and 16 launches inside passing gates.
+No product assertion failed after the focused development fixes; the
+focused fixes covered test/harness syntax, oracle checksum assumptions,
+the kernel hash constant, fixture provenance and checker allowances.
+
+Known M8b limits: the exported mutation gate checks one deterministic
+crash cut; the broader crash cases run in-memory with raw-image equality
+and repeated-replay assertions. The dirty-cut checker for the roundtrip
+preserves and flags `needs_recovery` without reading files through
+`debugfs`; the recovered image proves the tree. The GDT_CSUM profile has no
+checksum over journal records, bitmaps, inodes, directories, extents,
+xattrs or the primary superblock; CRC16 protects group descriptors only.
+Linux `journal_checksum` (compat CRC32 v1) and checksummed v2/v3 journals
+on GDT_CSUM-only volumes are refused for writable mounts; clean read-only
+mounts remain readable. Both checksum bits together and
+`metadata_csum_seed` without `metadata_csum` remain read-only. No small
+block RW, `sparse_super2`, `large_dir`, MMP, persistent-storage, DAC or IPC
+work is included.
+
 ## Performance
 
 `make test-pve-ext4` on the lab node (KVM, `cpu host`, 4 cores, 1 GiB).
