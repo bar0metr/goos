@@ -424,6 +424,14 @@ one paused `test-ext4-rw` attempt, and 16 launches inside passing gates.
 No product assertion failed after the focused development fixes; the
 focused fixes covered test/harness syntax, oracle checksum assumptions,
 the kernel hash constant, fixture provenance and checker allowances.
+Independent closure audits completed on `1f034466`: QA re-audit returned
+PASS after confirming B04, B05, B07 and F-01 through F-05; the fresh
+dept-review returned PASS on recheck, with all five findings closed and no
+residual blocker. The reviewer's remaining notes are limits, not defects:
+no dedicated CRC16 HTree split or depth greater than one extent writer
+test exists, those writers retain their `HasMetadataCsum` guards, and the
+B07 retry asserts that the retry group's lazy flags cleared rather than
+recording that it is the same group that the aborted call selected.
 
 Known M8b limits: the exported mutation gate checks two deterministic
 crash cuts (32-byte and wide 64-bit); the broader crash cases run in memory
@@ -442,6 +450,9 @@ earlier VM, stress, race, xattr and orphan gates on fixtures without
 path is unchanged by that branch, while the corrected host and mutation
 gates above were rerun. No small block RW, sparse_super2 writing,
 `large_dir`, MMP, persistent-storage, DAC or IPC work is included.
+CRC16 HTree split and depth greater than one extent writes have no
+dedicated profile-specific runtime test; the existing checksum guards
+cover those writes by source inspection.
 
 ## Performance
 
