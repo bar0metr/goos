@@ -377,9 +377,18 @@ func TestQAUninitAbortFirstUseRollsBackStaging(t *testing.T) {
 		t.Fatal(err)
 	}
 	retryGroup := uint32((dir.Number - 1) / fs.sb.InodesPerGroup)
+	if retryGroup != group {
+		t.Fatalf("retry allocated inode %d in group %d, want the original lazy group %d", dir.Number, retryGroup, group)
+	}
 	final := qaUninitLoad(t, device.data)
-	if final.Groups[retryGroup].Flags&(groupBlockUninit|groupInodeUninit) != 0 {
-		t.Fatalf("retry left group %d uninitialized: %s", retryGroup, final.Groups[retryGroup].summary())
+	finalGroup := final.Groups[group]
+	if finalGroup.Flags != 0 {
+		t.Fatalf("retry left group %d lazy flags %#x, want both cleared: %s", group, finalGroup.Flags, finalGroup.summary())
+	}
+	if finalGroup.FreeBlocks != desc.FreeBlocks-1 || finalGroup.FreeInodes != desc.FreeInodes-1 ||
+		finalGroup.UsedDirs != desc.UsedDirs+1 || finalGroup.ItableUnused != desc.ItableUnused-1 {
+		t.Fatalf("retry group %d is %s, want freeBlocks=%d freeInodes=%d usedDirs=%d itableUnused=%d after the first allocation",
+			group, finalGroup.summary(), desc.FreeBlocks-1, desc.FreeInodes-1, desc.UsedDirs+1, desc.ItableUnused-1)
 	}
 	if err := qaUninitDescriptorValid(t, device.data); err != nil {
 		t.Fatalf("descriptor checksums after retry: %v", err)
@@ -410,6 +419,9 @@ func TestQAUninitCreditExhaustionRollsBackFirstUse(t *testing.T) {
 		t.Fatalf("earlier pending create: %v", err)
 	}
 	before := qaUninitLoad(t, device.data)
+	group := uint32(qaUninitFindGroup(t, before.Groups, func(g qaUninitGroup) bool {
+		return g.Flags&(groupBlockUninit|groupInodeUninit) == groupBlockUninit|groupInodeUninit && g.FreeBlocks > 0 && g.FreeInodes > 0
+	}))
 	freeBlocks, freeInodes := fs.freeCounts()
 	err := fs.mutate(func() error {
 		if _, err := fs.reserve(creditsMkdir, 0); err != nil {
@@ -448,6 +460,12 @@ func TestQAUninitCreditExhaustionRollsBackFirstUse(t *testing.T) {
 	if err := fs.Unmount(); err != nil {
 		t.Fatal(err)
 	}
+	afterFail := qaUninitLoad(t, device.data)
+	for index, original := range before.Groups {
+		if afterFail.Groups[index].Flags != original.Flags {
+			t.Fatalf("durable group %d flags changed after the aborted credit first use: %#x -> %#x", index, original.Flags, afterFail.Groups[index].Flags)
+		}
+	}
 	fs, err = mountScratch(device, testClock())
 	if err != nil {
 		t.Fatalf("writable remount after credit abort: %v", err)
@@ -466,14 +484,37 @@ func TestQAUninitCreditExhaustionRollsBackFirstUse(t *testing.T) {
 		t.Fatal(err)
 	}
 	retryGroup := uint32((dir.Number - 1) / fs.sb.InodesPerGroup)
+	if retryGroup != group {
+		t.Fatalf("credit retry allocated inode %d in group %d, want the original lazy group %d", dir.Number, retryGroup, group)
+	}
 	final := qaUninitLoad(t, device.data)
-	if final.Groups[retryGroup].Flags&(groupBlockUninit|groupInodeUninit) != 0 {
-		t.Fatalf("credit retry left group %d uninitialized: %s", retryGroup, final.Groups[retryGroup].summary())
+	finalGroup := final.Groups[group]
+	if finalGroup.Flags != 0 {
+		t.Fatalf("credit retry left group %d lazy flags %#x, want both cleared: %s", group, finalGroup.Flags, finalGroup.summary())
+	}
+	original := before.Groups[group]
+	if finalGroup.FreeBlocks != original.FreeBlocks-1 || finalGroup.FreeInodes != original.FreeInodes-1 ||
+		finalGroup.UsedDirs != original.UsedDirs+1 || finalGroup.ItableUnused != original.ItableUnused-1 {
+		t.Fatalf("credit retry group %d is %s, want freeBlocks=%d freeInodes=%d usedDirs=%d itableUnused=%d after the first allocation",
+			group, finalGroup.summary(), original.FreeBlocks-1, original.FreeInodes-1, original.UsedDirs+1, original.ItableUnused-1)
 	}
 	if err := qaUninitDescriptorValid(t, device.data); err != nil {
 		t.Fatalf("descriptor checksums after credit retry: %v", err)
 	}
 	checkVolume(t, device)
+	ro, err := Mount(&scratchDevice{data: qaUninitCopy(device.data)}, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := ro.Lookup(root(t, ro), []byte("qa-credit-before")); err != nil {
+		t.Fatalf("earlier pending file lost after credit retry: %v", err)
+	}
+	if _, _, err := ro.Lookup(root(t, ro), []byte("qa-credit-retry")); err != nil {
+		t.Fatalf("credit retry directory missing: %v", err)
+	}
+	if err := ro.Unmount(); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func TestQAUninitLastPartialGroupAllocationAndReuse(t *testing.T) {

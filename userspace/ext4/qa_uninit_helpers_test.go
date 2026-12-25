@@ -30,14 +30,47 @@ type qaUninitImage struct {
 	GDTOffset int
 }
 
-func qaUninitLoad(t testing.TB, data []byte) *qaUninitImage {
-	t.Helper()
+// qaUninitDecodeGroup decodes one raw group descriptor, independent of the
+// production group() reader. desc is the descriptor length in bytes.
+func qaUninitDecodeGroup(raw []byte) qaUninitGroup {
+	desc := len(raw)
+	group := qaUninitGroup{
+		BlockBitmap:     uint64(le32(raw, 0)),
+		InodeBitmap:     uint64(le32(raw, 4)),
+		InodeTable:      uint64(le32(raw, 8)),
+		FreeBlocks:      uint32(le16(raw, 0xC)),
+		FreeInodes:      uint32(le16(raw, 0xE)),
+		UsedDirs:        uint32(le16(raw, 0x10)),
+		Flags:           le16(raw, 0x12),
+		BlockBitmapCsum: uint32(le16(raw, 0x18)),
+		InodeBitmapCsum: uint32(le16(raw, 0x1A)),
+		ItableUnused:    uint32(le16(raw, 0x1C)),
+		Checksum:        le16(raw, 0x1E),
+	}
+	if desc >= 64 {
+		group.BlockBitmap |= uint64(le32(raw, 0x20)) << 32
+		group.InodeBitmap |= uint64(le32(raw, 0x24)) << 32
+		group.InodeTable |= uint64(le32(raw, 0x28)) << 32
+		group.FreeBlocks |= uint32(le16(raw, 0x2C)) << 16
+		group.FreeInodes |= uint32(le16(raw, 0x2E)) << 16
+		group.UsedDirs |= uint32(le16(raw, 0x30)) << 16
+		group.ItableUnused |= uint32(le16(raw, 0x32)) << 16
+		group.BlockBitmapCsum |= uint32(le16(raw, 0x38)) << 16
+		group.InodeBitmapCsum |= uint32(le16(raw, 0x3A)) << 16
+	}
+	return group
+}
+
+// qaUninitSnapshot is the error-returning form of qaUninitLoad: raw image
+// structure helpers return errors so a negative control can assert that a
+// strict outcome check rejects a lost update instead of aborting the test.
+func qaUninitSnapshot(data []byte) (*qaUninitImage, error) {
 	if len(data) < superblockOffset+superblockSize {
-		t.Fatal("image shorter than superblock")
+		return nil, fmt.Errorf("image shorter than superblock")
 	}
 	sb, err := ParseSuperblock(data[superblockOffset:superblockOffset+superblockSize], uint64(len(data)))
 	if err != nil {
-		t.Fatalf("parse superblock: %v", err)
+		return nil, fmt.Errorf("parse superblock: %w", err)
 	}
 	blocks := sb.BlockSize()
 	desc := int(sb.DescriptorSize)
@@ -46,35 +79,22 @@ func qaUninitLoad(t testing.TB, data []byte) *qaUninitImage {
 	image := &qaUninitImage{SB: sb, GDTOffset: gdt}
 	for g := 0; g < count; g++ {
 		start := gdt + g*desc
-		if start < 0 || start+desc > len(data) {
-			t.Fatalf("group %d descriptor outside image", g)
+		if start < 0 || start+desc > len(data) || desc < 32 {
+			return nil, fmt.Errorf("group %d descriptor outside image", g)
 		}
-		raw := data[start : start+desc]
-		group := qaUninitGroup{
-			BlockBitmap:     uint64(le32(raw, 0)),
-			InodeBitmap:     uint64(le32(raw, 4)),
-			InodeTable:      uint64(le32(raw, 8)),
-			FreeBlocks:      uint32(le16(raw, 0xC)),
-			FreeInodes:      uint32(le16(raw, 0xE)),
-			UsedDirs:        uint32(le16(raw, 0x10)),
-			Flags:           le16(raw, 0x12),
-			BlockBitmapCsum: uint32(le16(raw, 0x18)),
-			InodeBitmapCsum: uint32(le16(raw, 0x1A)),
-			ItableUnused:    uint32(le16(raw, 0x1C)),
-			Checksum:        le16(raw, 0x1E),
-		}
-		if desc >= 64 {
-			group.BlockBitmap |= uint64(le32(raw, 0x20)) << 32
-			group.InodeBitmap |= uint64(le32(raw, 0x24)) << 32
-			group.InodeTable |= uint64(le32(raw, 0x28)) << 32
-			group.FreeBlocks |= uint32(le16(raw, 0x2C)) << 16
-			group.FreeInodes |= uint32(le16(raw, 0x2E)) << 16
-			group.UsedDirs |= uint32(le16(raw, 0x30)) << 16
-			group.ItableUnused |= uint32(le16(raw, 0x32)) << 16
-			group.BlockBitmapCsum |= uint32(le16(raw, 0x38)) << 16
-			group.InodeBitmapCsum |= uint32(le16(raw, 0x3A)) << 16
-		}
-		image.Groups = append(image.Groups, group)
+		image.Groups = append(image.Groups, qaUninitDecodeGroup(data[start:start+desc]))
+	}
+	if len(image.Groups) == 0 {
+		return nil, fmt.Errorf("image has no group descriptors")
+	}
+	return image, nil
+}
+
+func qaUninitLoad(t testing.TB, data []byte) *qaUninitImage {
+	t.Helper()
+	image, err := qaUninitSnapshot(data)
+	if err != nil {
+		t.Fatal(err)
 	}
 	return image
 }
