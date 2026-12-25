@@ -151,46 +151,54 @@ func TestQAUninitExportImages(t *testing.T) {
 			t.Fatal(err)
 		}
 	})
-	t.Run("crash", func(t *testing.T) {
-		device := newCrashDevice(fixture(t, "uninit-32").data)
-		fs := ok(mountScratch(device, testClock()))
-		if err := fs.Sync(); err != nil {
-			t.Fatal(err)
-		}
-		dir, err := fs.Mkdir(root(t, fs), []byte("qa-crash-export"), 0o755, 0, 0)
-		if err != nil {
-			t.Fatal(err)
-		}
-		file, err := fs.Create(dir, []byte("payload"), ModeRegular|0o644, 0, 0)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if _, err := fs.WriteFile(file, 0, []byte("crash export payload\n")); err != nil {
-			t.Fatal(err)
-		}
-		beforeSync := len(device.events)
-		if err := fs.Sync(); err != nil {
-			t.Fatal(err)
-		}
-		end := len(device.events)
-		point := beforeSync + (end-beforeSync)/2
-		if point >= end {
-			point = end - 1
-		}
-		raw := device.imageAt(point, rand.New(rand.NewSource(9)))
-		recovered, recFS := recoverAt(t, qaUninitCopy(raw))
-		manifest := volumeManifest(t, recFS)
-		if err := recFS.Unmount(); err != nil {
-			t.Fatal(err)
-		}
-		if err := verifyVolume(recovered); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(filepath.Join(out, "crash-uninit.img"), raw, 0o644); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(filepath.Join(out, "crash-uninit.manifest.tsv"), []byte(manifest), 0o644); err != nil {
-			t.Fatal(err)
-		}
-	})
+	for _, tc := range []struct {
+		fixture string
+		name    string
+	}{
+		{"uninit-32", "crash-uninit"},
+		{"uninit-wide", "crash-uninit-wide"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			device := newCrashDevice(fixture(t, tc.fixture).data)
+			fs := ok(mountScratch(device, testClock()))
+			if err := fs.Sync(); err != nil {
+				t.Fatal(err)
+			}
+			dir, err := fs.Mkdir(root(t, fs), []byte("qa-crash-export"), 0o755, 0, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			file, err := fs.Create(dir, []byte("payload"), ModeRegular|0o644, 0, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := fs.WriteFile(file, 0, []byte("crash export payload\n")); err != nil {
+				t.Fatal(err)
+			}
+			beforeSync := len(device.events)
+			if err := fs.Sync(); err != nil {
+				t.Fatal(err)
+			}
+			end := len(device.events)
+			point := beforeSync + (end-beforeSync)/2
+			if point >= end {
+				point = end - 1
+			}
+			raw := device.imageAt(point, rand.New(rand.NewSource(9)))
+			recovered, recFS := recoverAt(t, qaUninitCopy(raw))
+			manifest := volumeManifest(t, recFS)
+			if err := recFS.Unmount(); err != nil {
+				t.Fatal(err)
+			}
+			if err := verifyVolume(recovered); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(out, tc.name+".img"), raw, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(out, tc.name+".manifest.tsv"), []byte(manifest), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
 }

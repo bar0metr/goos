@@ -147,8 +147,8 @@ func TestQAUninitFeatureDecisionMounts(t *testing.T) {
 		if ps.Support != ReadOnly {
 			t.Fatalf("neither negotiation = %+v", ps)
 		}
-		qaUninitExpectMount(t, data, false, KindCorrupt, "")
-		qaUninitExpectMount(t, data, true, KindReadOnly, "")
+		qaUninitExpectMount(t, data, false, KindCorrupt, "itable_unused without group checksums")
+		qaUninitExpectMount(t, data, true, KindReadOnly, "read-write requires metadata_csum or uninit_bg")
 	})
 }
 
@@ -186,11 +186,95 @@ func TestQAUninitStoredSeedProfileWritable(t *testing.T) {
 	checkVolume(t, device)
 }
 
+func TestQAUninitSparseSuper2ReadOnlyControls(t *testing.T) {
+	for _, name := range []string{"sparse-super2", "sparse-super2-gdt"} {
+		t.Run(name, func(t *testing.T) {
+			data := fixture(t, name).data
+			image := qaUninitLoad(t, data)
+			if image.SB.Features.Compat&compatSparseSuper2 == 0 {
+				t.Fatal("fixture lacks sparse_super2")
+			}
+			if image.SB.BackupGroups != [2]uint32{1, 7} {
+				t.Fatalf("backup groups = %v, want [1 7]", image.SB.BackupGroups)
+			}
+			// Groups 3..6 are BLOCK_UNINIT and hold no backup, while the
+			// classic sparse_super rule would reserve metadata in 3 and 5.
+			for _, group := range []int{3, 4, 5, 6} {
+				if image.Groups[group].Flags&groupBlockUninit == 0 {
+					t.Fatalf("group %d is not a BLOCK_UNINIT placement probe", group)
+				}
+			}
+			device := &scratchDevice{data: qaUninitCopy(data)}
+			fs, err := Mount(device, Options{})
+			if err != nil {
+				t.Fatalf("read-only sparse_super2 mount: %v", err)
+			}
+			if fs.Status().Negotiation.Support != ReadOnly {
+				t.Fatalf("sparse_super2 negotiated %v", fs.Status().Negotiation.Support)
+			}
+			if err := fs.Unmount(); err != nil {
+				t.Fatal(err)
+			}
+			if device.writes != 0 {
+				t.Fatalf("read-only sparse_super2 mount wrote %d times", device.writes)
+			}
+			checkVolume(t, fixture(t, name))
+			qaUninitExpectMount(t, data, true, KindReadOnly, "sparse_super2")
+		})
+	}
+}
+
+func TestQAUninitNonFlexWritableControl(t *testing.T) {
+	fs, device := scratch(t, "uninit-nonflex")
+	before := qaUninitLoad(t, device.data)
+	if before.SB.Features.Incompat&incompatFlexBG != 0 {
+		t.Fatal("non-flex control fixture unexpectedly has flex_bg")
+	}
+	dir, err := fs.Mkdir(root(t, fs), []byte("qa-nonflex-dir"), 0o755, 0, 0)
+	if err != nil {
+		t.Fatalf("mkdir on non-flex GDT_CSUM volume: %v", err)
+	}
+	file, err := fs.Create(dir, []byte("payload"), ModeRegular|0o644, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fs.WriteFile(file, 0, []byte("non-flex GDT_CSUM payload\n")); err != nil {
+		t.Fatal(err)
+	}
+	if err := fs.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	if err := fs.Unmount(); err != nil {
+		t.Fatal(err)
+	}
+	after := qaUninitLoad(t, device.data)
+	cleared := false
+	for group := range before.Groups {
+		if before.Groups[group].Flags&(groupInodeUninit|groupBlockUninit) != 0 &&
+			after.Groups[group].Flags&(groupInodeUninit|groupBlockUninit) == 0 {
+			cleared = true
+		}
+	}
+	if !cleared {
+		t.Fatal("non-flex writable control did not perform first use in a lazy group")
+	}
+	if err := qaUninitDescriptorValid(t, device.data); err != nil {
+		t.Fatalf("non-flex descriptor checksums: %v", err)
+	}
+	checkVolume(t, device)
+	// A non-flex descriptor cannot place metadata in another group.
+	corrupt := qaUninitCopy(device.data)
+	image := qaUninitLoad(t, corrupt)
+	raw := image.descriptor(t, corrupt, 1)
+	putLE32(raw[0:], uint32(image.Groups[0].BlockBitmap))
+	qaUninitResealDescriptor(t, corrupt, 1)
+	qaUninitExpectMount(t, corrupt, true, KindCorrupt, "outside its group without flex_bg")
+}
+
 func qaUninitExpectGroupCorrupt(t *testing.T, data []byte, what string) {
 	t.Helper()
-	qaUninitExpectMount(t, data, false, KindCorrupt, "")
-	qaUninitExpectMount(t, data, true, KindCorrupt, "")
-	_ = what
+	qaUninitExpectMount(t, data, false, KindCorrupt, what)
+	qaUninitExpectMount(t, data, true, KindCorrupt, what)
 }
 
 func TestQAUninitGroupFlagRules(t *testing.T) {
@@ -211,21 +295,22 @@ func TestQAUninitGroupFlagRules(t *testing.T) {
 		}
 	}
 	for _, tc := range []struct {
-		name string
-		data []byte
+		name   string
+		data   []byte
+		reason string
 	}{
 		{"group0-inode-uninit", edit(t, func(image *qaUninitImage, data []byte, _ int) {
 			raw := image.descriptor(t, data, 0)
 			putLE16(raw[0x12:], le16(raw, 0x12)|groupInodeUninit)
 			qaUninitResealDescriptor(t, data, 0)
-		})},
-		{"group0-block-uninit", edit(t, setFlags(0, 0x4|groupBlockUninit))},
+		}), "first block group marked uninitialized"},
+		{"group0-block-uninit", edit(t, setFlags(0, 0x4|groupBlockUninit)), "first block group marked uninitialized"},
 		{"last-group-block-uninit", edit(t, setFlags(len(qaUninitLoad(t, base).Groups)-1,
-			le16(qaUninitLoad(t, base).descriptor(t, base, len(qaUninitLoad(t, base).Groups)-1), 0x12)|groupBlockUninit))},
-		{"unknown-group-flag", edit(t, setFlags(2, 0x5|0x8))},
+			le16(qaUninitLoad(t, base).descriptor(t, base, len(qaUninitLoad(t, base).Groups)-1), 0x12)|groupBlockUninit)), "last block group marked block uninitialized"},
+		{"unknown-group-flag", edit(t, setFlags(2, 0x5|0x8)), "unknown block group flags"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			qaUninitExpectGroupCorrupt(t, tc.data, tc.name)
+			qaUninitExpectGroupCorrupt(t, tc.data, tc.reason)
 		})
 	}
 	t.Run("block-uninit-free-count-mismatch", func(t *testing.T) {
@@ -234,7 +319,7 @@ func TestQAUninitGroupFlagRules(t *testing.T) {
 		raw := image.descriptor(t, data, 2)
 		putLE16(raw[0x12:], le16(raw, 0x12)|groupBlockUninit)
 		qaUninitResealDescriptor(t, data, 2)
-		qaUninitExpectGroupCorrupt(t, data, "block uninit mismatch")
+		qaUninitExpectGroupCorrupt(t, data, "uninitialized group free count disagrees with its metadata")
 	})
 	t.Run("inode-uninit-free-inodes-mismatch", func(t *testing.T) {
 		data := qaUninitCopy(base)
@@ -242,7 +327,7 @@ func TestQAUninitGroupFlagRules(t *testing.T) {
 		raw := image.descriptor(t, data, 2)
 		putLE16(raw[0xE:], uint16(image.SB.InodesPerGroup-1))
 		qaUninitResealDescriptor(t, data, 2)
-		qaUninitExpectGroupCorrupt(t, data, "inode uninit count")
+		qaUninitExpectGroupCorrupt(t, data, "uninitialized inode group with inodes in use")
 	})
 	t.Run("inode-uninit-used-dirs-nonzero", func(t *testing.T) {
 		data := qaUninitCopy(base)
@@ -250,7 +335,7 @@ func TestQAUninitGroupFlagRules(t *testing.T) {
 		raw := image.descriptor(t, data, 2)
 		putLE16(raw[0x10:], 1)
 		qaUninitResealDescriptor(t, data, 2)
-		qaUninitExpectGroupCorrupt(t, data, "inode uninit used dirs")
+		qaUninitExpectGroupCorrupt(t, data, "uninitialized inode group with inodes in use")
 	})
 }
 
@@ -262,7 +347,7 @@ func TestQAUninitBitmapCountsAndPadding(t *testing.T) {
 		raw := image.descriptor(t, data, 1)
 		putLE16(raw[0xC:], le16(raw, 0xC)+1)
 		qaUninitResealDescriptor(t, data, 1)
-		qaUninitExpectMount(t, data, true, KindCorrupt, "")
+		qaUninitExpectMount(t, data, true, KindCorrupt, "group free block count disagrees with its bitmap")
 	})
 	t.Run("block-bitmap-padding-bit-clear", func(t *testing.T) {
 		data := qaUninitCopy(base)
@@ -278,17 +363,25 @@ func TestQAUninitBitmapCountsAndPadding(t *testing.T) {
 	t.Run("inode-in-unused-tail", func(t *testing.T) {
 		data := qaUninitCopy(base)
 		image := qaUninitLoad(t, data)
-		raw := image.descriptor(t, data, 1)
 		group := image.Groups[1]
 		if group.ItableUnused == 0 {
 			t.Skip("fixture group 1 has no unused inode tail")
 		}
 		bitmap := qaUninitBitmapBits(t, data, image, group.InodeBitmap)
 		index := uint64(image.SB.InodesPerGroup - group.ItableUnused)
+		// Keep the free count and high-water mark unchanged: mark one tail
+		// inode used and free one earlier allocated inode. Only the tail and
+		// bitmap consistency checks can catch this contradiction.
+		replacement := uint64(0)
+		for replacement < index && !testBit(bitmap, replacement) {
+			replacement++
+		}
+		if replacement >= index {
+			t.Fatal("no allocated inode before the unused tail to balance")
+		}
+		clearBitAt(bitmap, replacement)
 		setBitAt(bitmap, index)
-		putLE16(raw[0xE:], uint16(group.FreeInodes-1))
-		qaUninitResealDescriptor(t, data, 1)
-		qaUninitExpectMount(t, data, true, KindCorrupt, "")
+		qaUninitExpectMount(t, data, true, KindCorrupt, "inode in use inside the unused table tail")
 	})
 }
 
@@ -315,7 +408,7 @@ func TestQAUninitGroupMetadataPlacement(t *testing.T) {
 			putLE32(raw[0:], 2)
 			qaUninitResealDescriptor(t, data, 0)
 		})
-		qaUninitExpectMount(t, data, true, KindCorrupt, "")
+		qaUninitExpectMount(t, data, true, KindCorrupt, "group metadata overlaps a superblock, descriptor table or reserved GDT area")
 	})
 	t.Run("inode-table-outside-volume", func(t *testing.T) {
 		data := edit(t, func(image *qaUninitImage, data []byte) {
@@ -323,7 +416,7 @@ func TestQAUninitGroupMetadataPlacement(t *testing.T) {
 			putLE32(raw[0x8:], uint32(image.SB.BlocksCount))
 			qaUninitResealDescriptor(t, data, 1)
 		})
-		qaUninitExpectMount(t, data, true, KindCorrupt, "")
+		qaUninitExpectMount(t, data, true, KindCorrupt, "group metadata outside the volume")
 	})
 }
 
@@ -347,7 +440,7 @@ func TestQAUninitProtectedMetadataBitmap(t *testing.T) {
 		}
 		clearBitAt(bitmap, 0)
 		setBitAt(bitmap, replacement)
-		qaUninitExpectMount(t, data, true, KindCorrupt, "")
+		qaUninitExpectMount(t, data, true, KindCorrupt, "protected metadata block marked free")
 	})
 	t.Run("reserved-inode-marked-free", func(t *testing.T) {
 		data := qaUninitCopy(fixture(t, "uninit-32").data)
@@ -366,7 +459,7 @@ func TestQAUninitProtectedMetadataBitmap(t *testing.T) {
 		}
 		clearBitAt(bitmap, 0)
 		setBitAt(bitmap, replacement)
-		qaUninitExpectMount(t, data, true, KindCorrupt, "")
+		qaUninitExpectMount(t, data, true, KindCorrupt, "reserved inode marked free")
 	})
 	t.Run("reserved-gdt-block-marked-free", func(t *testing.T) {
 		data := qaUninitCopy(fixture(t, "legacy").data)
@@ -386,7 +479,7 @@ func TestQAUninitProtectedMetadataBitmap(t *testing.T) {
 		}
 		clearBitAt(bitmap, reservedGDTBlock)
 		setBitAt(bitmap, replacement)
-		qaUninitExpectMount(t, data, true, KindCorrupt, "")
+		qaUninitExpectMount(t, data, true, KindCorrupt, "protected metadata block marked free")
 	})
 }
 
@@ -429,7 +522,7 @@ groups:
 	if !found {
 		t.Fatal("uninit-32 fixture has no other-group inode table inside a target group (flex layout not exercised)")
 	}
-	qaUninitExpectMount(t, data, true, KindCorrupt, "")
+	qaUninitExpectMount(t, data, true, KindCorrupt, "protected metadata block marked free")
 }
 
 func qaUninitJournalImage(t *testing.T, mutate func(raw []byte)) []byte {
@@ -463,7 +556,7 @@ func TestQAUninitGDTJournalChecksumModesRefused(t *testing.T) {
 				raw[0x50] = jbd2ChecksumCRC32C
 				qaUninitJournalChecksum(raw)
 			})
-			qaUninitExpectMount(t, data, true, KindUnsupported, "")
+			qaUninitExpectMount(t, data, true, KindUnsupported, "journal checksum requires metadata_csum")
 			// Clean RO baseline remains readable.
 			ro := &scratchDevice{data: qaUninitCopy(data)}
 			fs, err := Mount(ro, Options{})
@@ -503,7 +596,11 @@ func TestQAUninitGDTUnsupportedJournalFeatures(t *testing.T) {
 					putBE32(raw[0x28:], be32(raw, 0x28)|tc.incompat)
 				}
 			})
-			qaUninitExpectMount(t, data, true, KindUnsupported, "")
+			reason := "journal has async commits, fast commits or unknown features"
+			if tc.compat != 0 {
+				reason = "journal uses CRC32 commit checksums"
+			}
+			qaUninitExpectMount(t, data, true, KindUnsupported, reason)
 			// Clean RO does not replay; it only reads/validates the header.
 			ro := &scratchDevice{data: qaUninitCopy(data)}
 			fs, err := Mount(ro, Options{})
@@ -551,8 +648,8 @@ func TestQAUninitJournalVersionAndBothChecksums(t *testing.T) {
 			raw[0x50] = jbd2ChecksumCRC32C
 			qaUninitJournalChecksum(raw)
 		})
-		qaUninitExpectMount(t, data, false, KindCorrupt, "")
-		qaUninitExpectMount(t, data, true, KindCorrupt, "")
+		qaUninitExpectMount(t, data, false, KindCorrupt, "journal claims checksum v2 and v3")
+		qaUninitExpectMount(t, data, true, KindCorrupt, "journal claims checksum v2 and v3")
 	})
 }
 

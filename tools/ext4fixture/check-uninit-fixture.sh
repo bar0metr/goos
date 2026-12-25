@@ -9,7 +9,9 @@ dest=$here/../../userspace/ext4/testdata
 command -v docker >/dev/null || { echo "check-uninit-fixture: docker not found; this gate cannot be skipped" >&2; exit 1; }
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
-for name in uninit-32 uninit-wide uninit-control uninit-orphan uninit-seed; do
+CONTROL_NAMES="sparse-super2 sparse-super2-gdt uninit-nonflex"
+PRIMARY_NAMES="uninit-32 uninit-wide uninit-control uninit-orphan uninit-seed"
+for name in $PRIMARY_NAMES $CONTROL_NAMES; do
 	[ -f "$dest/$name.img.gz" ] || { echo "missing $name fixture" >&2; exit 1; }
 	gzip -dc "$dest/$name.img.gz" >"$work/$name.img"
 done
@@ -17,15 +19,21 @@ done
 	echo "check-uninit-fixture: fixture SHA256SUMS mismatch" >&2
 	exit 1
 }
-for name in uninit-32 uninit-wide uninit-control uninit-orphan uninit-seed; do
+for name in $PRIMARY_NAMES $CONTROL_NAMES; do
 	sum=$(awk -v f="$name.img.gz" '$2 == f { print $1 }' "$dest/SHA256SUMS")
 	[ -n "$sum" ] || { echo "check-uninit-fixture: $name.img.gz absent from SHA256SUMS" >&2; exit 1; }
-	grep -F "$name.img.gz sha256: $sum" "$dest/uninit-fixtures.txt" >/dev/null || {
+	provenance=uninit-fixtures.txt
+	case " $CONTROL_NAMES " in
+		*" $name "*) provenance=uninit-control-fixtures.txt ;;
+	esac
+	grep -F "$name.img.gz sha256: $sum" "$dest/$provenance" >/dev/null || {
 		echo "check-uninit-fixture: provenance lacks $name.img.gz sha256 $sum" >&2
 		exit 1
 	}
 done
-cp "$dest/uninit-fixtures.tsv" "$dest/uninit-fixtures.txt" "$dest/SHA256SUMS" "$work"/
+cp "$dest/uninit-fixtures.tsv" "$dest/uninit-fixtures.txt" \
+	"$dest/uninit-control-fixtures.tsv" "$dest/uninit-control-fixtures.txt" \
+	"$dest/SHA256SUMS" "$work"/
 # shellcheck disable=SC2086
 tar -C "$work" -cf - . | docker run --rm -i ${DOCKER_FLAGS:-} --platform linux/amd64 "$IMAGE" sh -c '
 set -eu
@@ -71,15 +79,42 @@ require_profile uninit-wide.img 0x10 0 128
 require_profile uninit-control.img 0x400 0 128
 require_profile uninit-orphan.img 0x10 0 64
 require_profile uninit-seed.img 0x400 0x2000 64
+require_profile sparse-super2.img 0x400 0 64
+require_profile sparse-super2-gdt.img 0x10 0 32
+require_profile uninit-nonflex.img 0x10 0 32
+
+for img in sparse-super2.img sparse-super2-gdt.img; do
+	compat=$(u32 "$img" $((1024 + 0x5C)))
+	ro=$(u32 "$img" $((1024 + 0x64)))
+	has "$compat" 0x200 || { echo "$img: sparse_super2 missing" >&2; exit 1; }
+	! has "$ro" 0x1 || { echo "$img: sparse_super classic unexpectedly set" >&2; exit 1; }
+	[ "$(u32 "$img" $((1024 + 0x24C)))" = 1 ] || { echo "$img: backup_bgs[0] not 1" >&2; exit 1; }
+	[ "$(u32 "$img" $((1024 + 0x250)))" = 7 ] || { echo "$img: backup_bgs[1] not 7" >&2; exit 1; }
+done
+! has "$(u32 uninit-nonflex.img $((1024 + 0x60)))" 0x200 || {
+	echo "uninit-nonflex.img: flex_bg unexpectedly set" >&2
+	exit 1
+}
 
 for img in uninit-32.img uninit-wide.img uninit-control.img; do
 	clean "$img"
 	awk -v n="${img%.img}" "\$1 == n && \$2 == 0 { found=1 } END { exit !found }" uninit-fixtures.tsv || { echo "$img: no group facts" >&2; exit 1; }
-	# Raw group facts: at least one BLOCK_UNINIT group, at least one INODE_UNINIT group, and group 7 is partial.
-	awk -v n="${img%.img}" "\$1 == n { g=\$2; f=\$3+0; if (f % 8 >= 2) b=1; if (f % 2 >= 1) i=1; if (g==7) last=f } END { exit !(b && i && last >= 0) }" uninit-fixtures.tsv || { echo "$img: lacks real BLOCK_UNINIT/INODE_UNINIT groups" >&2; exit 1; }
+	# Raw group facts: at least one BLOCK_UNINIT and one INODE_UNINIT group.
+	awk -v n="${img%.img}" "\$1 == n { f=\$3+0; if (f % 8 >= 2) b=1; if (f % 2 >= 1) i=1 } END { exit !(b && i) }" uninit-fixtures.tsv || { echo "$img: lacks real BLOCK_UNINIT/INODE_UNINIT groups" >&2; exit 1; }
+	first=$(u32 "$img" $((1024 + 0x14)))
+	blocks=$(u32 "$img" $((1024 + 0x04)))
+	pergroup=$(u32 "$img" $((1024 + 0x20)))
+	rem=$(( (blocks - first) % pergroup ))
+	[ "$rem" -gt 0 ] && [ "$rem" -lt "$pergroup" ] || {
+		echo "$img: last group is not partial (remainder $rem)" >&2
+		exit 1
+	}
 done
 clean uninit-orphan.img
 clean uninit-seed.img
+clean sparse-super2.img
+clean sparse-super2-gdt.img
+clean uninit-nonflex.img
 [ "$(u32 uninit-seed.img $((1024 + 0x270)))" != "0" ] || { echo "uninit-seed has no stored seed" >&2; exit 1; }
-echo "uninit fixtures: pinned e2fsprogs, profiles/flags/geometry and e2fsck -fn clean"
+echo "uninit fixtures: pinned e2fsprogs, profiles/flags/partial geometry and e2fsck -fn clean"
 '

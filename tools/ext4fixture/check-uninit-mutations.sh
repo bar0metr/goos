@@ -11,7 +11,7 @@ command -v docker >/dev/null || { echo "check-uninit-mutations: docker not found
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 (cd "$repo" && GOOS_EXT4_UNINIT_EXPORT="$work" go test -count=1 -run '^TestQAUninitExportImages$' ./userspace/ext4)
-for name in clean-uninit crash-uninit; do
+for name in clean-uninit crash-uninit crash-uninit-wide; do
 	[ -s "$work/$name.img" ] && [ -s "$work/$name.manifest.tsv" ] || {
 		echo "check-uninit-mutations: export missing $name" >&2
 		exit 1
@@ -19,6 +19,7 @@ for name in clean-uninit crash-uninit; do
 done
 # shellcheck disable=SC2086
 tar -C "$work" -cf - clean-uninit.img clean-uninit.manifest.tsv crash-uninit.img crash-uninit.manifest.tsv \
+	crash-uninit-wide.img crash-uninit-wide.manifest.tsv \
 	| docker run --rm -i ${DOCKER_FLAGS:-} --platform linux/amd64 "$IMAGE" sh -c '
 set -eu
 for try in 1 2 3; do
@@ -52,22 +53,24 @@ clean clean-uninit.img
 same clean-uninit.img clean-uninit.manifest.tsv
 echo "clean-uninit: e2fsck -fn clean, debugfs tree matches GoOS manifest"
 
-raw_before=$(sha256sum crash-uninit.img | awk "{print \$1}")
-cp crash-uninit.img recovered.img
-rc=0
-e2fsck -fy recovered.img >recovered.replay 2>&1 || rc=$?
-if [ "$rc" -gt 1 ] ||
-	grep -qv -e "^e2fsck " -e "^Pass [1-5]:" -e ": [0-9]*/[0-9]* files" -e ": recovering journal" \
-		-e "^Superblock needs_recovery flag is clear, but journal has data\.$" \
-		-e "^Run journal anyway? yes$" \
-		-e "^$" -e ": \*\*\*\*\* FILE SYSTEM WAS MODIFIED \*\*\*\*\*$" \
-		-e "^Clearing orphaned inode [0-9]* (uid=0, gid=0, mode=0[0-7]*, size=[0-9]*)$" \
-		-e "^Truncating orphaned inode [0-9]* (uid=0, gid=0, mode=0[0-7]*, size=[0-9]*)$" recovered.replay; then
-	echo "e2fsck -fy did more than recovery on crash-uninit.img:" >&2; cat recovered.replay >&2; exit 1
-fi
-clean recovered.img
-same recovered.img crash-uninit.manifest.tsv
-raw_after=$(sha256sum crash-uninit.img | awk "{print \$1}")
-[ "$raw_before" = "$raw_after" ] || { echo "raw crash image was modified" >&2; exit 1; }
-echo "crash-uninit: raw preserved and hashed; e2fsck -fy replayed copy; e2fsck -fn clean; debugfs tree matches GoOS recovery"
+for name in crash-uninit crash-uninit-wide; do
+	raw_before=$(sha256sum "$name.img" | awk "{print \$1}")
+	cp "$name.img" recovered.img
+	rc=0
+	e2fsck -fy recovered.img >recovered.replay 2>&1 || rc=$?
+	if [ "$rc" -gt 1 ] ||
+		grep -qv -e "^e2fsck " -e "^Pass [1-5]:" -e ": [0-9]*/[0-9]* files" -e ": recovering journal" \
+			-e "^Superblock needs_recovery flag is clear, but journal has data\.$" \
+			-e "^Run journal anyway? yes$" \
+			-e "^$" -e ": \*\*\*\*\* FILE SYSTEM WAS MODIFIED \*\*\*\*\*$" \
+			-e "^Clearing orphaned inode [0-9]* (uid=0, gid=0, mode=0[0-7]*, size=[0-9]*)$" \
+			-e "^Truncating orphaned inode [0-9]* (uid=0, gid=0, mode=0[0-7]*, size=[0-9]*)$" recovered.replay; then
+		echo "e2fsck -fy did more than recovery on $name.img:" >&2; cat recovered.replay >&2; exit 1
+	fi
+	clean recovered.img
+	same recovered.img "$name.manifest.tsv"
+	raw_after=$(sha256sum "$name.img" | awk "{print \$1}")
+	[ "$raw_before" = "$raw_after" ] || { echo "raw $name image was modified" >&2; exit 1; }
+	echo "$name: raw preserved and hashed; e2fsck -fy replayed copy; e2fsck -fn clean; debugfs tree matches GoOS recovery"
+done
 '

@@ -345,7 +345,24 @@ func TestQAUninitAbortFirstUseRollsBackStaging(t *testing.T) {
 	if allocated, err := fs.inodeAllocated(number); err != nil || allocated {
 		t.Fatalf("aborted inode %d allocation: allocated=%v err=%v", number, allocated, err)
 	}
-	// The earlier pending operation survives and a retry allocates cleanly.
+	// Sync the surviving earlier operation and remount writable after the
+	// failed first-use transaction. The formerly lazy group must still be
+	// uninitialized and the next allocation must initialize it cleanly.
+	if err := fs.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	if err := fs.Unmount(); err != nil {
+		t.Fatal(err)
+	}
+	afterFail := qaUninitLoad(t, device.data)
+	if afterFail.Groups[group].Flags&(groupBlockUninit|groupInodeUninit) !=
+		desc.Flags&(groupBlockUninit|groupInodeUninit) {
+		t.Fatalf("failed first use changed durable group flags: %s", afterFail.Groups[group].summary())
+	}
+	fs, err = mountScratch(device, testClock())
+	if err != nil {
+		t.Fatalf("writable remount after aborted first use: %v", err)
+	}
 	dir, err := fs.Mkdir(root(t, fs), []byte("qa-retry-dir"), 0o755, 0, 0)
 	if err != nil {
 		t.Fatalf("retry after aborted first use: %v", err)
@@ -358,6 +375,14 @@ func TestQAUninitAbortFirstUseRollsBackStaging(t *testing.T) {
 	}
 	if err := fs.Unmount(); err != nil {
 		t.Fatal(err)
+	}
+	retryGroup := uint32((dir.Number - 1) / fs.sb.InodesPerGroup)
+	final := qaUninitLoad(t, device.data)
+	if final.Groups[retryGroup].Flags&(groupBlockUninit|groupInodeUninit) != 0 {
+		t.Fatalf("retry left group %d uninitialized: %s", retryGroup, final.Groups[retryGroup].summary())
+	}
+	if err := qaUninitDescriptorValid(t, device.data); err != nil {
+		t.Fatalf("descriptor checksums after retry: %v", err)
 	}
 	checkVolume(t, device)
 	ro, err := Mount(&scratchDevice{data: qaUninitCopy(device.data)}, Options{})
@@ -417,6 +442,16 @@ func TestQAUninitCreditExhaustionRollsBackFirstUse(t *testing.T) {
 			t.Fatalf("credit abort changed group %d: %s, was %s", group, descString(desc), original.summary())
 		}
 	}
+	if err := fs.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	if err := fs.Unmount(); err != nil {
+		t.Fatal(err)
+	}
+	fs, err = mountScratch(device, testClock())
+	if err != nil {
+		t.Fatalf("writable remount after credit abort: %v", err)
+	}
 	dir, err := fs.Mkdir(root(t, fs), []byte("qa-credit-retry"), 0o755, 0, 0)
 	if err != nil {
 		t.Fatalf("retry after credit abort: %v", err)
@@ -429,6 +464,93 @@ func TestQAUninitCreditExhaustionRollsBackFirstUse(t *testing.T) {
 	}
 	if err := fs.Unmount(); err != nil {
 		t.Fatal(err)
+	}
+	retryGroup := uint32((dir.Number - 1) / fs.sb.InodesPerGroup)
+	final := qaUninitLoad(t, device.data)
+	if final.Groups[retryGroup].Flags&(groupBlockUninit|groupInodeUninit) != 0 {
+		t.Fatalf("credit retry left group %d uninitialized: %s", retryGroup, final.Groups[retryGroup].summary())
+	}
+	if err := qaUninitDescriptorValid(t, device.data); err != nil {
+		t.Fatalf("descriptor checksums after credit retry: %v", err)
+	}
+	checkVolume(t, device)
+}
+
+func TestQAUninitLastPartialGroupAllocationAndReuse(t *testing.T) {
+	fs, device := scratch(t, "uninit-32")
+	before := qaUninitLoad(t, device.data)
+	last := len(before.Groups) - 1
+	original := before.Groups[last]
+	if original.Flags&groupInodeUninit == 0 {
+		t.Fatal("last partial group is not INODE_UNINIT")
+	}
+	if blocks := fs.groupBlocks(uint32(last)); blocks == 0 || blocks >= uint64(fs.sb.BlocksPerGroup) {
+		t.Fatalf("last group is not partial: %d blocks", blocks)
+	}
+	parent := uint32(last)*fs.sb.InodesPerGroup + 1
+	var first uint32
+	allocateAndFree := func() (uint32, error) {
+		var number uint32
+		err := fs.mutate(func() error {
+			if _, err := fs.reserve(creditsInodeAlloc, 0); err != nil {
+				return err
+			}
+			var err error
+			number, err = fs.allocInode(parent, false)
+			if err != nil {
+				return err
+			}
+			inode, err := fs.newInode(number, ModeRegular|0o644, 0, 0)
+			if err != nil {
+				return err
+			}
+			return fs.freeInode(inode)
+		})
+		return number, err
+	}
+	first, err := allocateAndFree()
+	if err != nil {
+		t.Fatalf("first allocation in partial last group: %v", err)
+	}
+	if first <= uint32(last)*fs.sb.InodesPerGroup || first > uint32(last+1)*fs.sb.InodesPerGroup {
+		t.Fatalf("allocated inode %d outside last partial group %d", first, last)
+	}
+	if err := fs.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	after := qaUninitLoad(t, device.data).Groups[last]
+	if after.Flags&groupInodeUninit != 0 {
+		t.Fatalf("last partial group still INODE_UNINIT after allocation: %s", after.summary())
+	}
+	if after.FreeInodes != original.FreeInodes || after.UsedDirs != 0 ||
+		after.ItableUnused != fs.sb.InodesPerGroup-1 {
+		t.Fatalf("last partial group counts after free: %s", after.summary())
+	}
+	image := qaUninitLoad(t, device.data)
+	bitmap := qaUninitBitmapBits(t, device.data, image, after.InodeBitmap)
+	if testBit(bitmap, 0) {
+		t.Fatal("freed inode bit stayed set in last partial group")
+	}
+	for bit := uint64(fs.sb.InodesPerGroup); bit < uint64(fs.blockSize)*8; bit++ {
+		if !testBit(bitmap, bit) {
+			t.Fatalf("last partial group inode bitmap padding bit %d clear", bit)
+		}
+	}
+	second, err := allocateAndFree()
+	if err != nil {
+		t.Fatalf("second allocation in partial last group: %v", err)
+	}
+	if second != first {
+		t.Fatalf("reuse returned inode %d after freeing %d in partial last group", second, first)
+	}
+	if err := fs.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	if err := fs.Unmount(); err != nil {
+		t.Fatal(err)
+	}
+	if err := qaUninitDescriptorValid(t, device.data); err != nil {
+		t.Fatalf("last partial group descriptor checksum: %v", err)
 	}
 	checkVolume(t, device)
 }

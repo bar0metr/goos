@@ -17,11 +17,18 @@ func (fs *FS) groupOf(block uint64) uint32 {
 	return uint32((block - uint64(fs.sb.FirstDataBlock)) / uint64(fs.sb.BlocksPerGroup))
 }
 
-// groupHasSuper reports whether group holds a superblock backup and a copy
-// of the descriptor table: every group, or under sparse_super groups 0, 1
-// and the powers of 3, 5 and 7.
+// groupHasSuper reports whether group holds a superblock or backup and a
+// descriptor table copy: group 0 always; sparse_super2 uses s_backup_bgs,
+// sparse_super uses group 1 and the powers of 3, 5 and 7; without either
+// sparse feature every group carries a copy.
 func (fs *FS) groupHasSuper(group uint32) bool {
-	if group <= 1 || fs.sb.Features.ROCompat&roCompatSparseSuper == 0 {
+	if group == 0 {
+		return true
+	}
+	if fs.sb.Features.Compat&compatSparseSuper2 != 0 {
+		return group == fs.sb.BackupGroups[0] || group == fs.sb.BackupGroups[1]
+	}
+	if group == 1 || fs.sb.Features.ROCompat&roCompatSparseSuper == 0 {
 		return true
 	}
 	return isPowerOf(group, 3) || isPowerOf(group, 5) || isPowerOf(group, 7)

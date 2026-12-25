@@ -64,6 +64,7 @@ type Superblock struct {
 	LogGroupsPerFlex  uint8
 	ChecksumType      uint8
 	ChecksumSeed      uint32
+	BackupGroups      [2]uint32
 	ErrorCount        uint32
 	OrphanFileInode   uint32
 	Checksum          uint32
@@ -133,6 +134,7 @@ func parseSuperblock(raw []byte, capacity uint64, checksum bool) (*Superblock, e
 		ChecksumType:      raw[0x175],
 		ErrorCount:        le32(raw, 0x194),
 		ChecksumSeed:      le32(raw, 0x270),
+		BackupGroups:      [2]uint32{le32(raw, 0x24C), le32(raw, 0x250)},
 		OrphanFileInode:   le32(raw, 0x280),
 		Checksum:          le32(raw, 0x3FC),
 		ReservedGDTBlocks: le16(raw, 0xCE),

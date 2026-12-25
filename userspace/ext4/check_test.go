@@ -493,7 +493,8 @@ func (check *volumeCheck) namespace() error {
 // the writable profile passes it unchanged.
 func TestCheckerAcceptsFixtures(t *testing.T) {
 	for _, name := range []string{"canonical", "hash-tea", "hash-legacy", "links",
-		"legacy", "uninit-32", "uninit-wide", "uninit-control", "uninit-orphan", "uninit-seed"} {
+		"legacy", "uninit-32", "uninit-wide", "uninit-control", "uninit-orphan", "uninit-seed",
+		"sparse-super2", "sparse-super2-gdt", "uninit-nonflex"} {
 		t.Run(name, func(t *testing.T) {
 			checkVolume(t, fixture(t, name))
 		})
