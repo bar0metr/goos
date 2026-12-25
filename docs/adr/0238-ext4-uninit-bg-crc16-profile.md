@@ -231,11 +231,25 @@ vectors, descriptor sizes and field coverage, mount refusals with zero
 writes, sealed-invalid group metadata, protected metadata bits and reserved
 inodes, first block, last partial group and inode use, stale inode slots,
 ENOSPC, credit exhaustion and pending-batch rollback with a writable remount
-and subsequent allocation, journal modes and deterministic crash cuts with
-repeated replay. `check-uninit-mutations.sh` checks the exported clean
-image and the 32-byte and wide 64-bit GDT_CSUM crash cuts with pinned
-e2fsck and debugfs; the wide cut independently verifies the 12-byte
-unchecksummed JBD2 tags. VM gates run GoOS first-use allocation and
+and subsequent allocation in the same formerly lazy group, journal modes
+and deterministic crash cuts with repeated replay. Target-window cuts are
+selected by operation phase: old state before the target commit, only
+commit-header-justified states in the uncertain fence interval, and new
+state after the second fence. Actual GoOS replay is interrupted after a
+target home write and before journal retirement, then recovered and
+checked for idempotence.
+
+`check-uninit-mutations.sh` exports a fixed five-case inventory and
+requires pinned e2fsck replay, clean `-fn`, debugfs tree equality and raw
+hash preservation. For both GDT_CSUM tag widths, an incomplete cut at
+`F1+1` must recover the independently declared pre-operation baseline,
+and a committed cut at `F2+1` must recover the known successful operation
+with the new directory, payload, lazy flags, counts and placement.
+`check-uninit-mutations-negative.sh` proves that missing cases, old-tree
+or clean substitution, wrong tag width and a lost target commit all fail.
+`check-uninit-handoff-transitions.sh` proves the real first-use transitions
+on saved Linux and GoOS handoff images by raw descriptors and placement.
+VM gates run GoOS first-use allocation and
 a Linux 6.12 to GoOS to Linux to GoOS handoff on real partitions, then
 preserve a raw dirty GoOS cut and recover it through GoOS and e2fsck.
 Observed results belong in `docs/development/ext4-validation.md`.
