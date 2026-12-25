@@ -466,16 +466,20 @@ no production, fixture or Make input differs from `bdb5f42b` through
 `5c8801ce`, so the earlier VM, stress, race, xattr, orphan and policy
 evidence stays applicable. This validation record is a docs-only commit on
 top of the tested candidate. The corrective commits are local until the
-authorized push after successful QA and review.
+authorized push after successful QA and review. The reviewed docs-only HEAD
+is `3244fb5b8b897bd291c5f2a3785a6e27bfa7f4d9`; adding the closure verdicts
+and documentation corrections below creates the final docs-only HEAD, whose
+exact SHA is recorded in the closure verdict artifact and final report.
 
 | Check on corrective candidate | Result | Evidence run |
 |---|---|---|
-| Targeted R1/R2/B07 Go tests | pass; `userspace/ext4` package 26.875 s, wall 35 s; crash cuts both widths, interrupted replay, lost-commit control, both B07 tests | `.dsh/runs/m8b/20261225-223200-corrective-targeted2` |
+| Pre-freeze targeted R1/R2/B07 Go tests (dirty working tree on `5c8801ce`; same final test source as `3a51c138`) | pass; `userspace/ext4` package 26.875 s, runner-ledger wall 35 s (no `timing.txt` in that early run); crash cuts both widths, interrupted replay, lost-commit control, both B07 tests; candidate attribution for these tests comes from the frozen unit run below | `.dsh/runs/m8b/20261225-223200-corrective-targeted2` |
 | `make -j4 test-ext4-uninit-unit` | pass; package `userspace/ext4` 43.116 s, `ext4vol` 0.496 s, `cmd/ext4` 0.495 s in `output.log`; Make wall 83 s in `timing.txt` | `.dsh/runs/m8b/20261225-232500-corrective-frozen-unit` |
 | `make -j4 test-ext4-uninit-mutations` | pass; wall 89 s, export `go test` 2.945 s; five fixed cases and all pinned checks | `.dsh/runs/m8b/20261225-232700-corrective-frozen-mutations` |
 | `tools/ext4fixture/check-uninit-mutations-negative.sh` | pass; genuine exports verified first, ten negative controls each exit nonzero with intended diagnostic; wall 845 s | `.dsh/runs/m8b/20261225-232000-corrective-frozen-negative` |
 | `tools/ext4fixture/check-uninit-handoff-transitions.sh build/ext4-uninit-roundtrip` | pass; 14 saved stage images hash-verified and unmodified, real transitions and placement proven; wall 218 s | `.dsh/runs/m8b/20261225-233400-corrective-frozen-b09` |
 | `make lint`, `make docs`, `make test-resource-policy`, `make test-concurrency-audit` | pass on the tested candidate in 64, 56, 42 and 43 s | `.dsh/runs/m8b/20261225-234500-corrective-frozen-{lint,docs,test-resource-policy,test-concurrency-audit}` |
+| `make lint`, `make docs`, `make test-resource-policy`, `make test-concurrency-audit` | pass on reviewed docs HEAD `3244fb5b` in 13, 12, 12 and 8 s; no production, test, checker or fixture delta from tested candidate | `.dsh/runs/m8b/20261225-235500-corrective-final-{lint,docs,test-resource-policy,test-concurrency-audit}` |
 
 #### R1: committed first-use replay on both journal tag widths
 
@@ -490,7 +494,8 @@ events are: payload data block 16385 at home; target descriptor at log
 block 8196 with its eight metadata copies; first flush `F1=19`; commit
 block at log block 8205, event 20; second flush `F2=21`; sorted home
 metadata writes to eight blocks at events 22 through 29; `Sync` returns
-at 30. Unmount and reclaim events 30 through 42 are outside the target
+at 30. Unmount and reclaim events at indices 30 through 41 (42 is the
+exclusive end offset used for cuts) are outside the target
 window. The eight target metadata blocks are
 `{0,1,64,72,76,332,588,16384}` for `uninit-32` and
 `{0,1,240,248,252,508,764,16384}` for `uninit-wide`. The target
@@ -564,11 +569,12 @@ fixture and selects events only inside the target window. It reaches and
 asserts payload data (block 16385), lazy block/inode bitmaps and
 descriptor copies, distinct fences `F1=19` and `F2=21`, the unique target
 commit at 20, eight home metadata writes at 22 through 29, and a separate
-unmount/reclaim phase at 30 through 42. It checks 43 torn `imageAt` cuts
+unmount/reclaim phase at indices 30 through 41. It checks 43 torn `imageAt` cuts
 (points 0 through 42, fixed seeds) and 18 landed prefix cuts per width,
 61 cuts per width and 122 total, plus exact incomplete and committed
-cuts. Every recovery calls `verifyVolume`; landed cases also check
-idempotence. Cuts through the commit block require the old predeclared
+cuts. Every recovery calls `verifyVolume`; the two declared landed cuts
+and the interrupted replay also check repeated-recovery idempotence.
+Cuts through the commit block require the old predeclared
 baseline; in the interval from the commit write through the second fence
 the actual landed target commit header decides old or new; every cut
 after the second fence and after `Sync` requires the new tree, group
@@ -639,6 +645,22 @@ gives `userspace/ext4` package time 14.569 s (`ext4vol` 0.464 s,
 reported by the runner ledger, and that old run has no `timing.txt`.
 On the corrective candidate, run `20261225-232500` records package time
 43.116 s in `output.log` and Make wall time 83 s in `timing.txt`.
+
+Independent QA closure audit (task-9) returned PASS on the tested
+candidate and reviewed docs HEAD `3244fb5b`, and the fresh independent
+dept-review (task-10) returned PASS on the same identity. Both verdicts
+and their evidence paths are retained in
+`.dsh/runs/m8b/corrective-closure-verdicts.md`. The reviewer's
+documentation notes R-01 through R-04 are corrected in this record
+(idempotence applies to the two declared landed cuts and interrupted
+replay, event indices are 30 through 41, the targeted run is labeled
+pre-freeze, and the reviewed docs HEAD is stated above). R-05 is an
+evidence-retention limit: the frozen mutations target ran the checker
+with a temporary evidence directory, so per-case e2fsck/debugfs
+transcripts and recovered copies were removed with that temporary
+directory. The raw inputs remain byte-identical in the frozen
+negative-control exports, and the full genuine checker log with all five
+PASS lines is retained in the frozen negative-control run.
 
 ## Performance
 
