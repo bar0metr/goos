@@ -295,7 +295,20 @@ QA tests, script gates, ADR 0238, feature-matrix documentation and Make
 wiring. Commit `c3903fa8` corrects the pinned Linux kernel SHA-256 in the
 roundtrip helper and its reference documentation; the truncated value
 failed before QEMU started. Production, test and fixture inputs are
-identical in both commits. Host gates used Go 1.25.5 and TinyGo 0.42.0
+identical in both commits. Commit `56356728` added the first validation
+record. Independent QA and review then found two acceptance gaps and
+three coverage defects: read-only `sparse_super2` placement was validated
+with the classic `sparse_super` rule, and B07 lacked a writable remount
+with a subsequent allocation; negative tests also allowed dropped failure
+reasons, the 64-bit unchecksummed crash log lacked independent e2fsck
+replay, and the container partial-group assertion was tautological.
+Commit `bdb5f42b` parses `s_backup_bgs[2]` for read-only sparse_super2
+validation without enabling writes, adds three pinned controls and
+strengthens the B04/B05/B06/B07/B08 evidence. The production diff from the
+earlier gates is limited to the sparse_super2 branch; prior gate evidence
+on `9edf06ae` and `c3903fa8` remains applicable to fixtures without that
+feature, and the affected host gates and mutation checker were rerun on
+`bdb5f42b`. Host gates used Go 1.25.5 and TinyGo 0.42.0
 from `/opt/tinygo/bin`; the repository-local patched goroutine TinyGo root
 must stay off `PATH` for normal builds. Host Docker checks used the pinned
 Alpine 3.22.6 e2fsprogs 1.47.2 image, and TCG guests used QEMU 11.1.3 (the
@@ -326,8 +339,13 @@ toolchain check accepts it with a warning against 11.0.1) and Linux
 | `make test-ext4-orphan-vm` | pass, 412 s; orphan_file mounts, live handles, RO check and pinned checker | `.dsh/runs/m8b/20261225-195500-verify-orphan-vm` |
 | `make test-ext4-orphan-roundtrip` | pass, 640 s; GoOS → Linux 6.12 → GoOS with pinned checks | `.dsh/runs/m8b/20261225-201500-verify-orphan-roundtrip` |
 | `make lint`, `make docs`, `make test-resource-policy`, `make test-concurrency-audit` | pass on `c3903fa8` in 57 s, 53 s, 40 s and 42 s; 298 resource bounds, 996 package variables | `.dsh/runs/m8b/20261225-203000-final-lint`; `.dsh/runs/m8b/20261225-203000-final-docs`; `.dsh/runs/m8b/20261225-203000-final-test-resource-policy`; `.dsh/runs/m8b/20261225-203000-final-test-concurrency-audit` |
+| corrective `bdb5f42b`: `make test-ext4-uninit-unit` | pass, 54 s; sparse_super2 RO controls, non-flex writable control, strict B06 reasons, B07 writable remount and partial-last-group allocation/reuse | `.dsh/runs/m8b/20261225-220000-verify-test-ext4-uninit-unit-fix` |
+| corrective `bdb5f42b`: `make test-ext4-uninit-fixtures` | pass, 70 s; eight fixtures including the three controls, SHA/provenance, partial geometry and pinned `e2fsck -fn` | `.dsh/runs/m8b/20261225-220000-verify-test-ext4-uninit-fixtures-fix` |
+| corrective `bdb5f42b`: `make test-ext4-uninit-mutations` | pass, 83 s; clean image plus 32-byte and 64-bit wide crash cuts independently replayed by pinned `e2fsck -fy`, clean `-fn`, debugfs tree and raw hashes | `.dsh/runs/m8b/20261225-220000-verify-test-ext4-uninit-mutations-fix` |
+| corrective `bdb5f42b`: `make test-ext4-unit` | pass, 280 s | `.dsh/runs/m8b/20261225-215500-verify-ext4-unit-fix` |
+| corrective `bdb5f42b`: `make test-ext4-mutations` | pass, 724 s; five clean images, six crash cuts, foreign journal checks | `.dsh/runs/m8b/20261225-220500-verify-ext4-mutations-fix` |
 
-The five committed M8b images were generated once with
+The five primary committed M8b images were generated once with
 `tools/ext4fixture/make-uninit-fixtures.sh` and pinned e2fsprogs 1.47.2:
 `uninit-32` (GDT_CSUM, 32-byte descriptors), `uninit-wide` (GDT_CSUM +
 `64bit`, 128-byte descriptors), `uninit-control` (`metadata_csum` + `64bit`,
@@ -342,6 +360,19 @@ change times, so rebuilds can differ in those timestamp bytes; the
 committed hashes in `SHA256SUMS` pin the reference bytes. Two rebuilds
 during development produced different gzip hashes in those timestamps only.
 
+`tools/ext4fixture/make-uninit-control-fixtures.sh` builds three separate
+pinned controls without rebuilding the five primary images:
+`sparse-super2` (`sparse_super2` + `metadata_csum` + `64bit`, backup groups
+1 and 7), `sparse-super2-gdt` (`sparse_super2` + `uninit_bg`, backup groups
+1 and 7) and `uninit-nonflex` (writable GDT_CSUM without `flex_bg`). The
+sparse_super2 images carry `BLOCK_UNINIT` groups 3 through 6; the classic
+sparse rule would reserve base metadata in groups 3 and 5, while the pinned
+`s_backup_bgs` places copies only in 1 and 7. Raw facts, commands and hashes
+are in `uninit-control-fixtures.tsv` and
+`uninit-control-fixtures.txt`. `check-uninit-fixture.sh` now checks eight
+images, their hashes and the partial last group from `s_blocks_count` and
+`s_blocks_per_group`.
+
 Requirement coverage maps to the gates as follows. B01 and B02 use the five
 fixtures, negotiation/mount tests and zero-write refusal assertions. B03
 uses independent CRC16 and CRC32C vectors for 32, 64, 128, 256, 512 and
@@ -349,22 +380,30 @@ uses independent CRC16 and CRC32C vectors for 32, 64, 128, 256, 512 and
 32-to-1024 bound tests at parse time and checks after remount. B04 covers
 first block/inode allocation into real lazy groups independently and
 together, flags, counters, `itable_unused`, padding, stale inode slots,
-generation advance and subsequent allocations. B05 covers reserved
-inodes/blocks, primary/backup metadata, reserved GDT, cross-group flex
-metadata, non-flex geometry checks and free-count-preserving protected-bit
-errors. B06 covers bad CRC plus independently resealed invalid counts,
-flags, pointers, overlaps and padding, all with zero device writes. B07
+generation advance, subsequent allocations and last partial group
+allocation/free/reuse. B05 covers reserved inodes/blocks, primary/backup
+metadata, reserved GDT, cross-group flex metadata, the writable non-flex
+control and free-count-preserving protected-bit errors. B06 covers bad CRC
+plus independently resealed invalid counts, flags, pointers, overlaps and
+padding with specific expected diagnostics and zero device writes. B07
 covers ENOSPC, injected failure and credit exhaustion during first-use
-staging, rollback with earlier pending operations retained, sync, remount
-and retry allocation. B08 covers deterministic first-use crash cuts around
+staging, rollback with earlier pending operations retained, sync,
+unmount, writable remount and allocation into the formerly lazy group.
+B08 covers deterministic first-use crash cuts around
 log/data/fences/commit/checkpoint/reclaim with torn writes, old or
-committed state, repeated replay and exported pinned-e2fsck recovery. B09
+committed state, repeated replay and exported pinned-e2fsck recovery for
+32-byte and 64-bit 12-byte-tag crash logs. B09
 covers the Linux 6.12 → GoOS → Linux → GoOS handoff and dirty raw cut on
 32-byte and 128-byte GDT_CSUM images. B10 covers the CRC32C control,
 combined GDT_CSUM+orphan_file host test, GDT_CSUM xattr write test and the
 existing xattr, orphan, metadata, directory, extent, stress, race and RW
 regressions.
 
+Initial QA and review findings F-01 through F-05 are resolved in
+`bdb5f42b`: F-01 sparse_super2 RO regression, F-02 B07 remount proof,
+F-03 exact negative diagnostics, F-04 independent wide crash replay and
+F-05 partial-group checker. QA also identified the B04 partial-group and
+B05 non-flex control gaps, both covered by the new tests and controls.
 Failure and evidence notes: `test-ext4-uninit-vm` attempt 1 failed before
 any VM because the repository-local patched TinyGo root was placed on
 `PATH`; using `/opt/tinygo/bin` fixed `cryptocompat`. Its next attempt
@@ -386,9 +425,9 @@ No product assertion failed after the focused development fixes; the
 focused fixes covered test/harness syntax, oracle checksum assumptions,
 the kernel hash constant, fixture provenance and checker allowances.
 
-Known M8b limits: the exported mutation gate checks one deterministic
-crash cut; the broader crash cases run in-memory with raw-image equality
-and repeated-replay assertions. The dirty-cut checker for the roundtrip
+Known M8b limits: the exported mutation gate checks two deterministic
+crash cuts (32-byte and wide 64-bit); the broader crash cases run in memory
+with raw-image equality and repeated-replay assertions. The dirty-cut checker for the roundtrip
 preserves and flags `needs_recovery` without reading files through
 `debugfs`; the recovered image proves the tree. The GDT_CSUM profile has no
 checksum over journal records, bitmaps, inodes, directories, extents,
@@ -396,9 +435,13 @@ xattrs or the primary superblock; CRC16 protects group descriptors only.
 Linux `journal_checksum` (compat CRC32 v1) and checksummed v2/v3 journals
 on GDT_CSUM-only volumes are refused for writable mounts; clean read-only
 mounts remain readable. Both checksum bits together and
-`metadata_csum_seed` without `metadata_csum` remain read-only. No small
-block RW, `sparse_super2`, `large_dir`, MMP, persistent-storage, DAC or IPC
-work is included.
+`metadata_csum_seed` without `metadata_csum` remain read-only. The new
+sparse_super2 branch affects read-only placement validation only; the
+earlier VM, stress, race, xattr and orphan gates on fixtures without
+`sparse_super2` were not rerun after `bdb5f42b` because their production
+path is unchanged by that branch, while the corrected host and mutation
+gates above were rerun. No small block RW, sparse_super2 writing,
+`large_dir`, MMP, persistent-storage, DAC or IPC work is included.
 
 ## Performance
 

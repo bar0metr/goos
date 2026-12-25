@@ -57,6 +57,9 @@ committed bytes of the others alone.
 | `uninit-control` | `metadata_csum` + `64bit`, 128-byte descriptors, same geometry | matching CRC32C control for the lazy group layout |
 | `uninit-orphan` | `uninit_bg` + `orphan_file` + `64bit`, 64-byte descriptors | valid combined CRC16 profile with a four-block orphan file |
 | `uninit-seed` | `metadata_csum` + `metadata_csum_seed` + `64bit`, 64-byte descriptors | stored checksum seed control |
+| `sparse-super2` | `sparse_super2` + `metadata_csum` + `64bit`, 64-byte descriptors, backup groups 1 and 7 | read-only placement control with `BLOCK_UNINIT` groups that have no classic backup |
+| `sparse-super2-gdt` | `sparse_super2` + `uninit_bg`, 32-byte descriptors, backup groups 1 and 7 | read-only CRC16 placement control |
+| `uninit-nonflex` | `uninit_bg` + `sparse_super`, no `flex_bg`, 32-byte descriptors | writable non-flex GDT_CSUM control |
 
 `tools/ext4fixture/make-xattr-fixtures.sh` rebuilds the two xattr images.
 It pins and verifies the Alpine 3.22.8 `vmlinuz-virt` (sha256
@@ -84,3 +87,10 @@ As with the other `mke2fs -d` images, the source inode change time comes
 from the container build clock, so rebuilt raw bytes can differ in inode
 timestamps even with fixed UUIDs, seeds, geometry and `E2FSPROGS_FAKE_TIME`.
 The committed gzip hashes are the reference.
+
+`tools/ext4fixture/make-uninit-control-fixtures.sh` rebuilds the three
+read-only sparse_super2 and non-flex controls separately, leaving the five
+primary images untouched. `uninit-control-fixtures.txt` records their UUIDs,
+seeds, backup groups, actual commands and gzip hashes;
+`uninit-control-fixtures.tsv` records raw group flags and counts.
+`check-uninit-fixture.sh` checks these controls with the primary images.

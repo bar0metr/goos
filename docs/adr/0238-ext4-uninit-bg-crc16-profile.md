@@ -49,6 +49,11 @@ The CRC16 choice follows the presence of `uninit_bg`, not the absence of
 `metadata_csum` alone. All other feature restrictions, 4 KiB block size and
 internal journal requirements remain unchanged. Unknown group flag bits and
 uninitialized flags without a group-checksum feature fail as corrupt.
+`sparse_super2` remains read-only and outside the M8b write scope. Read-only
+validation reads `s_backup_bgs[2]` for its backup placement instead of the
+classic `sparse_super` rule, so existing read-only sparse_super2 volumes
+keep their pinned geometry and `BLOCK_UNINIT` free counts. GoOS does not
+maintain sparse_super2 backups.
 
 ### Descriptor checksum
 
@@ -83,7 +88,9 @@ writable mounts. It checks descriptor checksums, legal group flags and
 counts, and the exact placement of metadata:
 
 - The primary or backup superblock, descriptor table copy and
-  `s_reserved_gdt_blocks` area must fit in the group that owns it.
+  `s_reserved_gdt_blocks` area must fit in the group that owns it. Backup
+  groups follow `s_backup_bgs` when `sparse_super2` is set, otherwise the
+  classic `sparse_super` placement.
 - Every group's block bitmap, inode bitmap and inode table must lie inside
   the volume. Without `flex_bg`, each range must lie in its own group.
 - Metadata ranges must not overlap each other across groups, including
@@ -198,7 +205,7 @@ persistent storage and DAC remain outside this decision.
 
 ## Fixtures and verification
 
-`tools/ext4fixture/make-uninit-fixtures.sh` builds five pinned images with
+`tools/ext4fixture/make-uninit-fixtures.sh` builds five primary pinned images with
 e2fsprogs 1.47.2 inside the pinned Alpine 3.22.6 container: `uninit-32`
 (GDT_CSUM, 32-byte descriptors), `uninit-wide` (GDT_CSUM + 64bit, 128-byte
 descriptors), `uninit-control` (`metadata_csum` + 64bit, 128-byte
@@ -209,13 +216,26 @@ three carry real `BLOCK_UNINIT` and `INODE_UNINIT` groups without
 `INODE_ZEROED`, and a partial last group. `check-uninit-fixture.sh` verifies
 raw flags, profiles, geometry, pinned tool versions and clean `e2fsck -fn`.
 
+`tools/ext4fixture/make-uninit-control-fixtures.sh` builds three separate
+controls with the same pin: `sparse-super2` (`sparse_super2` +
+`metadata_csum` + `64bit`, backup groups 1 and 7), `sparse-super2-gdt`
+(`sparse_super2` + `uninit_bg`, backup groups 1 and 7) and `uninit-nonflex`
+(writable `uninit_bg` without `flex_bg`). The sparse_super2 controls carry
+`BLOCK_UNINIT` groups 3 through 6, where the classic sparse rule would
+misplace a backup; read-only mount checks preserve their placement, and
+writable mount still refuses `sparse_super2`. The non-flex control exercises
+writable first use and rejects a metadata pointer moved into another group.
+
 Host tests cover the negotiation table, independent CRC16 and CRC32C
 vectors, descriptor sizes and field coverage, mount refusals with zero
 writes, sealed-invalid group metadata, protected metadata bits and reserved
-inodes, first block and inode use, stale inode slots, ENOSPC and pending
-batch rollback, journal modes and deterministic crash cuts with repeated
-replay. `check-uninit-mutations.sh` checks exported clean and crash images
-with pinned e2fsck and debugfs. VM gates run GoOS first-use allocation and
+inodes, first block, last partial group and inode use, stale inode slots,
+ENOSPC, credit exhaustion and pending-batch rollback with a writable remount
+and subsequent allocation, journal modes and deterministic crash cuts with
+repeated replay. `check-uninit-mutations.sh` checks the exported clean
+image and the 32-byte and wide 64-bit GDT_CSUM crash cuts with pinned
+e2fsck and debugfs; the wide cut independently verifies the 12-byte
+unchecksummed JBD2 tags. VM gates run GoOS first-use allocation and
 a Linux 6.12 to GoOS to Linux to GoOS handoff on real partitions, then
 preserve a raw dirty GoOS cut and recover it through GoOS and e2fsck.
 Observed results belong in `docs/development/ext4-validation.md`.
