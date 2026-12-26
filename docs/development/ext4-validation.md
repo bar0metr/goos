@@ -37,10 +37,16 @@ KVM on the same node.
 | `make test-ext4-uninit-mutations` | exported clean and deterministic crash-cut GDT_CSUM images checked by pinned `e2fsck -fn`/`-fy` and `debugfs`, raw preservation and repeated recovery | host, Docker |
 | `make test-ext4-uninit-vm` | GoOS first-use allocation on 32-byte and wide GDT_CSUM partitions plus CRC32C control, Linux `abi-probe ext4-rw`, read-only remount, pinned `debugfs`/`e2fsck -fn` | TCG, Docker |
 | `make test-ext4-uninit-roundtrip` | Linux 6.12 → GoOS → Linux → GoOS handoff on GDT_CSUM partitions, clean pinned checks, then raw dirty cut and GoOS/e2fsck recovery | TCG, Docker |
+| `make test-ext4-sparse-super2-unit` | sparse_super2 negotiation, slot policy, independent placement spans, corrupt geometry, allocation/free pressure, lazy first use, flex protection, backup byte policy, rollback and deterministic crash cuts | host |
+| `make test-ext4-sparse-super2-fixtures` | raw independent checks of 19 pinned images plus pinned `e2fsck -fn`: zero/one/two backups, reversed encodings, outside-classic group 10, both sparse bits with reserved GDT, non-sparse/classic controls, flex metadata in a backup group and orphan_file combination | host, Docker |
+| `make test-ext4-sparse-super2-mutations` | exported clean and deterministic old/committed cuts for both profiles checked by pinned `e2fsck -fy`/`-fn` and `debugfs`, raw preservation, repeated replay, explicit backup recovery, wrong-location and no-backup controls | host, Docker |
+| `make test-ext4-sparse-super2-vm` | GoOS mutations, Linux `abi-probe ext4-rw`, read-only remount and clean unmount on CRC32C and GDT_CSUM sparse_super2 fixtures including explicit outside-classic backups and zero-backup lazy groups; extracted images checked by pinned `e2fsck`/`debugfs` | TCG, Docker |
+| `make test-ext4-sparse-super2-roundtrip` | Linux 6.12 → GoOS → Linux → GoOS handoff on both sparse_super2 profiles with real lazy first-use transitions, raw dirty cut, GoOS recovery, explicit backup recovery and separate clean remount | TCG, Docker |
 
 `test-all` and `release-check` run the five `test-ext4-xattr-*` gates, the five
-`test-ext4-orphan-*` gates and the five `test-ext4-uninit-*` gates: unit,
-fixtures, VM, mutations and roundtrip.
+`test-ext4-orphan-*` gates, the five `test-ext4-uninit-*` gates and the five
+`test-ext4-sparse-super2-*` gates: unit, fixtures, VM, mutations and
+roundtrip.
 `test-all` and `release-check` run `test-ext4-concurrency`, including its
 `test-ext4-read-equivalence` prerequisite, alongside the pre-M3 host and TCG
 gates. `release-check` also runs `test-ext4-read-restart` after `test-ext4-rw`.
@@ -1015,3 +1021,229 @@ replacement, but its fresh-open expectation failed. The readers later faulted on
 an unmapped code address; this run does not establish that fault's cause. FIX3
 does not certify active VFS-session renewal or change that separate lifecycle
 contract.
+
+## M8c sparse_super2 results
+
+M8c implements writable `sparse_super2` on the two eligible 4 KiB profiles
+(ADR 0239). Branch `feat/ext4-sparse-super2` starts from verified
+`origin/main` `ea27f3a8747c43e41ae98939da1d943cb9acfe69`; M8b squash
+`9680f0bebd6f3f7cfb5705de66d093235c564479` is an ancestor and the V8036
+fix in `ea27f3a8` is preserved. The first frozen candidate
+`22044c0d0448174b9ccb7bda1dd7b06cdb5309d5` holds product changes, QA
+tests, fourteen new pinned fixtures, scripts, Make wiring and ADR/docs.
+`24eb9e354b5f39a90425e68b21f73cf058333c56` fixes only the sparse VM harness
+to use two QEMU phases within four volume slots, and
+`269b28b42d664db54ba98a69f0eefcf8ec971755` fixes only the sparse
+roundtrip checker to accept GoOS diskcompose's zero-padded 1 MiB
+extraction. Product Go files, fixtures and Go tests are identical across
+these three commits.
+
+Environment: macOS arm64 host, Go 1.25.5, TinyGo 0.42.0, QEMU 11.1.3,
+pinned Alpine image `alpine@sha256:5291449c3df73caf6ed85e649dec1b9e818b39a5d8c871e97afc13e9cd5e8fa8`
+with e2fsprogs 1.47.2, Linux guest kernel 6.12.115-0-virt, validation
+build `hz250-validation-opt2` unless named otherwise. All gate commands
+ran sequentially with `PATH=/usr/local/go/bin:/opt/tinygo/bin:$PATH`.
+Evidence directories are under `.dsh/runs/m8c/` and distinct tracked build
+products under `build/`; the merged tree and exact commands are in each
+run's `head`, `status`, `command`, `output.log` and `exit-code`.
+
+Fixture provenance was generated once with
+`tools/ext4fixture/make-sparse-super2-fixtures.sh` on the dirty
+implementation tree in run `20261226-143404-fixture-gen.kpscGy6D`
+(`rc=0`, 19-fixture report). Earlier generator attempts
+`20261226-143145-fixture-gen.NxO3oiT8` and
+`20261226-143231-fixture-gen.g5i6TbcW` failed in the producer: the first
+`sparse2-single` geometry silently dropped the journal because it was too
+small, and the provenance parser initially assumed the wrong journal field
+for it; the fixture was re-sized with its journal present and the parser
+read the real geometry. No product failure occurred. The 19 images are
+recorded in `userspace/ext4/testdata/sparse-super2-fixtures.{tsv,txt}`
+with commands, versions, features, slots, physical backup blocks, spans,
+group flags, journal fields and gzip hashes; existing fixture bytes and
+SHA256SUMS entries stayed untouched.
+
+| Gate or check | Result | Tested revision and evidence |
+|---|---|---|
+| `make test-ext4-sparse-super2-fixtures` | PASS, 19 raw-ok + pinned `e2fsck -fn` | `22044c0d`, `.dsh/runs/m8c/20261226-150109-frozen-test-ext4-sparse-super2-fixtures.Ku2k5pct` |
+| `make test-ext4-sparse-super2-unit` | PASS, ext4 77.0 s | `22044c0d`, `.dsh/runs/m8c/20261226-150206-frozen-test-ext4-sparse-super2-unit.gbJSjtJ2` (earlier dirty-tree pass `20261226-143944-verify-sparse-unit.HaNYP1lD`) |
+| `make test-ext4-sparse-super2-mutations` | PASS, six cases + external backup csum/gdt + wrong-location + no-backup controls | `22044c0d`, `.dsh/runs/m8c/20261226-150356-frozen-test-ext4-sparse-super2-mutations.u3CzQlPY`; raw clean/old/committed images retained at `.dsh/runs/m8c/20261226-144258-sparse-export` with matching SHA-256 |
+| `tools/ext4fixture/check-sparse-super2-mutations-negative.sh` | PASS, 12/12 negative controls fail nonzero with intended diagnostics | `269b28b4`, `.dsh/runs/m8c/20261226-190041-sparse-mutations-negative.7043ifu3` |
+| `make test-ext4-sparse-super2-vm` | PASS on second attempt; 2 QEMU launches, both profiles, six extracted images | attempt 1 INVALID harness: config pre-filled all four additional-volume slots so shell mount of zero failed; evidence `20261226-150929-frozen-test-ext4-sparse-super2-vm.ZPai34jx`. PASS attempt `24eb9e35`, `.dsh/runs/m8c/20261226-152707-test-ext4-sparse-super2-vm.rwn07SXF` |
+| `make test-ext4-sparse-super2-roundtrip` | PASS on second attempt; Linux 6.12 → GoOS → Linux → GoOS, dirty cut, GoOS recovery, explicit `-b 1024 -B 4096`, separate clean remount, real lazy first-use both profiles | attempt 1 main handoff passed but checker rejected GoOS 43 MiB zero-padded extract; evidence `20261226-153639-test-ext4-sparse-super2-roundtrip.8lMoAwSl`; saved-image checker diagnostic `20261226-155242-sparse-transitions-diagnostic.KH9PmvUM`; PASS `269b28b4`, `.dsh/runs/m8c/20261226-155347-test-ext4-sparse-super2-roundtrip.u2V1Ek1Q` |
+| `make lint` | PASS | `22044c0d`, `.dsh/runs/m8c/20261226-150539-frozen-lint.nFg3qeJG` |
+| `make docs` | PASS | `22044c0d`, `.dsh/runs/m8c/20261226-150641-frozen-docs.jpD1cT8M` |
+| `make test-resource-policy` | PASS, 298 Max* bounds classified | `22044c0d`, `.dsh/runs/m8c/20261226-150739-frozen-test-resource-policy.H4YC7Xca` |
+| `make test-concurrency-audit` | PASS, 996 package-level variables inventoried | `22044c0d`, `.dsh/runs/m8c/20261226-150826-frozen-test-concurrency-audit.taFslKCc` |
+| `make test-ext4-unit` | PASS, ext4 276.8 s plus adapter/detection/volume/compose | `269b28b4`, `.dsh/runs/m8c/20261226-160936-269b-test-ext4-unit.Z8BKfUzR` |
+| `make test-ext4-mutations` | PASS, five clean images + six cuts + foreign journals | `22044c0d` (same product/tests/fixtures as final), `.dsh/runs/m8c/20261226-151634-frozen-test-ext4-mutations.eGUEG3Ej` |
+| `make test-ext4-stress` | PASS, 933.3 s | `269b28b4`, `.dsh/runs/m8c/20261226-171744-269b-test-ext4-stress.ikJGgziJ` |
+| `make test-ext4-concurrency` | PASS, equivalence 13.1 s + race ext4 2974.6 s | `269b28b4`, `.dsh/runs/m8c/20261226-173357-269b-test-ext4-concurrency.PI8Vf5fs` |
+| `make test-ext4-uninit-unit` | PASS, ext4 40.5 s | `269b28b4`, `.dsh/runs/m8c/20261226-171410-269b-test-ext4-uninit-unit.9tYjI3Bm` |
+| `make test-ext4-uninit-fixtures` | PASS | `269b28b4`, `.dsh/runs/m8c/20261226-171537-269b-test-ext4-uninit-fixtures.SlSTwRGe` |
+| `make test-ext4-uninit-mutations` | PASS, five cases | `269b28b4`, `.dsh/runs/m8c/20261226-171631-269b-test-ext4-uninit-mutations.pa4anUmN` |
+| `make test-ext4-uninit-vm` | PASS, 1 QEMU launch | `269b28b4`, `.dsh/runs/m8c/20261226-182437-269b-test-ext4-uninit-vm.YyHGkJHN` |
+| `make test-ext4-uninit-roundtrip` | PASS, 6 QEMU launches | `269b28b4`, `.dsh/runs/m8c/20261226-182910-269b-test-ext4-uninit-roundtrip.rmCxx8T1` |
+| `make test-ext4-xattr-unit` | PASS, ext4 272.0 s across the suite | `269b28b4`, `.dsh/runs/m8c/20261226-184137-269b-test-ext4-xattr-unit.76YMpjgn` |
+| `make test-ext4-xattr-fixtures` | PASS | `269b28b4`, `.dsh/runs/m8c/20261226-184818-269b-test-ext4-xattr-fixtures.YZOcQDu8` |
+| `make test-ext4-xattr-mutations` | PASS, 5 clean + 11 cuts | `269b28b4`, `.dsh/runs/m8c/20261226-184858-269b-test-ext4-xattr-mutations.hoqXiSH9` |
+| `make test-ext4-xattr-vm` | PASS | `269b28b4`, `.dsh/runs/m8c/20261226-185142-269b-test-ext4-xattr-vm.svT4F9Iw` |
+| `make test-ext4-xattr-roundtrip` | PASS | `269b28b4`, `.dsh/runs/m8c/20261226-195851-269b-test-ext4-xattr-roundtrip.rDUtpjdj` |
+| `make test-ext4-orphan-unit` | PASS, ext4 7.6 s | `269b28b4`, `.dsh/runs/m8c/20261226-184649-269b-test-ext4-orphan-unit.YkTUToq1` |
+| `make test-ext4-orphan-fixtures` | PASS | `269b28b4`, `.dsh/runs/m8c/20261226-184733-269b-test-ext4-orphan-fixtures.H63Nb2aI` |
+| `make test-ext4-orphan-mutations` | PASS, 2 clean + 5 cuts | `269b28b4`, `.dsh/runs/m8c/20261226-185026-269b-test-ext4-orphan-mutations.zKvacmMj` |
+| `make test-ext4-orphan-vm` | PASS | `269b28b4`, `.dsh/runs/m8c/20261226-185604-269b-test-ext4-orphan-vm.XkdhNpp6` |
+| `make test-ext4-orphan-roundtrip` | PASS | `269b28b4`, `.dsh/runs/m8c/20261226-200542-269b-test-ext4-orphan-roundtrip.VU0KUKJl` |
+| `make test-ext4-read-restart` | PASS, active readers revoked/reopened for volume, block and driver faults | `269b28b4`, `.dsh/runs/m8c/20261226-201223-269b-test-ext4-read-restart.8Aap6fUR` |
+| `make test-ext4-rw` | **FAIL, mandatory gate not passed**; three candidate attempts stopped at the held-descriptor wait after the block fault | attempts on `269b28b4`: `20261226-161504-269b-test-ext4-rw.Nd7aLhqi`, `20261226-163240-269b-test-ext4-rw-attempt2.nRkt1DYh`, `20261226-190247-269b-test-ext4-rw-attempt3.lVE79bvG`; see diagnosis below |
+
+`make test-ext4-mutations` was recorded on `22044c0d`; `24eb9e35` and
+`269b28b4` differ only in `tests/boot/ext4-sparse-super2.sh` and
+`tools/ext4fixture/check-sparse-super2-handoff-transitions.sh`, neither of
+which is an input to that gate. The sparse unit, fixtures, lint, docs,
+resource-policy and concurrency-audit results were taken on `22044c0d`
+whose Go product, Go tests, fixtures and Make wiring are identical to
+`269b28b4` apart from the two script-only fixes above; the later gates
+were rerun on `269b28b4`.
+
+### C01–C10 acceptance evidence
+
+- **C01 PASS**: 19 fixtures with independent raw checker, `e2fsck -fn`, and
+  provenance in `sparse-super2-fixtures.{tsv,txt}`; covers zero/one/two
+  backups, small-group collapse, terminal partial backup group, explicit
+  group 10 outside classic sparse, both sparse bits with 3 reserved GDT
+  blocks, non-sparse and classic controls, flex foreign metadata in backup
+  group 1 and orphan_file combination.
+- **C02 PASS**: host negotiation/mount tests and both-profile real VM mounts
+  for `[1,7]`, `[1,10]`, `[0,0]`, `[0,1]`, reversed encodings,
+  both-bits with `sparse_super2` precedence, non-sparse dense backups and
+  read-only zero-write checks; journal-mode refusals preserved in unit
+  gate. Superseded M8b refusals were replaced, not disabled.
+- **C03 PASS**: clean corrupt geometry tests assert `KindCorrupt`, specific
+  reasons, zero device writes and unchanged bytes for out-of-range and raw
+  `0xFFFFFFFF` slots, duplicate nonzero slots, truncated final partial
+  span, reserved-GDT overflow, metadata overlap, protected backup metadata
+  bits and `BLOCK_UNINIT` free-count mismatch; post-replay refusal tests
+  bound permitted replay writes separately.
+- **C04 PASS**: independent placement/allocation tests cover backup groups
+  1, 7, 5, 10 and flex backup group 1, non-backup groups 3/5 usable at
+  their first block despite classic sparse, zero/one-backup cases, 4096-block
+  lazy first use, synthetic lazy backup group, reserved/GDT spans,
+  allocation/free/reuse, padding and group/global accounting; protected
+  metadata cannot be allocated or freed as data.
+- **C05 PASS**: cross-group create/write/rename/truncate/unlink/sync/clean
+  unmount/RW remount, xattr and orphan_file combinations, ENOSPC/abort/
+  credit rollback and retry; primary checksums/counts valid, backups
+  byte-identical to the mkfs snapshot, GDT_CSUM-only has no primary
+  checksum claimed.
+- **C06 PASS**: deterministic old/committed cuts for both profiles from
+  actual descriptor/commit/flush/home events; host tests cover landed and
+  torn prefixes, predeclared manifests, interrupted active replay and
+  repeated recovery; mutation checker independently replays raw cuts with
+  pinned e2fsck, verifies debugfs trees, raw hash equality and clean
+  repeated recovery. No backup-maintenance boundary exists because backups
+  are not written.
+- **C07 PASS** for the tested cases: CRC32C torn primary recovers from a
+  committed journal copy and revalidates slots before ordinary writes;
+  missing/invalid journal and unusable bootstrap geometry refused;
+  replay-restored slots and post-replay duplicate-slot refusal bounded;
+  GDT_CSUM-only structural corruption detected, self-consistent altered
+  primary/bitmap limitation recorded by test.
+- **C08 PASS**: real backup block 4096 (`-B 4096`) repair exits 1 on a
+  disposable damaged copy, then `e2fsck -fn` clean and debugfs manifest
+  match for both profiles; wrong-location `-b 8192` exits 8 and leaves the
+  copy unclean; no-backup `sparse2-zero` `-b 2048` exits 8; damaged raw
+  copies are preserved. GoOS recovery is not inferred from this external
+  repair.
+- **C09 PASS**: Linux 6.12 → GoOS → Linux → GoOS VM handoff on both
+  profiles with actual lazy first-use transitions (linux1 groups 2,3,5;
+  linux2 groups 6,7,8,9), clean `e2fsck -fn` at every boundary, backup
+  groups 1 and 10 intact, dirty raw cut preserved, GoOS recovery, external
+  backup recovery and separate clean remount. Checker transition tables
+  verify expected geometry and lazy changes rather than accepting a
+  pass-through image.
+- **C10 INCOMPLETE**: classic/non-sparse, M8b lazy/first-use/rollback and
+  roundtrip, xattr/orphan host/fixture/mutation/VM/roundtrip, extension
+  RW, concurrency and stress gates pass; docs and ADR were updated; QA and
+  fresh reviewer verdicts are recorded below after their final reports.
+  The mandatory `make test-ext4-rw` gate did not pass within the three-run
+  candidate budget, so C10 and the milestone are not complete.
+
+### The unresolved `test-ext4-rw` failure
+
+All three candidate attempts (`269b28b4`; same inputs and build) passed
+boot, mounts, shell writes, VFS restart and the transition into the
+`held_fault block` stage, and failed only the assertion "the held
+descriptor after fault block never finished": `abi-probe hold` printed
+`hold opened` before the fault, the recovered volume served the shell
+payload at token 40, but neither `hold stale rejected` nor `hold reopened`
+appeared before the 900 x 0.5 s wait expired. No fatal marker or
+`CLOCK_CALIBRATION_FAILED` occurred.
+
+Three bounded one-QEMU diagnostics separated the failure from M8c code:
+`/tmp/ext4-rw-hold2.sh` (same script/ISO, only the hold sleep changed
+40→2) passed the whole guest script (`20261226-164919-hold2-diagnostic.IptGVo2y`,
+rc 0). `/tmp/ext4-rw-hold40-nofault.sh` (hold 40 s, fault command replaced
+by the marker echo) still did not finish in the 450 s wait
+(`20261226-165532-hold40-nofault.dtM4WQQb`, rc 1, wall 804 s).
+`/tmp/ext4-rw-hold2-nofault.sh` (hold 2 s, no fault, 60 s wait) printed
+`hold stale accepted`, proving the short timer wake path works
+(`20261226-170952-hold2-nofault.9kuodbN8`, expected diagnostic rc 1). The
+40 s in-guest sleep therefore exceeds the harness wait under the current
+TCG/host load even without a fault or VFS restart, while M8c changes no
+kernel, timer, VFS or process code (its product diff is limited to
+`userspace/ext4/{features,group,alloc}.go`). The old M8b pass at
+`.dsh/runs/m8b/20261225-181700-verify-ext4-rw2` is historical evidence on
+`c3903fa8`, not a pass for M8c. A baseline attempt in a fresh `ea27f3a8`
+worktree was cancelled while its cold userspace build was still running
+after ~40 minutes, before any ISO or QEMU launch; it is NOT RUN/INVALID
+and does not establish a baseline result. The candidate retry budget of
+three expensive runs for this gate is exhausted; no timeout, sleep,
+product code or test expectation was changed to make it pass. The next
+discriminating action is one rerun of `make -j4 test-ext4-rw` on a host
+where the 40 s guest sleep completes within the existing wait (or an
+explicit maintainer decision to raise the retry budget); until then this
+mandatory gate is FAIL/INCOMPLETE, not PASS.
+
+### Static analysis
+
+`PATH=/usr/local/go/bin:/opt/tinygo/bin:$PATH python3 "$HOME/.dsh/skills/goos-pvs/run.py" isolated`
+ran on clean frozen candidate `22044c0d` (tracked-file snapshot, GOWORK=off,
+go1.25.5 darwin/arm64). Report:
+`build/pvs/20261226T115927Z-isolated-k27dbito/PVS-Studio.local.json` (run
+evidence `.dsh/runs/m8c/20261226-145927-pvs-isolated.JQfmUYlV`; an earlier
+attempt failed the runner preflight because Go was not on `PATH`, recorded
+in `20261226-145924-pvs-isolated.GmXgQscR`, no scan/report). The scan
+covered 1,228 unique host Go project paths, with 0 package errors, 0 SSA
+errors, 0 blank paths, 0 read failures and 0 outside entries; technical
+diagnostics were 0 and analyzer exit 1 indicated findings. Compared with
+the isolated base report for `ea27f3a8`
+(`build/pvs/20261226T104722Z-isolated-e80n__gz`, 1,223 paths, 22 records):
+the candidate had 24 records and 22 paths. Four new style-level warnings
+are in new QA test code: V8005 at `qa_sparse_super2_alloc_test.go:125` and
+`:128` (equivalent if/else branches calling the same helper) and V8009 at
+`qa_sparse_super2_helpers_test.go:289` and `:293` (equivalent switch
+branches). They are test-helper findings, not production behavior and were
+not suppressed. The only changed-path production warning is the
+pre-existing V8022 on the unused `group` parameter in `verifyBitmaps`,
+which moved from `group.go:371` to `:414` with the added lines; no new
+production-code warning was reported. PVS is host Go analysis only and
+does not certify TinyGo target builds, assembly, UEFI or VM behavior; the
+new `.sh`/`.py`/fixture inputs are outside the Go report scope and get
+direct fixture/checker coverage instead.
+
+### Independent closure
+
+QA C01–C10 audit and the fresh dept-review verdicts are recorded here
+after their reports. The final validation record is a documentation-only
+delta on the tested code candidate `269b28b4`; no product, test, fixture,
+script or Makefile byte changed after that candidate. Earlier script-only
+fixes after `22044c0d` are classified in the gate table.
+
+Known limits not hidden by the results: GDT_CSUM-only cannot detect all
+plausible primary, bitmap or journal corruption; reversed distinct slots
+are accepted unordered while duplicate nonzero slots are rejected more
+strictly than Linux; `sparse_super2` + `resize_inode` with nonzero
+reserved GDT is verified by a pinned fixture with both sparse bits set,
+while GoOS does not resize; backups are intentionally not mirrored and are
+not an automatic recovery path; 1/2 KiB RW, large_dir/M8d, MMP/M8e,
+persistent-root changes and full release/M14 suites remain out of scope.
