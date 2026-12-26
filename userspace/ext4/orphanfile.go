@@ -12,8 +12,8 @@ package ext4
 // filesystem seed, the inode number and its generation. It is chained over the
 // physical block number as a little-endian 64-bit value and then the slot
 // bytes, as Linux and e2fsprogs compute it. Without metadata_csum there is no
-// checksum to verify or maintain; a read-only mount of such a volume skips it,
-// while a writable mount requires metadata_csum in its feature negotiation.
+// checksum to verify or maintain; the magic still validates every block on
+// both checksum profiles, and sealing leaves the checksum field untouched.
 
 const (
 	// maxOrphanFileBlocks bounds the orphan file this implementation accepts.

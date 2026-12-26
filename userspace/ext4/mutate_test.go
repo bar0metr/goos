@@ -137,7 +137,7 @@ func TestMutationNeedsWritableMount(t *testing.T) {
 	wantKind(t, fs.Pin(root(t, fs)), KindReadOnly)
 	_, err = Mount(&scratchDevice{data: device.data}, Options{Writable: true})
 	wantKind(t, err, KindInvalid)
-	for _, name := range []string{"legacy", "blockmap-1k"} {
+	for _, name := range []string{"blockmap-1k"} {
 		if _, err := mountScratch(&scratchDevice{data: fixture(t, name).data}, testClock()); err == nil {
 			t.Fatalf("%s mounted for mutation outside the writable profile", name)
 		}

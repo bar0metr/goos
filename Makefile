@@ -661,6 +661,11 @@ test-all:
 	$(MAKE) test-ext4-orphan-vm
 	$(MAKE) test-ext4-orphan-mutations
 	$(MAKE) test-ext4-orphan-roundtrip
+	$(MAKE) test-ext4-uninit-unit
+	$(MAKE) test-ext4-uninit-fixtures
+	$(MAKE) test-ext4-uninit-vm
+	$(MAKE) test-ext4-uninit-mutations
+	$(MAKE) test-ext4-uninit-roundtrip
 	$(MAKE) lint
 	$(MAKE) docs
 	$(MAKE) test-incremental
@@ -719,6 +724,11 @@ release-check:
 	$(MAKE) test-ext4-orphan-vm
 	$(MAKE) test-ext4-orphan-mutations
 	$(MAKE) test-ext4-orphan-roundtrip
+	$(MAKE) test-ext4-uninit-unit
+	$(MAKE) test-ext4-uninit-fixtures
+	$(MAKE) test-ext4-uninit-vm
+	$(MAKE) test-ext4-uninit-mutations
+	$(MAKE) test-ext4-uninit-roundtrip
 	$(MAKE) test-incremental
 	$(MAKE) test-crypto-frames
 	$(MAKE) test-storage-stress
@@ -1092,6 +1102,39 @@ test-ext4-orphan-vm:
 test-ext4-orphan-roundtrip:
 	@$(MAKE) --no-print-directory iso system-tree VALIDATION=1
 	@MEMORY=$(MEMORY) tests/boot/ext4-orphan-roundtrip.sh $(ISO) $(OVMF_CODE) $(BUILD_DIR)/ext4-orphan-roundtrip
+
+.PHONY: test-ext4-uninit-unit test-ext4-uninit-fixtures test-ext4-uninit-mutations test-ext4-uninit-vm test-ext4-uninit-roundtrip
+# M8b GDT_CSUM/CRC16 writer (ADR 0238): negotiation, CRC16 vectors, lazy
+# group flags and bitmaps, first-use allocation, stale inode safety, journal
+# checksum refusals, ENOSPC/credits rollback and deterministic crash cuts.
+test-ext4-uninit-unit:
+	$(BUILD_ENV) go test -count=1 -timeout 20m -run '^(TestQAUninit.*|TestFeatureMatrix(Document|Unique)|TestNegotiateOrder|TestSuperblockRefusals|TestCheckerAcceptsFixtures|TestStatus|TestWritableMountRefused|TestMutationNeedsWritableMount|TestAcceptanceXattrReadOnlyAndNoPromotion|TestQAOrphanGateCombinations|TestGroupDescriptorChecks|TestBitmapChecksum|TestJournalFeatureValidation)$$' ./userspace/ext4 ./userspace/ext4vol ./userspace/cmd/ext4
+
+# Pinned uninit-32, uninit-wide, uninit-control, uninit-orphan and
+# uninit-seed fixtures: raw profiles, real lazy flags, geometry, e2fsck -fn.
+test-ext4-uninit-fixtures:
+	tools/ext4fixture/check-uninit-fixture.sh
+
+# Exported GDT_CSUM clean and deterministic crash-cut images checked by
+# pinned e2fsprogs: e2fsck -fn clean, -fy on a copy of the raw cut, debugfs
+# tree equality and repeated recovery.
+test-ext4-uninit-mutations:
+	$(BUILD_ENV) tools/ext4fixture/check-uninit-mutations.sh
+
+# M8b guest interoperability gate: GoOS first-use allocation on 32-byte and
+# 128-byte GDT_CSUM partitions plus metadata_csum control, then pinned
+# debugfs/e2fsck -fn on the clean extracted images.
+test-ext4-uninit-vm:
+	@$(MAKE) --no-print-directory iso system-tree VALIDATION=1
+	@MEMORY=$(MEMORY) tests/boot/ext4-uninit.sh $(ISO) $(OVMF_CODE) $(BUILD_DIR)/ext4-uninit
+	@tools/ext4fixture/check-uninit.sh $(BUILD_DIR)/ext4-uninit
+
+# Linux 6.12 -> GoOS -> Linux 6.12 -> GoOS uninit_bg handoff, then a raw
+# dirty GoOS cut recovered by GoOS and e2fsck, with pinned checkers at each
+# clean boundary.
+test-ext4-uninit-roundtrip:
+	@$(MAKE) --no-print-directory iso system-tree VALIDATION=1
+	@MEMORY=$(MEMORY) tests/boot/ext4-uninit-roundtrip.sh $(ISO) $(OVMF_CODE) $(BUILD_DIR)/ext4-uninit-roundtrip
 
 test-ext4-read-restart:
 	@$(MAKE) --no-print-directory iso system-tree VALIDATION=1 EXT4_RESTART_GATE=1

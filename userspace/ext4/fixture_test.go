@@ -568,18 +568,14 @@ func TestStatus(t *testing.T) {
 		t.Fatalf("canonical profile negotiated %v: %s", status.Negotiation.Support, status.Negotiation.Reason)
 	}
 	legacy := mount(t, fixture(t, "legacy")).Status()
-	if legacy.Negotiation.Support != ReadOnly || !strings.Contains(legacy.Negotiation.Reason, "uninit_bg") {
+	if legacy.Negotiation.Support != ReadWrite {
 		t.Fatalf("legacy profile negotiated %v: %s", legacy.Negotiation.Support, legacy.Negotiation.Reason)
 	}
 }
 
 func TestWritableMountRefused(t *testing.T) {
-	_, err := Mount(fixture(t, "legacy"), Options{Writable: true, Clock: testClock()})
-	if KindOf(err) != KindReadOnly {
-		t.Fatalf("writable mount of the legacy profile: %v", err)
-	}
 	// memDevice refuses writes, so the journal superblock write fails.
-	_, err = Mount(fixture(t, "canonical"), Options{Writable: true, Clock: testClock()})
+	_, err := Mount(fixture(t, "canonical"), Options{Writable: true, Clock: testClock()})
 	if KindOf(err) != KindIO {
 		t.Fatalf("writable mount of a read-only device: %v", err)
 	}

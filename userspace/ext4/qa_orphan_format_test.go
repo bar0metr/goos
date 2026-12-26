@@ -296,6 +296,10 @@ func TestQAOrphanGateCombinations(t *testing.T) {
 		for group := 0; group < groups; group++ {
 			gd := (first+1)*blockSize + group*descSize
 			putLE16(data[gd+0x12:], le16(data, gd+0x12)&^0x3)
+			putLE16(data[gd+0x1C:], 0)
+			if descSize >= 64 {
+				putLE16(data[gd+0x32:], 0)
+			}
 		}
 		qaResealSuperblockData(data)
 		dev := &scratchDevice{data: append([]byte(nil), data...)}

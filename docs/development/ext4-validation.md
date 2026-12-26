@@ -32,8 +32,15 @@ KVM on the same node.
 | `make test-ext4-orphan-mutations` | exported clean and crash-cut orphan_file images: preserved raw hashes, pinned `e2fsck -fy` recovery, clean `-fn`, debugfs tree match and repeated replay | host, Docker |
 | `make test-ext4-orphan-vm` | writable orphan_file partitions, native namespace operations, Linux `abi-probe ext4-rw` live handles, read-only remount and clean unmount; extracted images checked by pinned `debugfs` and `e2fsck -fn` | TCG, Docker |
 | `make test-ext4-orphan-roundtrip` | GoOS, real Linux 6.12 guest and GoOS again on orphan_file partitions with pinned `debugfs` and `e2fsck -fn` at every clean handoff | TCG, Docker |
+| `make test-ext4-uninit-unit` | CRC16 profile negotiation, descriptor vectors and sizes, lazy group flags/bitmaps, protected metadata bits, first-use allocation, stale inode safety, journal-mode refusals, ENOSPC/credits rollback and deterministic crash cuts | host |
+| `make test-ext4-uninit-fixtures` | pinned `uninit-32`, `uninit-wide`, `uninit-control`, `uninit-orphan` and `uninit-seed` raw profiles, flags, geometry, provenance and `e2fsck -fn` | host, Docker |
+| `make test-ext4-uninit-mutations` | exported clean and deterministic crash-cut GDT_CSUM images checked by pinned `e2fsck -fn`/`-fy` and `debugfs`, raw preservation and repeated recovery | host, Docker |
+| `make test-ext4-uninit-vm` | GoOS first-use allocation on 32-byte and wide GDT_CSUM partitions plus CRC32C control, Linux `abi-probe ext4-rw`, read-only remount, pinned `debugfs`/`e2fsck -fn` | TCG, Docker |
+| `make test-ext4-uninit-roundtrip` | Linux 6.12 → GoOS → Linux → GoOS handoff on GDT_CSUM partitions, clean pinned checks, then raw dirty cut and GoOS/e2fsck recovery | TCG, Docker |
 
-`test-all` and `release-check` run the five `test-ext4-xattr-*` gates and the five `test-ext4-orphan-*` gates: unit, fixtures, VM, mutations and roundtrip.
+`test-all` and `release-check` run the five `test-ext4-xattr-*` gates, the five
+`test-ext4-orphan-*` gates and the five `test-ext4-uninit-*` gates: unit,
+fixtures, VM, mutations and roundtrip.
 `test-all` and `release-check` run `test-ext4-concurrency`, including its
 `test-ext4-read-equivalence` prerequisite, alongside the pre-M3 host and TCG
 gates. `release-check` also runs `test-ext4-read-restart` after `test-ext4-rw`.
@@ -279,6 +286,381 @@ all five crash cuts, including `truncate-00`; raw cuts remained
 recovery-required and preserved, recovered trees matched GoOS manifests,
 clean `-fn` passed and repeated replay was idempotent. Full package, stress,
 race, ISO, QEMU and VM gates remain not rerun on the corrective revision.
+
+## M8b uninit_bg results
+
+M8b landed on `feat/ext4-uninit-bg` from `main` at `8cef6851` (M8a PR
+#149). Commit `9edf06ae` carries the product code, five pinned fixtures,
+QA tests, script gates, ADR 0238, feature-matrix documentation and Make
+wiring. Commit `c3903fa8` corrects the pinned Linux kernel SHA-256 in the
+roundtrip helper and its reference documentation; the truncated value
+failed before QEMU started. Production, test and fixture inputs are
+identical in both commits. Commit `56356728` added the first validation
+record. Independent QA and review then found two acceptance gaps and
+three coverage defects: read-only `sparse_super2` placement was validated
+with the classic `sparse_super` rule, and B07 lacked a writable remount
+with a subsequent allocation; negative tests also allowed dropped failure
+reasons, the 64-bit unchecksummed crash log lacked independent e2fsck
+replay, and the container partial-group assertion was tautological.
+Commit `bdb5f42b` parses `s_backup_bgs[2]` for read-only sparse_super2
+validation without enabling writes, adds three pinned controls and
+strengthens the B04/B05/B06/B07/B08 evidence. The production diff from the
+earlier gates is limited to the sparse_super2 branch; prior gate evidence
+on `9edf06ae` and `c3903fa8` remains applicable to fixtures without that
+feature, and the affected host gates and mutation checker were rerun on
+`bdb5f42b`. Host gates used Go 1.25.5 and TinyGo 0.42.0
+from `/opt/tinygo/bin`; the repository-local patched goroutine TinyGo root
+must stay off `PATH` for normal builds. Host Docker checks used the pinned
+Alpine 3.22.6 e2fsprogs 1.47.2 image, and TCG guests used QEMU 11.1.3 (the
+toolchain check accepts it with a warning against 11.0.1) and Linux
+6.12.115-0-virt. The validation ISO built for the VM gates had SHA-256
+`c05b7afa629db0356baebf0370a1cc7a23baef5a6c1ca7a55b71fb7a5ca49d73`.
+
+| Gate | Result | Evidence run |
+|---|---|---|
+| `make test-ext4-uninit-unit` | pass, 13 s; negotiation, vectors, mount/group refusal, allocation, rollback, journal mode, crash cuts | `.dsh/runs/m8b/20261225-001500-verify-uninit-unit` |
+| `make test-ext4-uninit-fixtures` | pass; five profiles, real lazy flags, geometry, provenance hashes, pinned `e2fsck -fn` | `.dsh/runs/m8b/20261225-001600-verify-uninit-fixtures` |
+| `make test-ext4-uninit-mutations` | pass; clean GDT_CSUM export and one deterministic crash cut checked by pinned `e2fsck`/`debugfs`, raw preserved | `.dsh/runs/m8b/20261225-001700-verify-uninit-mutations` |
+| `make test-ext4-uninit-vm` | pass, 328 s on `9edf06ae`; GoOS first-use on 32-byte/wide GDT_CSUM plus CRC32C control, Linux `abi-probe ext4-rw`, read-only remount, pinned checks; QEMU launches 2 in this gate (clock-invalid boot plus pass) | `.dsh/runs/m8b/20261225-003300-verify-uninit-vm3` |
+| `make test-ext4-uninit-roundtrip` | pass, 934 s on `c3903fa8`; Linux 6.12 → GoOS → Linux → GoOS, six QEMU launches, clean handoffs, dirty cut and recovery | `.dsh/runs/m8b/20261225-005500-verify-uninit-roundtrip2` |
+| `make test-ext4-unit` | pass, 209 s on `9edf06ae`; production/test/fixture inputs identical to `c3903fa8` | `.dsh/runs/m8b/20261225-001800-verify-ext4-unit` |
+| `make test-ext4-mutations` | pass, 674 s; five clean images, six crash cuts, foreign journal checks | `.dsh/runs/m8b/20261225-005000-verify-ext4-mutations` |
+| `make test-ext4-rw` | pass, 1281 s; QEMU boot, shell/VFS/block/driver restarts, volume crashes, Linux `abi-probe ext4-rw`, clean/dirty image checks | `.dsh/runs/m8b/20261225-181700-verify-ext4-rw2` |
+| `make test-ext4-stress` | pass, 1131 s; 3000 random-damage rounds, power cuts, xattr crash cuts | `.dsh/runs/m8b/20261225-183500-verify-ext4-stress` |
+| `make test-ext4-concurrency` | pass, 3184 s wall; equivalence 14.461 s + 0.410 s, race `userspace/ext4` 3111.916 s and `userspace/cmd/ext4` 1.401 s | `.dsh/runs/m8b/20261225-185500-verify-ext4-concurrency` |
+| `make test-ext4-xattr-unit` | pass, 382 s; includes full `userspace/ext4` package | `.dsh/runs/m8b/20261225-004820-verify-xattr-unit` |
+| `make test-ext4-xattr-fixtures` | pass, 64 s | `.dsh/runs/m8b/20261225-010000-verify-xattr-fixtures` |
+| `make test-ext4-xattr-mutations` | pass, 134 s; five clean images and eleven crash cuts | `.dsh/runs/m8b/20261225-010000-verify-xattr-mutations` |
+| `make test-ext4-xattr-vm` | pass, 340 s; native/Linux xattrs, shared COW/free and pinned image check | `.dsh/runs/m8b/20261225-194800-verify-xattr-vm` |
+| `make test-ext4-xattr-roundtrip` | pass, 628 s; GoOS → Linux 6.12 → GoOS with pinned checks | `.dsh/runs/m8b/20261225-200200-verify-xattr-roundtrip` |
+| `make test-ext4-orphan-unit` | pass, 51 s | `.dsh/runs/m8b/20261225-005500-verify-orphan-unit` |
+| `make test-ext4-orphan-fixtures` | pass, 75 s | `.dsh/runs/m8b/20261225-010200-verify-orphan-fixtures` |
+| `make test-ext4-orphan-mutations` | pass, 99 s; two clean images and five crash cuts | `.dsh/runs/m8b/20261225-010300-verify-orphan-mutations` |
+| `make test-ext4-orphan-vm` | pass, 412 s; orphan_file mounts, live handles, RO check and pinned checker | `.dsh/runs/m8b/20261225-195500-verify-orphan-vm` |
+| `make test-ext4-orphan-roundtrip` | pass, 640 s; GoOS → Linux 6.12 → GoOS with pinned checks | `.dsh/runs/m8b/20261225-201500-verify-orphan-roundtrip` |
+| `make lint`, `make docs`, `make test-resource-policy`, `make test-concurrency-audit` | pass on `c3903fa8` in 57 s, 53 s, 40 s and 42 s; 298 resource bounds, 996 package variables | `.dsh/runs/m8b/20261225-203000-final-lint`; `.dsh/runs/m8b/20261225-203000-final-docs`; `.dsh/runs/m8b/20261225-203000-final-test-resource-policy`; `.dsh/runs/m8b/20261225-203000-final-test-concurrency-audit` |
+| corrective `bdb5f42b`: `make test-ext4-uninit-unit` | pass; `userspace/ext4` package time 14.569 s in `output.log`, Make invocation wall time 54 s recorded by the runner ledger (that earlier run has no `timing.txt`); sparse_super2 RO controls, non-flex writable control, strict B06 reasons, B07 writable remount and partial-last-group allocation/reuse | `.dsh/runs/m8b/20261225-220000-verify-test-ext4-uninit-unit-fix` |
+| corrective `bdb5f42b`: `make test-ext4-uninit-fixtures` | pass, 70 s; eight fixtures including the three controls, SHA/provenance, partial geometry and pinned `e2fsck -fn` | `.dsh/runs/m8b/20261225-220000-verify-test-ext4-uninit-fixtures-fix` |
+| corrective `bdb5f42b`: `make test-ext4-uninit-mutations` | pass, 83 s; clean image plus 32-byte and 64-bit wide crash cuts independently replayed by pinned `e2fsck -fy`, clean `-fn`, debugfs tree and raw hashes | `.dsh/runs/m8b/20261225-220000-verify-test-ext4-uninit-mutations-fix` |
+| corrective `bdb5f42b`: `make test-ext4-unit` | pass, 280 s | `.dsh/runs/m8b/20261225-215500-verify-ext4-unit-fix` |
+| corrective `bdb5f42b`: `make test-ext4-mutations` | pass, 724 s; five clean images, six crash cuts, foreign journal checks | `.dsh/runs/m8b/20261225-220500-verify-ext4-mutations-fix` |
+
+The five primary committed M8b images were generated once with
+`tools/ext4fixture/make-uninit-fixtures.sh` and pinned e2fsprogs 1.47.2:
+`uninit-32` (GDT_CSUM, 32-byte descriptors), `uninit-wide` (GDT_CSUM +
+`64bit`, 128-byte descriptors), `uninit-control` (`metadata_csum` + `64bit`,
+128-byte descriptors), `uninit-orphan` (`uninit_bg` + `orphan_file`) and
+`uninit-seed` (`metadata_csum_seed`). Their flags, free counts, geometry,
+actual generation commands, tool pins, journal features and gzip hashes
+are in `uninit-fixtures.tsv` and `uninit-fixtures.txt`. The lazy fixtures
+contain real `BLOCK_UNINIT` and `INODE_UNINIT` groups without
+`INODE_ZEROED`, plus a partial last group; `uninit-control` has the matching
+CRC32C lazy layout. `mke2fs -d` copies the container build clock into inode
+change times, so rebuilds can differ in those timestamp bytes; the
+committed hashes in `SHA256SUMS` pin the reference bytes. Two rebuilds
+during development produced different gzip hashes in those timestamps only.
+
+`tools/ext4fixture/make-uninit-control-fixtures.sh` builds three separate
+pinned controls without rebuilding the five primary images:
+`sparse-super2` (`sparse_super2` + `metadata_csum` + `64bit`, backup groups
+1 and 7), `sparse-super2-gdt` (`sparse_super2` + `uninit_bg`, backup groups
+1 and 7) and `uninit-nonflex` (writable GDT_CSUM without `flex_bg`). The
+sparse_super2 images carry `BLOCK_UNINIT` groups 3 through 6; the classic
+sparse rule would reserve base metadata in groups 3 and 5, while the pinned
+`s_backup_bgs` places copies only in 1 and 7. Raw facts, commands and hashes
+are in `uninit-control-fixtures.tsv` and
+`uninit-control-fixtures.txt`. `check-uninit-fixture.sh` now checks eight
+images, their hashes and the partial last group from `s_blocks_count` and
+`s_blocks_per_group`.
+
+Requirement coverage maps to the gates as follows. B01 and B02 use the five
+fixtures, negotiation/mount tests and zero-write refusal assertions. B03
+uses independent CRC16 and CRC32C vectors for 32, 64, 128, 256, 512 and
+1024-byte descriptors, field-skip/zeroing and UUID/group/trailer coverage,
+32-to-1024 bound tests at parse time and checks after remount. B04 covers
+first block/inode allocation into real lazy groups independently and
+together, flags, counters, `itable_unused`, padding, stale inode slots,
+generation advance, subsequent allocations and last partial group
+allocation/free/reuse. B05 covers reserved inodes/blocks, primary/backup
+metadata, reserved GDT, cross-group flex metadata, the writable non-flex
+control and free-count-preserving protected-bit errors. B06 covers bad CRC
+plus independently resealed invalid counts, flags, pointers, overlaps and
+padding with specific expected diagnostics and zero device writes. B07
+covers ENOSPC, injected failure and credit exhaustion during first-use
+staging, rollback with earlier pending operations retained, sync,
+unmount, writable remount and allocation into the formerly lazy group.
+B08 covers deterministic first-use crash cuts around
+log/data/fences/commit/checkpoint/reclaim with torn writes, old or
+committed state, repeated replay and exported pinned-e2fsck recovery for
+32-byte and 64-bit 12-byte-tag crash logs. B09
+covers the Linux 6.12 → GoOS → Linux → GoOS handoff and dirty raw cut on
+32-byte and 128-byte GDT_CSUM images. B10 covers the CRC32C control,
+combined GDT_CSUM+orphan_file host test, GDT_CSUM xattr write test and the
+existing xattr, orphan, metadata, directory, extent, stress, race and RW
+regressions.
+
+Initial QA and review findings F-01 through F-05 are resolved in
+`bdb5f42b`: F-01 sparse_super2 RO regression, F-02 B07 remount proof,
+F-03 exact negative diagnostics, F-04 independent wide crash replay and
+F-05 partial-group checker. QA also identified the B04 partial-group and
+B05 non-flex control gaps, both covered by the new tests and controls.
+Failure and evidence notes: `test-ext4-uninit-vm` attempt 1 failed before
+any VM because the repository-local patched TinyGo root was placed on
+`PATH`; using `/opt/tinygo/bin` fixed `cryptocompat`. Its next attempt
+launched QEMU and failed during the known intermittent TCG clock
+calibration (`CLOCK_CALIBRATION_FAILED`, `INIT_EXIT 0x1`) before volume
+mount; that run is INVALID and its serial log is preserved in
+`.dsh/runs/m8b/20261225-002200-verify-uninit-vm2/serial-invalid-clock.log`.
+The third attempt passed. `test-ext4-uninit-roundtrip` attempt 1 failed
+before QEMU because its helper constant carried a truncated kernel hash;
+`c3903fa8` corrected the helper and the reference document. The first
+`test-ext4-rw` run after all other gates had started was interrupted by a
+user-requested pause at the block-restart held-descriptor stage; its serial
+log is preserved in
+`.dsh/runs/m8b/20261225-010500-verify-ext4-rw/serial-interrupted-pause.log`,
+its outcome is INVALID for acceptance, and the rerun passed. Across the
+whole M8b verification there were 18 QEMU launches: one INVALID clock boot,
+one paused `test-ext4-rw` attempt, and 16 launches inside passing gates.
+No product assertion failed after the focused development fixes; the
+focused fixes covered test/harness syntax, oracle checksum assumptions,
+the kernel hash constant, fixture provenance and checker allowances.
+Independent closure audits completed on `1f034466`: QA re-audit returned
+PASS after confirming B04, B05, B07 and F-01 through F-05; the fresh
+dept-review returned PASS on recheck, with all five findings closed and no
+residual blocker. The reviewer's remaining notes are limits, not defects:
+no dedicated CRC16 HTree split or depth greater than one extent writer
+test exists, those writers retain their `HasMetadataCsum` guards, and the
+B07 retry asserts that the retry group's lazy flags cleared rather than
+recording that it is the same group that the aborted call selected.
+
+Known M8b limits: the exported mutation gate checks a clean control and
+four deterministic first-use cuts (incomplete and committed, for the
+32-byte and wide 64-bit tag widths); the broader crash cases run in memory
+with raw-image equality, landed prefix cuts and repeated-replay assertions.
+The dirty-cut checker for the roundtrip
+preserves and flags `needs_recovery` without reading files through
+`debugfs`; the recovered image proves the tree. The GDT_CSUM profile has no
+checksum over journal records, bitmaps, inodes, directories, extents,
+xattrs or the primary superblock; CRC16 protects group descriptors only.
+Linux `journal_checksum` (compat CRC32 v1) and checksummed v2/v3 journals
+on GDT_CSUM-only volumes are refused for writable mounts; clean read-only
+mounts remain readable. Both checksum bits together and
+`metadata_csum_seed` without `metadata_csum` remain read-only. The new
+sparse_super2 branch affects read-only placement validation only; the
+earlier VM, stress, race, xattr and orphan gates on fixtures without
+`sparse_super2` were not rerun after `bdb5f42b` because their production
+path is unchanged by that branch, while the corrected host and mutation
+gates above were rerun. No small block RW, sparse_super2 writing,
+`large_dir`, MMP, persistent-storage, DAC or IPC work is included.
+CRC16 HTree split and depth greater than one extent writes have no
+dedicated profile-specific runtime test; the existing checksum guards
+cover those writes by source inspection.
+
+### Corrective verification (GOOS-M8b-Corrective)
+
+Tested candidate `3a51c1389b6f1ad63eef6527eadcad230c90492d` (tree
+`d87782302c63d8841af803f0fc1f28da819a1e42`) continues `feat/ext4-uninit-bg`
+from `5c8801ce`, baseline `8cef6851`. It changes only
+`userspace/ext4/qa_uninit_*_test.go` and three `tools/ext4fixture` checkers;
+no production, fixture or Make input differs from `bdb5f42b` through
+`5c8801ce`, so the earlier VM, stress, race, xattr, orphan and policy
+evidence stays applicable. This validation record is a docs-only commit on
+top of the tested candidate. The corrective commits are local until the
+authorized push after successful QA and review. The reviewed docs-only HEAD
+is `3244fb5b8b897bd291c5f2a3785a6e27bfa7f4d9`; adding the closure verdicts
+and documentation corrections below creates the final docs-only HEAD, whose
+exact SHA is recorded in the closure verdict artifact and final report.
+
+| Check on corrective candidate | Result | Evidence run |
+|---|---|---|
+| Pre-freeze targeted R1/R2/B07 Go tests (dirty working tree on `5c8801ce`; same final test source as `3a51c138`) | pass; `userspace/ext4` package 26.875 s, runner-ledger wall 35 s (no `timing.txt` in that early run); crash cuts both widths, interrupted replay, lost-commit control, both B07 tests; candidate attribution for these tests comes from the frozen unit run below | `.dsh/runs/m8b/20261225-223200-corrective-targeted2` |
+| `make -j4 test-ext4-uninit-unit` | pass; package `userspace/ext4` 43.116 s, `ext4vol` 0.496 s, `cmd/ext4` 0.495 s in `output.log`; Make wall 83 s in `timing.txt` | `.dsh/runs/m8b/20261225-232500-corrective-frozen-unit` |
+| `make -j4 test-ext4-uninit-mutations` | pass; wall 89 s, export `go test` 2.945 s; five fixed cases and all pinned checks | `.dsh/runs/m8b/20261225-232700-corrective-frozen-mutations` |
+| `tools/ext4fixture/check-uninit-mutations-negative.sh` | pass; genuine exports verified first, ten negative controls each exit nonzero with intended diagnostic; wall 845 s | `.dsh/runs/m8b/20261225-232000-corrective-frozen-negative` |
+| `tools/ext4fixture/check-uninit-handoff-transitions.sh build/ext4-uninit-roundtrip` | pass; 14 saved stage images hash-verified and unmodified, real transitions and placement proven; wall 218 s | `.dsh/runs/m8b/20261225-233400-corrective-frozen-b09` |
+| `make lint`, `make docs`, `make test-resource-policy`, `make test-concurrency-audit` | pass on the tested candidate in 64, 56, 42 and 43 s | `.dsh/runs/m8b/20261225-234500-corrective-frozen-{lint,docs,test-resource-policy,test-concurrency-audit}` |
+| `make lint`, `make docs`, `make test-resource-policy`, `make test-concurrency-audit` | pass on reviewed docs HEAD `3244fb5b` in 13, 12, 12 and 8 s; no production, test, checker or fixture delta from tested candidate | `.dsh/runs/m8b/20261225-235500-corrective-final-{lint,docs,test-resource-policy,test-concurrency-audit}` |
+
+#### R1: committed first-use replay on both journal tag widths
+
+Fresh writable mounts of `uninit-32` and `uninit-wide` ran one target
+transaction: `Mkdir("qa-crash-export")`, `Create("payload")`,
+`WriteFile(21 bytes)` then one `Sync`. The target sequence is `2` in both
+widths. `uninit-32` uses 32-byte descriptors and 8-byte unchecksummed
+JBD2 tags (`journal_incompat=1`); `uninit-wide` uses 128-byte descriptors
+and 12-byte tags (`journal_incompat=3`); both have `journal_csum=0`.
+The target event window is `[T0,T1)=[9,30)` in both widths. The ordered
+events are: payload data block 16385 at home; target descriptor at log
+block 8196 with its eight metadata copies; first flush `F1=19`; commit
+block at log block 8205, event 20; second flush `F2=21`; sorted home
+metadata writes to eight blocks at events 22 through 29; `Sync` returns
+at 30. Unmount and reclaim events at indices 30 through 41 (42 is the
+exclusive end offset used for cuts) are outside the target
+window. The eight target metadata blocks are
+`{0,1,64,72,76,332,588,16384}` for `uninit-32` and
+`{0,1,240,248,252,508,764,16384}` for `uninit-wide`. The target
+descriptor SHA-256 is
+`9ff58d1fd2b4158a36af26f0af2603e678c8c6e271eb968ed17e753e3540ed1d`
+for width 8 and
+`19eba59999e1ed0654ebe9a6075fd36f697cb06f34f3eb40ac94c9ec3562cd56`
+for width 12; the commit block SHA-256 is
+`75ce0db0e4185351e3eb5cb99df1f32737c76c5422429aaa3cad538f974fde39`
+and its header is `c03b39980000000200000002`.
+
+The incomplete cut is `F1+1=20`: the target body and first fence are
+durable, the commit block is absent. Its independently declared outcome
+is the pre-operation baseline: no `/qa-crash-export`, fixture sentinels
+unchanged, group 4 remains `flags=3`, FreeBlocks 4096, FreeInodes 1024,
+UsedDirs 0, ItableUnused 1024, inodes 4097/4098 and blocks 16384/16385
+free. The committed cut is `F2+1=22`, also the first home metadata event
+index: the commit is durable and all eight home metadata writes remain
+unapplied. Its independently declared outcome is the known successful
+operation, not a recovery-derived result: `/qa-crash-export` is a
+directory inode 4097 with block 16384; `/qa-crash-export/payload` is
+regular inode 4098 with block 16385, 21 bytes
+`crash export payload\n`, SHA-256
+`894912b8ae2bfb62d102027322b88d06a4038161b0d390c4ac54fc6414447029`.
+Group 4 becomes `flags=0`, FreeBlocks 4094, FreeInodes 1022, UsedDirs 1,
+ItableUnused 1022; group 6 stays `flags=3`, 4096/1024/0/1024; all
+fixture sentinels stay byte-identical. Group 4 is the selected lazy
+group (`flags=3` before allocation) in both fixtures; group 4 descriptor
+CRC16 and all other descriptor checksums stay valid.
+
+`check-uninit-mutations.sh` exports a fixed five-case inventory:
+`clean-uninit`, `old-uninit-32`, `old-uninit-wide`, `committed-uninit-32`
+and `committed-uninit-wide`, each with raw image, literal expected
+manifest and metadata. It verifies the raw journal tag width, checksum
+mode, target descriptor/commit and old/new home state before recovery.
+On independent copies, pinned e2fsprogs 1.47.2 runs `e2fsck -fy`; the
+committed cases require actual replay and yield the new tree and group
+state, while incomplete cases retain the old tree and pre-state and
+e2fsck replays only the committed mount transaction. It then requires
+clean `e2fsck -fn`, a full `debugfs` tree equal to the literal manifest,
+exact payload and sentinel bytes, inode types/modes/links/uid/gid,
+`bmap` block placement, lazy flags, counts, bitmap bits and unchanged
+raw SHA-256. The five raw hashes in the frozen run are:
+
+| Case | Raw SHA-256 before and after |
+|---|---|
+| `clean-uninit` | `cc2a0dc27e15a4cabf43673346d4250371af40ba99aad56254fc6692af833ef9` |
+| `old-uninit-32` | `173b4626e23e76d6a95b8d183b3102de686137ec2014640b81d986000981a406` |
+| `old-uninit-wide` | `8db01e2875bcc2dcdd02137abb1642376867b9d888544391bbf9e098b9711a60` |
+| `committed-uninit-32` | `450dc8d99e810d4cf5a86a2557cb994de6e286abf384403b843cc138bc660a9b` |
+| `committed-uninit-wide` | `7033bc88b9e03d9930a31cdbe7061bc1c2efde0bc1b5552de2a7b87e0a33f269` |
+
+The exported raw images and logs remain under the negative-control run
+directory. Ten disposable negative controls all produced nonzero exits
+with the intended diagnostics: missing `committed-uninit-wide.img`;
+missing `committed-uninit-32.manifest.tsv`; old-tree substitution for
+committed width 32 and width 128 (target commit absent/invalid); a
+committed allocation in an incomplete case (target commit unexpectedly
+present); clean control in a committed case (lacks needs_recovery);
+wrong-width committed cases in both directions (profile mismatch); and
+lost target commit at block 8205 for both widths after the declared
+second-fence cut. The genuine checker passed before these mutations and
+the original exports were not modified. The negative script keeps all
+logs and genuine exports; its disposable `cases` trees are retained for
+this run.
+
+#### R2: phase-sensitive in-memory crash and interrupted replay
+
+`TestQAUninitCrashCutsAroundFirstUse` runs both widths from a fresh
+fixture and selects events only inside the target window. It reaches and
+asserts payload data (block 16385), lazy block/inode bitmaps and
+descriptor copies, distinct fences `F1=19` and `F2=21`, the unique target
+commit at 20, eight home metadata writes at 22 through 29, and a separate
+unmount/reclaim phase at indices 30 through 41. It checks 43 torn `imageAt` cuts
+(points 0 through 42, fixed seeds) and 18 landed prefix cuts per width,
+61 cuts per width and 122 total, plus exact incomplete and committed
+cuts. Every recovery calls `verifyVolume`; the two declared landed cuts
+and the interrupted replay also check repeated-recovery idempotence.
+Cuts through the commit block require the old predeclared
+baseline; in the interval from the commit write through the second fence
+the actual landed target commit header decides old or new; every cut
+after the second fence and after `Sync` requires the new tree, group
+post-state and accounting. A recovered old tree or duplicate allocation
+is a failure. The torn cut at event 20 is old; the cut at event 21 has
+the landed commit header and recovers new; all post-fence cuts recover new.
+
+`TestQAUninitInterruptedReplayCommittedFirstUse` starts from the
+committed dirty cut `F2+1`, mounts it writable and records 21 replay
+events. The first target home write (block 0) is event 2; journal
+retirement (`s_start=0`) is event 11. The test cuts at event 3 after
+one new target home block and seven old ones, then recovers: it yields
+the committed new tree, `Transactions=2 Blocks=9`, exact group and
+allocation state, repeated recovery gives the same tree, and a separate
+clean remount and accounting check pass. Torn interrupted-replay cuts at
+events 6 and 10 also recover new. `TestQAUninitLostCommitNegativeControl`
+has both widths as positive preconditions, then zeroes the 12-byte target
+commit header at block 8205 in a disposable copy after the declared
+second fence. Recovery yields the old baseline tree, and the strict
+committed-outcome predicate rejects it: `committed outcome: recovered
+manifest does not match the predeclared committed tree (got 977 bytes,
+want 1098 bytes)`.
+
+#### Follow-ups and timing
+
+B07 now asserts `retryGroup == original lazy group` in both
+`TestQAUninitAbortFirstUseRollsBackStaging` and
+`TestQAUninitCreditExhaustionRollsBackFirstUse`. After sync, unmount and
+writable remount, the retried directory is in group 4; its flags go
+from 3 to 0, FreeBlocks 4096 to 4095, FreeInodes 1024 to 1023,
+UsedDirs 0 to 1, ItableUnused 1024 to 1023. The earlier pending file
+survives, the durable uninitialized state is checked before remount,
+CRC16 descriptors validate and `checkVolume` passes.
+
+B09 `check-uninit-handoff-transitions.sh` verified 14 saved stage images
+plus four derived copies without modifying them, against
+the pinned fixture hashes and the roundtrip `sha256sums`/`raw.sha256`.
+It compared raw descriptors and post-initialization bitmaps with
+`icheck` ownership and `bmap` placement before and after every stage.
+For `uninit-32`, base to `linux1` clears group 1 `INODE_UNINIT`
+(`0x1->0x0`), adds directory inode 1025 at block 607, blocks 4608 and
+4609 owned by inodes 25 and 26, FreeBlocks 4036->4034, FreeInodes
+1024->1023, UsedDirs 0->1, ItableUnused 1024->1023. `linux1` to `goos1`
+clears group 4 `0x3->0x0`, adds directory inode 4097 at block 16384 and
+regular inode 4098 at block 16385, blocks 16384/16385 owned by those
+inodes, FreeBlocks 4096->4094, FreeInodes 1024->1022, UsedDirs 0->1,
+ItableUnused 1024->1022; group 6 stays `0x3`, 4096/1024/0/1024. For
+`uninit-wide`, base to `linux1` clears only group 4 `BLOCK_UNINIT`
+(`0x3->0x1`) and adds block 16384 owned by inode 25, FreeBlocks
+4096->4095, with no new inode or directory; `linux1` to `goos1` clears
+group 6 `0x3->0x0`, adds directory inode 6145 at block 24576 and regular
+inode 6146 at block 24577, blocks 24576/24577 owned by those inodes,
+FreeBlocks 4096->4094, FreeInodes 1024->1022, UsedDirs 0->1,
+ItableUnused 1024->1022. Later `linux2`, `goos2`, dirty and recover
+stages make no lazy-flag transition; they allocate in already
+initialized groups 0 and 1. Final `recover` keeps `uninit-32` g4=0/g6=3
+and `uninit-wide` g4=1/g6=0. Clean stages pass `e2fsck -fn` with no
+duplicate or inconsistent allocation; the raw dirty cut only carries
+`needs_recovery` and is not passed to `-fn`. The three supplementary
+`build/ext4-uninit` control images were present and hashed but recorded
+as outside this transition proof.
+
+Timing reconciliation: the earlier `bdb5f42b` record gave 54 s and the
+reviewer note cited 14.569 s; these label different intervals.
+`output.log` of run `20261225-220000-verify-test-ext4-uninit-unit-fix`
+gives `userspace/ext4` package time 14.569 s (`ext4vol` 0.464 s,
+`cmd/ext4` 0.460 s with no tests); 54 s was the Make invocation wall time
+reported by the runner ledger, and that old run has no `timing.txt`.
+On the corrective candidate, run `20261225-232500` records package time
+43.116 s in `output.log` and Make wall time 83 s in `timing.txt`.
+
+Independent QA closure audit (task-9) returned PASS on the tested
+candidate and reviewed docs HEAD `3244fb5b`, and the fresh independent
+dept-review (task-10) returned PASS on the same identity. Both verdicts
+and their evidence paths are retained in
+`.dsh/runs/m8b/corrective-closure-verdicts.md`. The reviewer's
+documentation notes R-01 through R-04 are corrected in this record
+(idempotence applies to the two declared landed cuts and interrupted
+replay, event indices are 30 through 41, the targeted run is labeled
+pre-freeze, and the reviewed docs HEAD is stated above). R-05 is an
+evidence-retention limit: the frozen mutations target ran the checker
+with a temporary evidence directory, so per-case e2fsck/debugfs
+transcripts and recovered copies were removed with that temporary
+directory. The raw inputs remain byte-identical in the frozen
+negative-control exports, and the full genuine checker log with all five
+PASS lines is retained in the frozen negative-control run.
 
 ## Performance
 

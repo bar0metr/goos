@@ -64,6 +64,7 @@ type Superblock struct {
 	LogGroupsPerFlex  uint8
 	ChecksumType      uint8
 	ChecksumSeed      uint32
+	BackupGroups      [2]uint32
 	ErrorCount        uint32
 	OrphanFileInode   uint32
 	Checksum          uint32
@@ -133,6 +134,7 @@ func parseSuperblock(raw []byte, capacity uint64, checksum bool) (*Superblock, e
 		ChecksumType:      raw[0x175],
 		ErrorCount:        le32(raw, 0x194),
 		ChecksumSeed:      le32(raw, 0x270),
+		BackupGroups:      [2]uint32{le32(raw, 0x24C), le32(raw, 0x250)},
 		OrphanFileInode:   le32(raw, 0x280),
 		Checksum:          le32(raw, 0x3FC),
 		ReservedGDTBlocks: le16(raw, 0xCE),
@@ -175,6 +177,9 @@ func parseSuperblock(raw []byte, capacity uint64, checksum bool) (*Superblock, e
 			return nil, corrupt("superblock checksum mismatch")
 		}
 	}
+	// Without metadata_csum the primary superblock carries no checksum.
+	// Ordering and journal replay protect it, not a cryptographic digest;
+	// uninit_bg's CRC16 covers group descriptors only.
 	if err := sb.validate(capacity, is64); err != nil {
 		return nil, err
 	}
@@ -244,7 +249,8 @@ func (sb *Superblock) validate(capacity uint64, is64 bool) error {
 		return corrupt("inode count does not match groups times inodes per group")
 	}
 	if is64 {
-		if sb.DescriptorSize < 64 || sb.DescriptorSize&(sb.DescriptorSize-1) != 0 || uint64(sb.DescriptorSize) > blockSize {
+		if sb.DescriptorSize < 64 || sb.DescriptorSize&(sb.DescriptorSize-1) != 0 ||
+			uint64(sb.DescriptorSize) > 1024 || uint64(sb.DescriptorSize) > blockSize {
 			return corrupt("64bit descriptor size invalid")
 		}
 	}

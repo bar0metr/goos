@@ -1,0 +1,19 @@
+tool: mke2fs 1.47.2 (1-Jan-2025)
+e2fsck: e2fsck 1.47.2 (1-Jan-2025)
+alpine: 3.22.6
+alpine-image: alpine@sha256:5291449c3df73caf6ed85e649dec1b9e818b39a5d8c871e97afc13e9cd5e8fa8
+linux-format-pin: v6.12 adc218676eef25575469234709c2d87185ca223a
+e2fsprogs-format-pin: v1.47.2 c3cce4a07efefc62bc7fc57a678cb870af27d0f2
+geometry: 4096-byte blocks, blocks=30000, blocks-per-group=4096, groups=8, inodes=8192, inode-size=256, journal=4 MiB
+generation: lazy_itable_init=1,lazy_journal_init=0, hash_seed fixed, E2FSPROGS_FAKE_TIME=1767225600, gzip -9n
+reproducibility: fixed UUID/seed/time/geometry; mke2fs -d copies container source ctime into inode fields, so raw bytes may differ between builds; SHA256SUMS pins the committed images
+generation-command sparse-super2: mke2fs -q -F -t ext4 -b 4096 -g 4096 -I 256 -N 8192 -O none,has_journal,ext_attr,dir_index,filetype,extent,flex_bg,sparse_super2,large_file,huge_file,dir_nlink,extra_isize,metadata_csum,64bit -U 6f6f7367-6578-7434-0000-000000000041 -L sparse-super2 -J size=4 -E lazy_itable_init=1,lazy_journal_init=0,hash_seed=6f6f7367-6578-7434-0000-0000000000f1,root_owner=0:0,desc_size=64 -d /src/control /out/sparse-super2.img 30000
+generation-command sparse-super2-gdt: mke2fs -q -F -t ext4 -b 4096 -g 4096 -I 256 -N 8192 -O none,has_journal,ext_attr,dir_index,filetype,extent,flex_bg,sparse_super2,large_file,huge_file,dir_nlink,extra_isize,uninit_bg -U 6f6f7367-6578-7434-0000-000000000042 -L sparse-super2-gdt -J size=4 -E lazy_itable_init=1,lazy_journal_init=0,hash_seed=6f6f7367-6578-7434-0000-0000000000f2,root_owner=0:0 -d /src/control /out/sparse-super2-gdt.img 30000
+generation-command uninit-nonflex: mke2fs -q -F -t ext4 -b 4096 -g 4096 -I 256 -N 8192 -O none,has_journal,ext_attr,resize_inode,dir_index,filetype,extent,sparse_super,large_file,huge_file,uninit_bg,dir_nlink,extra_isize -U 6f6f7367-6578-7434-0000-000000000043 -L uninit-nonflex -J size=4 -E lazy_itable_init=1,lazy_journal_init=0,hash_seed=6f6f7367-6578-7434-0000-0000000000f3,root_owner=0:0 -d /src/control /out/uninit-nonflex.img 30000
+journal: internal 4 MiB; initial journal features (none) in every image, recorded in each dumpe2fs header
+sparse-super2: uuid=6f6f7367-6578-7434-0000-000000000041 features=sparse_super2,metadata_csum,64bit descriptor-size=64 backup-groups=1,7
+sparse-super2-gdt: uuid=6f6f7367-6578-7434-0000-000000000042 features=sparse_super2,uninit_bg descriptor-size=32 backup-groups=1,7
+uninit-nonflex: uuid=6f6f7367-6578-7434-0000-000000000043 features=uninit_bg,sparse_super no-flex_bg descriptor-size=32
+sparse-super2.img.gz sha256: 0efbd963b6e6db6f8e98486c75546bd82fb127a8e788af601f231e275906bba6
+sparse-super2-gdt.img.gz sha256: 5af3ea59e8d8a76377b7b773d544918a86b0710833e763fd1b1f729e6f788cc4
+uninit-nonflex.img.gz sha256: e21134000ca8c469d2b5605c86258736b71140b435131316d32e31bfbbfaae2e

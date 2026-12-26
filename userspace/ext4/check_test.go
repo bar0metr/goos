@@ -281,7 +281,11 @@ func (check *volumeCheck) extentNode(inode *Inode, node []byte, depth int, first
 			return 0, err
 		}
 		tail := 12 + 12*int(next.max)
-		if int(next.max) != (int(fs.blockSize)-12)/12 || crc32c(inode.csumSeed, data[:tail]) != le32(data, tail) {
+		bad := int(next.max) != (int(fs.blockSize)-12)/12
+		if !bad && fs.sb.HasMetadataCsum() {
+			bad = crc32c(inode.csumSeed, data[:tail]) != le32(data, tail)
+		}
+		if bad {
 			return 0, fmt.Errorf("extent block %d capacity or checksum wrong", child)
 		}
 		below, err := check.extentNode(inode, data, int(header.depth)-1, key, last)
@@ -488,7 +492,9 @@ func (check *volumeCheck) namespace() error {
 // TestCheckerAcceptsFixtures keeps the oracle honest: every Linux image in
 // the writable profile passes it unchanged.
 func TestCheckerAcceptsFixtures(t *testing.T) {
-	for _, name := range []string{"canonical", "hash-tea", "hash-legacy", "links"} {
+	for _, name := range []string{"canonical", "hash-tea", "hash-legacy", "links",
+		"legacy", "uninit-32", "uninit-wide", "uninit-control", "uninit-orphan", "uninit-seed",
+		"sparse-super2", "sparse-super2-gdt", "uninit-nonflex"} {
 		t.Run(name, func(t *testing.T) {
 			checkVolume(t, fixture(t, name))
 		})
