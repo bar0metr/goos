@@ -494,7 +494,11 @@ func (check *volumeCheck) namespace() error {
 func TestCheckerAcceptsFixtures(t *testing.T) {
 	for _, name := range []string{"canonical", "hash-tea", "hash-legacy", "links",
 		"legacy", "uninit-32", "uninit-wide", "uninit-control", "uninit-orphan", "uninit-seed",
-		"sparse-super2", "sparse-super2-gdt", "uninit-nonflex"} {
+		"sparse-super2", "sparse-super2-gdt", "uninit-nonflex",
+		"sparse2-single", "sparse2-pair", "sparse2-zero", "sparse2-zero-gdt",
+		"sparse2-one", "sparse2-one-gdt", "sparse2-two-diff", "sparse2-two-diff-gdt",
+		"sparse2-both", "sparse2-both-gdt", "nonsparse", "nonsparse-gdt",
+		"sparse2-flex", "sparse2-orphan"} {
 		t.Run(name, func(t *testing.T) {
 			checkVolume(t, fixture(t, name))
 		})

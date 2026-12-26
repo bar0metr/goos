@@ -666,6 +666,11 @@ test-all:
 	$(MAKE) test-ext4-uninit-vm
 	$(MAKE) test-ext4-uninit-mutations
 	$(MAKE) test-ext4-uninit-roundtrip
+	$(MAKE) test-ext4-sparse-super2-unit
+	$(MAKE) test-ext4-sparse-super2-fixtures
+	$(MAKE) test-ext4-sparse-super2-vm
+	$(MAKE) test-ext4-sparse-super2-mutations
+	$(MAKE) test-ext4-sparse-super2-roundtrip
 	$(MAKE) lint
 	$(MAKE) docs
 	$(MAKE) test-incremental
@@ -729,6 +734,11 @@ release-check:
 	$(MAKE) test-ext4-uninit-vm
 	$(MAKE) test-ext4-uninit-mutations
 	$(MAKE) test-ext4-uninit-roundtrip
+	$(MAKE) test-ext4-sparse-super2-unit
+	$(MAKE) test-ext4-sparse-super2-fixtures
+	$(MAKE) test-ext4-sparse-super2-vm
+	$(MAKE) test-ext4-sparse-super2-mutations
+	$(MAKE) test-ext4-sparse-super2-roundtrip
 	$(MAKE) test-incremental
 	$(MAKE) test-crypto-frames
 	$(MAKE) test-storage-stress
@@ -1135,6 +1145,44 @@ test-ext4-uninit-vm:
 test-ext4-uninit-roundtrip:
 	@$(MAKE) --no-print-directory iso system-tree VALIDATION=1
 	@MEMORY=$(MEMORY) tests/boot/ext4-uninit-roundtrip.sh $(ISO) $(OVMF_CODE) $(BUILD_DIR)/ext4-uninit-roundtrip
+
+.PHONY: test-ext4-sparse-super2-unit test-ext4-sparse-super2-fixtures test-ext4-sparse-super2-mutations test-ext4-sparse-super2-vm test-ext4-sparse-super2-roundtrip
+# M8c sparse_super2 writer: negotiation on CRC32C and GDT_CSUM-only profiles,
+# explicit slot validation, placement/reserved spans, allocator safety, lazy
+# groups, backup identity, crash cuts and rollback.
+test-ext4-sparse-super2-unit:
+	$(BUILD_ENV) go test -count=1 -timeout 20m -run '^(TestQASparseSuper2.*|TestQAUninit.*|TestFeatureMatrix(Document|Unique)|TestNegotiateOrder|TestSuperblockRefusals|TestCheckerAcceptsFixtures|TestStatus|TestWritableMountRefused|TestMutationNeedsWritableMount|TestAcceptanceXattrReadOnlyAndNoPromotion|TestQAOrphanGateCombinations|TestGroupDescriptorChecks|TestBitmapChecksum|TestJournalFeatureValidation)$$' ./userspace/ext4 ./userspace/ext4vol ./userspace/cmd/ext4
+
+# Pinned sparse2-single/pair/zero/one/two-diff/both/nonsparse/flex/orphan
+# fixtures plus the reused sparse-super2 controls: raw independent geometry,
+# placement, backup copies, checksums, lazy flags, journal and e2fsck -fn.
+test-ext4-sparse-super2-fixtures:
+	tools/ext4fixture/check-sparse-super2-fixture.sh
+
+# Exported sparse_super2 clean and deterministic crash-cut images checked by
+# pinned e2fsprogs: e2fsck -fn clean, -fy replay of disposable copies, debugfs
+# tree equality, repeated recovery, explicit backup recovery and negative
+# wrong-location/no-backup controls.
+test-ext4-sparse-super2-mutations:
+	$(BUILD_ENV) tools/ext4fixture/check-sparse-super2-mutations.sh
+
+# M8c guest interoperability gate: GoOS create/write/rename/truncate/unlink/
+# sync/clean unmount/RO remount and Linux abi-probe on existing CRC32C/GDT
+# sparse-super2, explicit outside-classic backup and zero-backup lazy controls;
+# extracted partitions checked by pinned e2fsprogs/debugfs.
+test-ext4-sparse-super2-vm:
+	@$(MAKE) --no-print-directory iso system-tree VALIDATION=1
+	@MEMORY=$(MEMORY) tests/boot/ext4-sparse-super2.sh $(ISO) $(OVMF_CODE) $(BUILD_DIR)/ext4-sparse-super2
+	@tools/ext4fixture/check-sparse-super2.sh $(BUILD_DIR)/ext4-sparse-super2
+
+# Linux 6.12 -> GoOS -> Linux 6.12 -> GoOS sparse_super2 handoff on both
+# profiles with real lazy-group first-use transitions, then a raw dirty GoOS
+# cut preserved, recovered and cleanly remounted; pinned checkers at each
+# clean boundary and explicit backup recovery controls.
+test-ext4-sparse-super2-roundtrip:
+	@$(MAKE) --no-print-directory iso system-tree VALIDATION=1
+	@MEMORY=$(MEMORY) tests/boot/ext4-sparse-super2-roundtrip.sh $(ISO) $(OVMF_CODE) $(BUILD_DIR)/ext4-sparse-super2-roundtrip
+	@tools/ext4fixture/check-sparse-super2-handoff-transitions.sh $(BUILD_DIR)/ext4-sparse-super2-roundtrip
 
 test-ext4-read-restart:
 	@$(MAKE) --no-print-directory iso system-tree VALIDATION=1 EXT4_RESTART_GATE=1
@@ -1791,6 +1839,7 @@ help:
 	  '  test-ext4-unit     run the ext4 reader and mutation tests against pinned Linux images' \
 	  '  test-ext4-mutations check mutated images with the pinned e2fsck and debugfs (Docker)' \
 	  '  test-ext4-rw       boot read-write ext4 volumes, restart faults, check them with e2fsck (Docker)' \
+	  '  test-ext4-sparse-super2-{unit,fixtures,mutations,vm,roundtrip} sparse_super2 writer gates (M8c)' \
 	  '  test-fat32-stress  run them at scale: huge files and clusters, fuzzing' \
 	  '  test-partitions    run the MBR/GPT partition and block-slice tests' \
 	  '  test-latency    measure command latency in QEMU into build/reports (LATENCY_REPEATS)' \

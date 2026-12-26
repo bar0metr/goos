@@ -49,11 +49,12 @@ The CRC16 choice follows the presence of `uninit_bg`, not the absence of
 `metadata_csum` alone. All other feature restrictions, 4 KiB block size and
 internal journal requirements remain unchanged. Unknown group flag bits and
 uninitialized flags without a group-checksum feature fail as corrupt.
-`sparse_super2` remains read-only and outside the M8b write scope. Read-only
+`sparse_super2` remained read-only and outside the M8b write scope. Read-only
 validation reads `s_backup_bgs[2]` for its backup placement instead of the
 classic `sparse_super` rule, so existing read-only sparse_super2 volumes
 keep their pinned geometry and `BLOCK_UNINIT` free counts. GoOS does not
-maintain sparse_super2 backups.
+maintain sparse_super2 backups. ADR 0239 admits the feature for writable
+mounts on both checksum profiles and supersedes this read-only limit.
 
 ### Descriptor checksum
 

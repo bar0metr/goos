@@ -57,9 +57,18 @@ committed bytes of the others alone.
 | `uninit-control` | `metadata_csum` + `64bit`, 128-byte descriptors, same geometry | matching CRC32C control for the lazy group layout |
 | `uninit-orphan` | `uninit_bg` + `orphan_file` + `64bit`, 64-byte descriptors | valid combined CRC16 profile with a four-block orphan file |
 | `uninit-seed` | `metadata_csum` + `metadata_csum_seed` + `64bit`, 64-byte descriptors | stored checksum seed control |
-| `sparse-super2` | `sparse_super2` + `metadata_csum` + `64bit`, 64-byte descriptors, backup groups 1 and 7 | read-only placement control with `BLOCK_UNINIT` groups that have no classic backup |
-| `sparse-super2-gdt` | `sparse_super2` + `uninit_bg`, 32-byte descriptors, backup groups 1 and 7 | read-only CRC16 placement control |
+| `sparse-super2` | `sparse_super2` + `metadata_csum` + `64bit`, 64-byte descriptors, backup groups 1 and 7 | writable placement fixture with `BLOCK_UNINIT` groups that have no classic backup |
+| `sparse-super2-gdt` | `sparse_super2` + `uninit_bg`, 32-byte descriptors, backup groups 1 and 7 | writable CRC16 placement fixture |
 | `uninit-nonflex` | `uninit_bg` + `sparse_super`, no `flex_bg`, 32-byte descriptors | writable non-flex GDT_CSUM control |
+| `sparse2-single` | `sparse_super2` + `metadata_csum` + `64bit`, 64-byte descriptors, one 4096-block group, slots `{0,0}` | zero-backup single-group fixture with a 4 MiB journal |
+| `sparse2-pair` | `sparse_super2` + `metadata_csum` + `64bit`, 64-byte descriptors, two groups, slots `{0,1}` | two-group collapse to one backup at group 1 |
+| `sparse2-zero`, `sparse2-zero-gdt` | both profiles, four groups, slots `{0,0}`, `packed_meta_blocks`, partial last group | zero secondary backups, lazy groups 1 and 2, journal in group 0 |
+| `sparse2-one`, `sparse2-one-gdt` | both profiles, five groups, slots `{0,1}` | one backup at group 1 with lazy group 3 |
+| `sparse2-two-diff`, `sparse2-two-diff-gdt` | both profiles, eleven groups, slots `{1,10}`, partial last group | explicit backup at group 10 outside the classic sparse set |
+| `sparse2-both`, `sparse2-both-gdt` | both profiles, six groups, `sparse_super` and `sparse_super2` both set, `resize_inode`, slots `{1,5}`, 3 reserved GDT blocks | sparse_super2 precedence over classic sparse and a full five-block guard span |
+| `nonsparse`, `nonsparse-gdt` | both profiles, four groups, neither sparse bit set | every group carries a superblock copy and descriptor table |
+| `sparse2-flex` | `sparse_super2` + `metadata_csum` + `64bit`, 64-byte descriptors, 512 blocks per group, eight groups, slots `{1,7}` | foreign flex inode-table blocks inside backup group 1, lazy block groups 4 to 6 |
+| `sparse2-orphan` | `sparse_super2` + `uninit_bg` + `orphan_file` + `64bit`, 64-byte descriptors, four groups, slots `{1,3}` | writable combined orphan_file and sparse_super2 profile |
 
 `tools/ext4fixture/make-xattr-fixtures.sh` rebuilds the two xattr images.
 It pins and verifies the Alpine 3.22.8 `vmlinuz-virt` (sha256
@@ -89,8 +98,25 @@ timestamps even with fixed UUIDs, seeds, geometry and `E2FSPROGS_FAKE_TIME`.
 The committed gzip hashes are the reference.
 
 `tools/ext4fixture/make-uninit-control-fixtures.sh` rebuilds the three
-read-only sparse_super2 and non-flex controls separately, leaving the five
-primary images untouched. `uninit-control-fixtures.txt` records their UUIDs,
-seeds, backup groups, actual commands and gzip hashes;
+sparse_super2 and non-flex controls separately, leaving the five primary
+images untouched. `uninit-control-fixtures.txt` records their UUIDs, seeds,
+backup groups, actual commands and gzip hashes;
 `uninit-control-fixtures.tsv` records raw group flags and counts.
 `check-uninit-fixture.sh` checks these controls with the primary images.
+The two sparse_super2 fixtures were read-only placement controls in M8b;
+M8c admits both profiles read-write with their explicit backup slots
+intact.
+
+`tools/ext4fixture/make-sparse-super2-fixtures.sh` builds the fourteen new
+M8c images with the same pinned Alpine/e2fsprogs 1.47.2 container and
+asserts their raw geometry before writing them. The suite covers zero-, one-
+and two-backup slots, the two-group creation collapse, reversed and
+dirty-mount recovery encodings, a backup at group 10 outside the classic
+set with a partial final group, both sparse bits with nonzero reserved GDT
+blocks, non-sparse and classic controls, foreign flex metadata inside a
+backup group and an orphan_file combination. `sparse-super2-fixtures.tsv`
+and `sparse-super2-fixtures.txt` record actual commands, tool versions,
+features, geometry, slots, physical backup blocks, reserved spans, group
+flags, journal fields and gzip hashes. `check-sparse-super2-fixture.sh`
+recomputes these facts from raw bytes and runs pinned `e2fsck -fn` on every
+image without GoOS helpers.

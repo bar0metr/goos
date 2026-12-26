@@ -104,15 +104,23 @@ func (fs *FS) sealGroup(group uint32, desc *Group) error {
 // free count. Clearing BLOCK_UNINIT does not mark the group's inode table
 // zeroed.
 func (fs *FS) initBlockBitmap(group uint32, desc *Group) error {
+	start := fs.groupStart(group)
+	count := fs.groupBlocks(group)
+	end := start + count
+	hasSuper := fs.groupHasSuper(group)
+	var first, last uint64
+	if hasSuper {
+		var ok bool
+		first, last, ok = fs.baseMetaBounds(group)
+		if !ok || last < first || last > end {
+			return corrupt("backup superblock or descriptor table outside its group")
+		}
+	}
 	data, err := fs.stageZero(desc.BlockBitmap, true)
 	if err != nil {
 		return err
 	}
-	start := fs.groupStart(group)
-	count := fs.groupBlocks(group)
-	end := start + count
-	if fs.groupHasSuper(group) {
-		first, last := fs.baseMetaBounds(group)
+	if hasSuper {
 		markGroupRun(data, start, end, first, last)
 	}
 	itableBlocks := fs.inodeTableBlocks()
@@ -460,7 +468,10 @@ func (fs *FS) verifyGroupCounts() error {
 				overhead[index] = 0
 			}
 			if fs.groupHasSuper(group) {
-				first, last := fs.baseMetaBounds(group)
+				first, last, ok := fs.baseMetaBounds(group)
+				if !ok || last < first || last > end {
+					return corrupt("backup superblock or descriptor table outside its group")
+				}
 				markGroupRun(overhead, start, end, first, last)
 			}
 			for index := mi; index < len(ranges); index++ {

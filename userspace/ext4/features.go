@@ -120,7 +120,7 @@ var Features = [...]Feature{
 	{"lazy_bg", Compat, compatLazyBG, ReadOnly, "obsolete lazy group initialization"},
 	{"exclude_inode", Compat, compatExcludeInode, Reject, "snapshot exclusion is not implemented"},
 	{"exclude_bitmap", Compat, compatExcludeBitmap, Reject, "snapshot exclusion is not implemented"},
-	{"sparse_super2", Compat, compatSparseSuper2, ReadOnly, "backup superblock placement is not maintained"},
+	{"sparse_super2", Compat, compatSparseSuper2, ReadWrite, "explicit s_backup_bgs placement is maintained; primary metadata only, backup copies stay as created"},
 	{"fast_commit", Compat, compatFastCommit, ReadOnly, "clean volumes only; fast commits are never replayed"},
 	{"stable_inodes", Compat, compatStableInodes, ReadWrite, "inodes are never renumbered"},
 	{"orphan_file", Compat, compatOrphanFile, ReadWrite, "inodes are tracked in the orphan file, with classic list fallback when it is full"},

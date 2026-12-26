@@ -245,7 +245,7 @@ func TestQAOrphanGateCombinations(t *testing.T) {
 		want Support
 	}{
 		{"uninit_bg", func(set *FeatureSet) { set.ROCompat |= roCompatGDTCsum }, ReadOnly},
-		{"sparse_super2", func(set *FeatureSet) { set.Compat |= compatSparseSuper2 }, ReadOnly},
+		{"sparse_super2", func(set *FeatureSet) { set.Compat |= compatSparseSuper2 }, ReadWrite},
 		{"quota", func(set *FeatureSet) { set.ROCompat |= roCompatQuota }, ReadOnly},
 		{"no_metadata_csum", func(set *FeatureSet) { set.ROCompat &^= roCompatMetadataCsum }, ReadOnly},
 		{"mmp", func(set *FeatureSet) { set.Incompat |= incompatMMP }, Reject},
