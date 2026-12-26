@@ -85,8 +85,15 @@ def be32(b, o):
 
 
 def load(stage, w):
-    raw = open(os.path.join(rt, stage, w + ".img"), "rb").read()
-    assert len(raw) == blocks * 4096, f"{stage}/{w}: bad raw size {len(raw)}"
+    data = open(os.path.join(rt, stage, w + ".img"), "rb").read()
+    size = blocks * 4096
+    assert len(data) >= size, f"{stage}/{w}: truncated raw size {len(data)}, want at least {size}"
+    # Linux stages keep the exact partition image; GoOS diskcompose returns a
+    # 1 MiB aligned partition padded past the filesystem. Only trailing zero
+    # padding is accepted; every transition check uses the filesystem prefix.
+    tail = data[size:]
+    assert not any(tail), f"{stage}/{w}: {len(tail)} nonzero trailing bytes after filesystem raw"
+    raw = data[:size]
     sb = raw[1024:2048]
     desc_size = u16(sb, 0xFE) or 32
     gdt = raw[4096:8192]
