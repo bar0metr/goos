@@ -1194,9 +1194,8 @@ payload at token 40, but neither `hold stale rejected` nor `hold reopened`
 appeared before the 900 x 0.5 s wait expired. No fatal marker or
 `CLOCK_CALIBRATION_FAILED` occurred.
 
-Three bounded one-QEMU diagnostics support a timing-sensitive harness
-hypothesis; causal attribution remains UNKNOWN because no matched baseline
-completed:
+Three bounded one-QEMU diagnostics first suggested a timing-sensitive
+harness hypothesis, but a later matched baseline changed the attribution:
 `/tmp/ext4-rw-hold2.sh` (same script/ISO, only the hold sleep changed
 40→2) passed the whole guest script (`20261226-164919-hold2-diagnostic.IptGVo2y`,
 rc 0). `/tmp/ext4-rw-hold40-nofault.sh` (hold 40 s, fault command replaced
@@ -1210,27 +1209,41 @@ diagnostics are consistent with the 40 s in-guest sleep exceeding the
 or VFS restart, but they changed more than one variable and ran at
 different host times/loads. Source inspection shows M8c changes no
 kernel, timer, VFS or process code (its product diff is limited to
-`userspace/ext4/{features,group,alloc}.go`), which does not replace a
-matched baseline. The old M8b pass at
+`userspace/ext4/{features,group,alloc}.go`). The old M8b pass at
 `.dsh/runs/m8b/20261225-181700-verify-ext4-rw2` is historical evidence on
-`c3903fa8`, not a pass for M8c. A baseline attempt in a fresh `ea27f3a8`
-worktree was cancelled while its cold userspace build was still running
-after ~40 minutes, before any ISO or QEMU launch; it is NOT RUN/INVALID
-and does not establish a baseline result. The candidate retry budget of
-three expensive runs for this gate is exhausted; no timeout, sleep,
-product code or test expectation was changed to make it pass. The next
-discriminating action is a matched baseline or one rerun of
-`make -j4 test-ext4-rw` on a host where the 40 s guest sleep completes
-within the existing wait (or an explicit maintainer decision to raise the
-retry budget); until then this mandatory gate is FAIL/INCOMPLETE, not PASS.
+`c3903fa8`, not a pass for M8c. Earlier baseline attempts in fresh
+`ea27f3a8` worktrees were cancelled during cold userspace builds before
+ISO/QEMU (NOT RUN/INVALID).
 
-Across all M8c gates, diagnostics and failed attempts there were 39 QEMU
-launches: 25 inside passing gates (sparse-vm 2, sparse-roundtrip 7,
+**Matched baseline result (added after the initial QA/reviewer recheck):**
+baseline run `20261226-214000-baseline4-ea27-test-ext4-rw.0fBZ2jqI`
+checked out `ea27f3a8`, reused the candidate's non-ext4 build outputs
+(identical sources outside M8c), rebuilt baseline `ext4.elf`, initramfs
+and ISO, and ran `make -j4 test-ext4-rw` under the same host. It returned
+**PASS rc=0**: both held descriptors printed `hold stale rejected` and
+`hold reopened` immediately after token 40, and the final guest image
+checker passed. This is a matched baseline pass, so the earlier
+TCG/environment-only attribution is not supported: the candidate failure
+is associated with the M8c change or its build, not reproduced on the
+verified base under this comparison. The root-cause mechanism remains
+UNRESOLVED; M8c's diff is limited to ext4 mount/placement validation and
+no semantic path explaining the held-descriptor wake was identified.
+Causal isolation (code semantics vs binary layout/timing of the ext4
+service) needs a new discriminating experiment. The candidate retry
+budget of three expensive runs for this gate is exhausted; no timeout,
+sleep, product code or test expectation was changed to make it pass. The
+next action is an explicit maintainer decision to reopen the budget for a
+candidate rerun after a focused root-cause experiment; until then this
+mandatory gate is FAIL/INCOMPLETE, not PASS.
+
+Across all M8c gates, diagnostics, baseline and failed attempts there
+were 40 QEMU launches: 25 inside passing M8c gates (sparse-vm 2, sparse-roundtrip 7,
 uninit-vm 1, uninit-roundtrip 6, xattr-vm 1, orphan-vm 1, xattr-roundtrip
-3, orphan-roundtrip 3, read-restart 1) and 14 in invalid, diagnostic or
+3, orphan-roundtrip 3, read-restart 1), one separate passing baseline
+launch, and 14 in invalid, diagnostic or
 failed runs (sparse-vm attempt 1 1, sparse-roundtrip attempt 1 7,
-test-ext4-rw attempts 1-3 3, hold diagnostics 3). The failed baseline
-worktree build launched no QEMU.
+test-ext4-rw attempts 1-3 3, hold diagnostics 3). Earlier cancelled/failed
+baseline worktree builds launched no QEMU.
 
 ### Static analysis
 
@@ -1310,6 +1323,16 @@ for DONE with F-01 as the sole blocker; it also noted a low count-wording
 issue in C08, corrected in this final documentation-only delta to "two
 clean exports and four cut exports (six images)". The final record remains
 on tested code candidate `269b28b4`; no mandatory FAIL is waived.
+
+Post-recheck matched baseline (above,
+`20261226-214000-baseline4-ea27-test-ext4-rw.0fBZ2jqI`) returned PASS on
+`ea27f3a8` under the same host while candidate `269b28b4` failed 3/3.
+That supersedes the earlier "no matched baseline" qualification of F-02:
+the failure is candidate-associated under this comparison, its root-cause
+mechanism is UNRESOLVED, and the mandatory gate remains FAIL/INCOMPLETE.
+QA/reviewer are asked to recheck this documentation-only delta; no
+product, test, fixture, script or Makefile byte changed after tested
+candidate `269b28b4`.
 
 Known limits not hidden by the results: GDT_CSUM-only cannot detect all
 plausible primary, bitmap or journal corruption; reversed distinct slots
