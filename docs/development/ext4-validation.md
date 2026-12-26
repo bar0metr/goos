@@ -1165,8 +1165,9 @@ were rerun on `269b28b4`.
   (`external-damaged-{csum,gdt}.img`, `external-repair-{csum,gdt}.img`
   with `.log`/`.fn.log`/`.tree.tsv`, wrong-location copies and logs,
   `no-backup-damaged.img` with logs; exit files record repair=1,
-  `-fn`=0, wrong=8, no-backup=8). The original clean exports and six cut
-  exports remain in the earlier export directory with matching hashes.
+  `-fn`=0, wrong=8, no-backup=8). The original two clean exports and four
+  cut exports (six images) remain in the earlier export directory with
+  matching hashes.
   GoOS recovery is not inferred from this external repair.
 - **C09 PASS**: Linux 6.12 → GoOS → Linux → GoOS VM handoff on both
   profiles with actual lazy first-use transitions (linux1 groups 2,3,5;
@@ -1293,10 +1294,22 @@ damaged raw copies, repaired/wrong/no-backup copies, debugfs trees and
 e2fsck transcripts are preserved host-side in
 `.dsh/runs/m8c/20261226-204121-external-backup-evidence.0aZWMLgh`. QA
 F-01 and reviewer F-01 remain unresolved: the mandatory gate is still
-FAIL/INCOMPLETE and cannot be waived. Recheck verdicts on this corrected
-documentation and evidence delta are recorded below after the independent
-reviewers recheck; no product, test, fixture, script or Makefile byte
-changed after the tested candidate `269b28b4`.
+FAIL/INCOMPLETE and cannot be waived. No product, test, fixture, script or
+Makefile byte changed after the tested candidate `269b28b4`.
+
+Independent recheck on `a6c098f1`: QA task-8 confirmed the corrections for
+QA F-02, F-03, F-04 (C08 host evidence genuine; repair exit 1/1, `-fn`
+0/0, wrong 8/8, no-backup 8/8), F-05 and F-06 closed, and reviewer
+F-02/F-03/F-04 documentation corrections accepted. QA recheck verdicts:
+C01-C09 PASS with C04 scoped to tested placement/allocation invariants
+and the pre-existing `freeBlocks` boundary explicit; C10 INCOMPLETE;
+overall INCOMPLETE, not DONE; F-01 sole remaining blocker. Fresh reviewer
+task-9 recheck accepted F-02/F-03/F-04 corrections, confirmed the C08
+host evidence and QEMU count arithmetic, and returned FAIL/not accepted
+for DONE with F-01 as the sole blocker; it also noted a low count-wording
+issue in C08, corrected in this final documentation-only delta to "two
+clean exports and four cut exports (six images)". The final record remains
+on tested code candidate `269b28b4`; no mandatory FAIL is waived.
 
 Known limits not hidden by the results: GDT_CSUM-only cannot detect all
 plausible primary, bitmap or journal corruption; reversed distinct slots
