@@ -110,10 +110,11 @@ func xattrShareBlock(t testing.TB, fs *FS, owners ...*Inode) uint64 {
 			return err
 		}
 		refs := le32(data, 4)
-		if refs == 0 || refs+uint32(len(owners)-1) > 0xffffffff {
+		nextRefs := uint64(refs) + uint64(len(owners)-1)
+		if refs == 0 || nextRefs > 0xffffffff {
 			return corrupt("attribute block refcount invalid")
 		}
-		putLE32(data[4:], refs+uint32(len(owners)-1))
+		putLE32(data[4:], uint32(nextRefs))
 		if fs.sb.HasMetadataCsum() {
 			putLE32(data[0x10:], fs.xattrBlockChecksum(block, data))
 		}
