@@ -1212,8 +1212,9 @@ kernel, timer, VFS or process code (its product diff is limited to
 `userspace/ext4/{features,group,alloc}.go`). The old M8b pass at
 `.dsh/runs/m8b/20261225-181700-verify-ext4-rw2` is historical evidence on
 `c3903fa8`, not a pass for M8c. Earlier baseline attempts in fresh
-`ea27f3a8` worktrees were cancelled during cold userspace builds before
-ISO/QEMU (NOT RUN/INVALID).
+`ea27f3a8` worktrees reached no ISO or QEMU: one preflight failed on a
+symlinked toolchain path and two cold userspace builds were cancelled
+before completion (NOT RUN/INVALID).
 
 **Matched baseline result (added after the initial QA/reviewer recheck):**
 baseline run `20261226-214000-baseline4-ea27-test-ext4-rw.0fBZ2jqI`
@@ -1221,8 +1222,9 @@ checked out `ea27f3a8`, reused the candidate's non-ext4 build outputs
 (identical sources outside M8c), rebuilt baseline `ext4.elf`, initramfs
 and ISO, and ran `make -j4 test-ext4-rw` under the same host. It returned
 **PASS rc=0**: both held descriptors printed `hold stale rejected` and
-`hold reopened` immediately after token 40, and the final guest image
-checker passed. This is a matched baseline pass, so the earlier
+`hold reopened` after their recovery checkpoints (first after token 40,
+second after token 46), and the final guest image checker passed. This
+is a matched baseline pass, so the earlier
 TCG/environment-only attribution is not supported: the candidate failure
 is associated with the M8c change or its build, not reproduced on the
 verified base under this comparison. The root-cause mechanism remains
