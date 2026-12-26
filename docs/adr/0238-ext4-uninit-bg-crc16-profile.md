@@ -223,9 +223,10 @@ controls with the same pin: `sparse-super2` (`sparse_super2` +
 (`sparse_super2` + `uninit_bg`, backup groups 1 and 7) and `uninit-nonflex`
 (writable `uninit_bg` without `flex_bg`). The sparse_super2 controls carry
 `BLOCK_UNINIT` groups 3 through 6, where the classic sparse rule would
-misplace a backup; read-only mount checks preserve their placement, and
-writable mount still refuses `sparse_super2`. The non-flex control exercises
-writable first use and rejects a metadata pointer moved into another group.
+misplace a backup; M8b read-only mount checks preserved their placement and
+refused writable `sparse_super2`. ADR 0239 later admits writable mounts on
+both profiles. The non-flex control exercises writable first use and
+rejects a metadata pointer moved into another group.
 
 Host tests cover the negotiation table, independent CRC16 and CRC32C
 vectors, descriptor sizes and field coverage, mount refusals with zero

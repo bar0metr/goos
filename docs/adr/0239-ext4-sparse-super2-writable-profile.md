@@ -92,8 +92,13 @@ sorted range sweep; it may legally sit inside a backup group only when it
 does not overlap the reserved interval. The initializer marks the complete
 span before allocation, and the pre-mutation bitmap verifier requires every
 span bit to be set. Allocation then starts at the first block after the
-span. Freeing a metadata block as data is refused by the same verified
-bitmap and descriptor counts.
+span. The allocator returns only clear bits outside the reserved span, and
+the pre-mutation bitmap verifier rejects initialized bitmaps whose
+protected metadata bits are clear. Tests free only blocks returned by the
+allocator. `freeBlocks` itself has no metadata-range guard; a crafted inode
+extent or xattr pointer naming metadata is a pre-existing boundary shared
+by all checksum profiles, caught by the next writable mount's protected-bit
+verification rather than by the free call.
 
 ### Primary and backup field maintenance
 

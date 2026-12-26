@@ -1113,23 +1113,31 @@ were rerun on `269b28b4`.
   group 10 outside classic sparse, both sparse bits with 3 reserved GDT
   blocks, non-sparse and classic controls, flex foreign metadata in backup
   group 1 and orphan_file combination.
-- **C02 PASS**: host negotiation/mount tests and both-profile real VM mounts
-  for `[1,7]`, `[1,10]`, `[0,0]`, `[0,1]`, reversed encodings,
-  both-bits with `sparse_super2` precedence, non-sparse dense backups and
-  read-only zero-write checks; journal-mode refusals preserved in unit
-  gate. Superseded M8b refusals were replaced, not disabled.
+- **C02 PASS**: host negotiation/mount tests cover `[1,7]`, `[1,10]`,
+  `[0,0]`, `[0,1]`, reversed encodings, both-bits with `sparse_super2`
+  precedence, non-sparse dense backups and read-only zero-write checks.
+  Both-profile real VM mounts cover the `[1,7]`, `[1,10]` and `[0,0]`
+  fixtures; the one-backup/reversed/both-bits cases are host-unit
+  evidence. Journal-mode refusals are preserved in the unit gate.
+  Superseded M8b refusals were replaced, not disabled.
 - **C03 PASS**: clean corrupt geometry tests assert `KindCorrupt`, specific
   reasons, zero device writes and unchanged bytes for out-of-range and raw
   `0xFFFFFFFF` slots, duplicate nonzero slots, truncated final partial
   span, reserved-GDT overflow, metadata overlap, protected backup metadata
   bits and `BLOCK_UNINIT` free-count mismatch; post-replay refusal tests
   bound permitted replay writes separately.
-- **C04 PASS**: independent placement/allocation tests cover backup groups
+- **C04 PASS for the tested placement and allocation invariants**:
+  independent placement/allocation tests cover backup groups
   1, 7, 5, 10 and flex backup group 1, non-backup groups 3/5 usable at
   their first block despite classic sparse, zero/one-backup cases, 4096-block
   lazy first use, synthetic lazy backup group, reserved/GDT spans,
   allocation/free/reuse, padding and group/global accounting; protected
-  metadata cannot be allocated or freed as data.
+  metadata bits are never returned by allocation, mount verifier refuses
+  cleared protected bits, and free tests cover only allocator-returned
+  data blocks. `freeBlocks` has no separate metadata-range guard; a
+  crafted inode extent or xattr naming metadata is a pre-existing
+  boundary across profiles (QA F-02 / reviewer F-04), caught at the next
+  writable mount rather than at the free call.
 - **C05 PASS**: cross-group create/write/rename/truncate/unlink/sync/clean
   unmount/RW remount, xattr and orphan_file combinations, ENOSPC/abort/
   credit rollback and retry; primary checksums/counts valid, backups
@@ -1152,8 +1160,14 @@ were rerun on `269b28b4`.
   disposable damaged copy, then `e2fsck -fn` clean and debugfs manifest
   match for both profiles; wrong-location `-b 8192` exits 8 and leaves the
   copy unclean; no-backup `sparse2-zero` `-b 2048` exits 8; damaged raw
-  copies are preserved. GoOS recovery is not inferred from this external
-  repair.
+  copies and actual transcripts are preserved host-side at
+  `.dsh/runs/m8c/20261226-204121-external-backup-evidence.0aZWMLgh`
+  (`external-damaged-{csum,gdt}.img`, `external-repair-{csum,gdt}.img`
+  with `.log`/`.fn.log`/`.tree.tsv`, wrong-location copies and logs,
+  `no-backup-damaged.img` with logs; exit files record repair=1,
+  `-fn`=0, wrong=8, no-backup=8). The original clean exports and six cut
+  exports remain in the earlier export directory with matching hashes.
+  GoOS recovery is not inferred from this external repair.
 - **C09 PASS**: Linux 6.12 → GoOS → Linux → GoOS VM handoff on both
   profiles with actual lazy first-use transitions (linux1 groups 2,3,5;
   linux2 groups 6,7,8,9), clean `e2fsck -fn` at every boundary, backup
@@ -1164,7 +1178,7 @@ were rerun on `269b28b4`.
 - **C10 INCOMPLETE**: classic/non-sparse, M8b lazy/first-use/rollback and
   roundtrip, xattr/orphan host/fixture/mutation/VM/roundtrip, extension
   RW, concurrency and stress gates pass; docs and ADR were updated; QA and
-  fresh reviewer verdicts are recorded below after their final reports.
+  fresh reviewer verdicts are recorded in Independent closure below.
   The mandatory `make test-ext4-rw` gate did not pass within the three-run
   candidate budget, so C10 and the milestone are not complete.
 
@@ -1179,7 +1193,9 @@ payload at token 40, but neither `hold stale rejected` nor `hold reopened`
 appeared before the 900 x 0.5 s wait expired. No fatal marker or
 `CLOCK_CALIBRATION_FAILED` occurred.
 
-Three bounded one-QEMU diagnostics separated the failure from M8c code:
+Three bounded one-QEMU diagnostics support a timing-sensitive harness
+hypothesis; causal attribution remains UNKNOWN because no matched baseline
+completed:
 `/tmp/ext4-rw-hold2.sh` (same script/ISO, only the hold sleep changed
 40→2) passed the whole guest script (`20261226-164919-hold2-diagnostic.IptGVo2y`,
 rc 0). `/tmp/ext4-rw-hold40-nofault.sh` (hold 40 s, fault command replaced
@@ -1188,10 +1204,13 @@ by the marker echo) still did not finish in the 450 s wait
 `/tmp/ext4-rw-hold2-nofault.sh` (hold 2 s, no fault, 60 s wait) printed
 `hold stale accepted`, proving the short timer wake path works
 (`20261226-170952-hold2-nofault.9kuodbN8`, expected diagnostic rc 1). The
-40 s in-guest sleep therefore exceeds the harness wait under the current
-TCG/host load even without a fault or VFS restart, while M8c changes no
+diagnostics are consistent with the 40 s in-guest sleep exceeding the
+450 s harness wait under the current TCG/host load even without a fault
+or VFS restart, but they changed more than one variable and ran at
+different host times/loads. Source inspection shows M8c changes no
 kernel, timer, VFS or process code (its product diff is limited to
-`userspace/ext4/{features,group,alloc}.go`). The old M8b pass at
+`userspace/ext4/{features,group,alloc}.go`), which does not replace a
+matched baseline. The old M8b pass at
 `.dsh/runs/m8b/20261225-181700-verify-ext4-rw2` is historical evidence on
 `c3903fa8`, not a pass for M8c. A baseline attempt in a fresh `ea27f3a8`
 worktree was cancelled while its cold userspace build was still running
@@ -1199,10 +1218,18 @@ after ~40 minutes, before any ISO or QEMU launch; it is NOT RUN/INVALID
 and does not establish a baseline result. The candidate retry budget of
 three expensive runs for this gate is exhausted; no timeout, sleep,
 product code or test expectation was changed to make it pass. The next
-discriminating action is one rerun of `make -j4 test-ext4-rw` on a host
-where the 40 s guest sleep completes within the existing wait (or an
-explicit maintainer decision to raise the retry budget); until then this
-mandatory gate is FAIL/INCOMPLETE, not PASS.
+discriminating action is a matched baseline or one rerun of
+`make -j4 test-ext4-rw` on a host where the 40 s guest sleep completes
+within the existing wait (or an explicit maintainer decision to raise the
+retry budget); until then this mandatory gate is FAIL/INCOMPLETE, not PASS.
+
+Across all M8c gates, diagnostics and failed attempts there were 39 QEMU
+launches: 25 inside passing gates (sparse-vm 2, sparse-roundtrip 7,
+uninit-vm 1, uninit-roundtrip 6, xattr-vm 1, orphan-vm 1, xattr-roundtrip
+3, orphan-roundtrip 3, read-restart 1) and 14 in invalid, diagnostic or
+failed runs (sparse-vm attempt 1 1, sparse-roundtrip attempt 1 7,
+test-ext4-rw attempts 1-3 3, hold diagnostics 3). The failed baseline
+worktree build launched no QEMU.
 
 ### Static analysis
 
@@ -1233,11 +1260,43 @@ direct fixture/checker coverage instead.
 
 ### Independent closure
 
-QA C01–C10 audit and the fresh dept-review verdicts are recorded here
-after their reports. The final validation record is a documentation-only
-delta on the tested code candidate `269b28b4`; no product, test, fixture,
-script or Makefile byte changed after that candidate. Earlier script-only
-fixes after `22044c0d` are classified in the gate table.
+Independent QA audit task-6 ran read-only on code candidate `269b28b4`
+and documentation HEAD `35b540e4`. Verdicts: C01 PASS, C02 PASS, C03 PASS,
+C04 INCOMPLETE for the literal free-as-data claim (F-02), C05 PASS, C06
+PASS, C07 PASS, C08 INCOMPLETE for missing host-side damaged copies and
+transcripts (F-04), C09 PASS, C10 INCOMPLETE. Overall verdict: INCOMPLETE,
+not DONE. QA findings: F-01 blocker mandatory `test-ext4-rw` FAIL x3 and
+budget exhausted; F-02 C04 free-as-data claim not implemented/tested as
+stated; F-03 stale ADR 0238 refusal sentence; F-04 C08 raw damaged copies
+and e2fsck transcripts ephemeral in Docker; F-05 C02 validation wording
+overstated VM coverage; F-06 final docs run record lacked head/status.
+
+Fresh independent dept-review task-7 also ran read-only on `269b28b4`
+and `35b540e4`. Verdict: FAIL, not accepted for DONE; mandatory
+`test-ext4-rw` failed 3/3 attempts and C10 is incomplete. Reviewer
+findings: F-01 same blocker; F-02 timing diagnostics overstate causal
+attribution and lack a matched `ea27f3a8` QEMU baseline; F-03 QA/reviewer
+verdicts were not yet recorded in the validation record; F-04 C04
+free-protection wording exceeds evidence (pre-existing `freeBlocks`
+boundary). The reviewer found no other blocking product defect and
+confirmed the placement, recovery, backup-policy and gate-wiring source
+and raw-evidence audit.
+
+Lead disposition in this documentation-only delta: F-02 timing wording
+now says timing-sensitive harness hypothesis with causal attribution
+UNKNOWN and no matched baseline; F-03 ADR 0238 wording corrected and
+these verdicts recorded; F-04 C04 and ADR 0239 scope corrected to the
+tested allocation/mount invariants with the pre-existing free-path
+boundary explicit; F-05 C02 wording narrowed to host vs VM evidence;
+F-06 docs gate was rerun with full `head`/`status` evidence; QA F-04 C08
+damaged raw copies, repaired/wrong/no-backup copies, debugfs trees and
+e2fsck transcripts are preserved host-side in
+`.dsh/runs/m8c/20261226-204121-external-backup-evidence.0aZWMLgh`. QA
+F-01 and reviewer F-01 remain unresolved: the mandatory gate is still
+FAIL/INCOMPLETE and cannot be waived. Recheck verdicts on this corrected
+documentation and evidence delta are recorded below after the independent
+reviewers recheck; no product, test, fixture, script or Makefile byte
+changed after the tested candidate `269b28b4`.
 
 Known limits not hidden by the results: GDT_CSUM-only cannot detect all
 plausible primary, bitmap or journal corruption; reversed distinct slots
