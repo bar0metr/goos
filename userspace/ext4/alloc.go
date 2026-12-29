@@ -269,6 +269,62 @@ func (fs *FS) findRun(bitmap []byte, from uint64, count uint64, want uint64, sta
 	return 0, 0
 }
 
+// protectedOverlap reports whether two half-open intervals intersect.
+func protectedOverlap(start, end, first, last uint64) bool {
+	return start < last && first < end
+}
+
+// rejectProtectedRange refuses a free run that intersects [first, first+length).
+func rejectProtectedRange(start, end, first, length uint64) error {
+	last, ok := addOK(first, length)
+	if !ok || protectedOverlap(start, end, first, last) {
+		return corrupt("freeing protected metadata block")
+	}
+	return nil
+}
+
+// rejectProtectedFree checks the whole run against static metadata before
+// freeBlocks stages anything: the reserved superblock, descriptor table and
+// reserved GDT span of every target group that carries a copy, and every
+// group's block bitmap, inode bitmap and inode table. With flex_bg, metadata
+// may sit in any group, so every descriptor is scanned regardless of its
+// uninitialized flags. Without flex_bg, validation confines a group's
+// metadata to that group, so only the target groups' descriptors matter.
+func (fs *FS) rejectProtectedFree(start, end uint64) error {
+	firstGroup := fs.groupOf(start)
+	lastGroup := fs.groupOf(end - 1)
+	for group := firstGroup; group <= lastGroup; group++ {
+		if !fs.groupHasSuper(group) {
+			continue
+		}
+		first, last, ok := fs.baseMetaBounds(group)
+		if !ok || protectedOverlap(start, end, first, last) {
+			return corrupt("freeing protected metadata block")
+		}
+	}
+	scanFirst, scanLast := uint64(firstGroup), uint64(lastGroup)
+	if fs.sb.Features.Incompat&incompatFlexBG != 0 {
+		scanFirst, scanLast = 0, fs.groups-1
+	}
+	itableBlocks := fs.inodeTableBlocks()
+	for group := scanFirst; group <= scanLast; group++ {
+		desc, err := fs.group(uint32(group))
+		if err != nil {
+			return err
+		}
+		if err := rejectProtectedRange(start, end, desc.BlockBitmap, 1); err != nil {
+			return err
+		}
+		if err := rejectProtectedRange(start, end, desc.InodeBitmap, 1); err != nil {
+			return err
+		}
+		if err := rejectProtectedRange(start, end, desc.InodeTable, itableBlocks); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // freeBlocks returns a run to the bitmaps. Freeing a block that is already
 // free is damage, not a no-op.
 func (fs *FS) freeBlocks(start uint64, count uint64) error {
@@ -276,8 +332,12 @@ func (fs *FS) freeBlocks(start uint64, count uint64) error {
 	if start <= uint64(fs.sb.FirstDataBlock) || count == 0 {
 		return corrupt("freeing a reserved block")
 	}
-	if end, ok := addOK(start, count); !ok || end > fs.sb.BlocksCount {
+	end, ok := addOK(start, count)
+	if !ok || end > fs.sb.BlocksCount {
 		return corrupt("freeing blocks beyond the volume")
+	}
+	if err := fs.rejectProtectedFree(start, end); err != nil {
+		return err
 	}
 	for count > 0 {
 		group := fs.groupOf(start)
