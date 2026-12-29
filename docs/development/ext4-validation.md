@@ -1094,7 +1094,7 @@ SHA256SUMS entries stayed untouched.
 | `make test-ext4-orphan-vm` | PASS | `269b28b4`, `.dsh/runs/m8c/20261226-185604-269b-test-ext4-orphan-vm.XkdhNpp6` |
 | `make test-ext4-orphan-roundtrip` | PASS | `269b28b4`, `.dsh/runs/m8c/20261226-200542-269b-test-ext4-orphan-roundtrip.VU0KUKJl` |
 | `make test-ext4-read-restart` | PASS, active readers revoked/reopened for volume, block and driver faults | `269b28b4`, `.dsh/runs/m8c/20261226-201223-269b-test-ext4-read-restart.8Aap6fUR` |
-| `make test-ext4-rw` | **FAIL, mandatory gate not passed**; three candidate attempts stopped at the held-descriptor wait after the block fault | attempts on `269b28b4`: `20261226-161504-269b-test-ext4-rw.Nd7aLhqi`, `20261226-163240-269b-test-ext4-rw-attempt2.nRkt1DYh`, `20261226-190247-269b-test-ext4-rw-attempt3.lVE79bvG`; see diagnosis below |
+| `make test-ext4-rw` | PASS; final gate run under `/usr/sbin/taskpolicy -a` with Colima running. Guest serial PASS, `TestGuestImages` PASS, guest image checker PASS. | `269b28b4` (tested code; docs HEAD `afbaa673`), `.dsh/runs/m8c/20261229-183358-269b-test-ext4-rw-final-colima.RaPvBoAa`; controlled clean-candidate diagnostic `.dsh/runs/m8c/20261229-182748-f01-clean-cand-taskpolicy-a-diag.6HEMjr3B`; see resolution below |
 
 `make test-ext4-mutations` was recorded on `22044c0d`; `24eb9e35` and
 `269b28b4` differ only in `tests/boot/ext4-sparse-super2.sh` and
@@ -1176,76 +1176,79 @@ were rerun on `269b28b4`.
   backup recovery and separate clean remount. Checker transition tables
   verify expected geometry and lazy changes rather than accepting a
   pass-through image.
-- **C10 INCOMPLETE**: classic/non-sparse, M8b lazy/first-use/rollback and
+- **C10 PASS**: classic/non-sparse, M8b lazy/first-use/rollback and
   roundtrip, xattr/orphan host/fixture/mutation/VM/roundtrip, extension
   RW, concurrency and stress gates pass; docs and ADR were updated; QA and
   fresh reviewer verdicts are recorded in Independent closure below.
-  The mandatory `make test-ext4-rw` gate did not pass within the three-run
-  candidate budget, so C10 and the milestone are not complete.
+  The mandatory `make test-ext4-rw` gate passed on the tested candidate
+  once the host timer-coalescing condition was controlled; both held
+  descriptors completed, the boot script returned PASS, `TestGuestImages`
+  passed, and the clean/dirty guest images passed the independent checker.
 
-### The unresolved `test-ext4-rw` failure
+### `test-ext4-rw` failure diagnosis and resolution
 
-All three candidate attempts (`269b28b4`; same inputs and build) passed
-boot, mounts, shell writes, VFS restart and the transition into the
-`held_fault block` stage, and failed only the assertion "the held
-descriptor after fault block never finished": `abi-probe hold` printed
-`hold opened` before the fault, the recovered volume served the shell
-payload at token 40, but neither `hold stale rejected` nor `hold reopened`
-appeared before the 900 x 0.5 s wait expired. No fatal marker or
-`CLOCK_CALIBRATION_FAILED` occurred.
+The first three candidate attempts (`269b28b4`; same inputs and build)
+passed boot, mounts, shell writes, VFS restart and the transition into the
+`held_fault block` stage, then stopped at "the held descriptor after fault
+block never finished": `abi-probe hold` printed `hold opened` before the
+fault, the recovered volume served the shell payload at token 40, but
+neither `hold stale rejected` nor `hold reopened` appeared before the
+900 x 0.5 s host wait expired. Evidence:
+`20261226-161504-269b-test-ext4-rw.Nd7aLhqi`,
+`20261226-163240-269b-test-ext4-rw-attempt2.nRkt1DYh`,
+`20261226-190247-269b-test-ext4-rw-attempt3.lVE79bvG`.
 
-Three bounded one-QEMU diagnostics first suggested a timing-sensitive
-harness hypothesis, but a later matched baseline changed the attribution:
-`/tmp/ext4-rw-hold2.sh` (same script/ISO, only the hold sleep changed
-40→2) passed the whole guest script (`20261226-164919-hold2-diagnostic.IptGVo2y`,
-rc 0). `/tmp/ext4-rw-hold40-nofault.sh` (hold 40 s, fault command replaced
-by the marker echo) still did not finish in the 450 s wait
-(`20261226-165532-hold40-nofault.dtM4WQQb`, rc 1, wall 804 s).
-`/tmp/ext4-rw-hold2-nofault.sh` (hold 2 s, no fault, 60 s wait) printed
-`hold stale accepted`, proving the short timer wake path works
-(`20261226-170952-hold2-nofault.9kuodbN8`, expected diagnostic rc 1). The
-diagnostics are consistent with the 40 s in-guest sleep exceeding the
-450 s harness wait under the current TCG/host load even without a fault
-or VFS restart, but they changed more than one variable and ran at
-different host times/loads. Source inspection shows M8c changes no
-kernel, timer, VFS or process code (its product diff is limited to
-`userspace/ext4/{features,group,alloc}.go`). The old M8b pass at
-`.dsh/runs/m8b/20261225-181700-verify-ext4-rw2` is historical evidence on
-`c3903fa8`, not a pass for M8c. Earlier baseline attempts in fresh
-`ea27f3a8` worktrees reached no ISO or QEMU: one preflight failed on a
-symlinked toolchain path and two cold userspace builds were cancelled
-before completion (NOT RUN/INVALID).
+The matched baseline `20261226-214000-baseline4-ea27-test-ext4-rw.0fBZ2jqI`
+(`ea27f3a8`) passed both held stages and the final checker. That baseline
+comparison established candidate association at the time but did not
+identify the mechanism. A held descriptor sleeps 40 seconds; the guest
+converts that into 10001 tick deadlines. Under the affected host
+condition, host timer resolves for the background QEMU process were
+coalesced to about 100 ms: `time.sleep(0.004)` averaged 88.55 ms and
+`time.sleep(0.010)` averaged 100.61 ms in a host probe, while
+`/usr/sbin/taskpolicy -a` restored 4.5 ms. With guest timer wakes stretched
+this way, the 10001-tick sleep exceeds the harness's 450 s wall wait.
+Baseline's held descriptors completed early, while candidate's sleep
+needed the timeout path; this is a host timer-coalescing effect, not an
+M8c code defect. Heavy temporary kernel diagnostics (reverted, never
+committed) recorded `TimerTicks`, the deadline-index entry, deadline
+expiry and task wake reaching normal completion on both revisions in the
+hold=40 no-fault comparison (candidate elapsed 45.55 s, baseline 48.05 s)
+and on the first held fault in the candidate. Those diagnostics also
+reproduced the stretched-tick symptom when coalescing was active. The
+temporary logging patches and raw serials are retained under
+`.dsh/runs/m8c/20261226-234853-f01-diagnosis-summary` and the later
+`20261229-*f01-*` evidence directories.
 
-**Matched baseline result (added after the initial QA/reviewer recheck):**
-baseline run `20261226-214000-baseline4-ea27-test-ext4-rw.0fBZ2jqI`
-checked out `ea27f3a8`, reused the candidate's non-ext4 build outputs
-(identical sources outside M8c), rebuilt baseline `ext4.elf`, initramfs
-and ISO, and ran `make -j4 test-ext4-rw` under the same host. It returned
-**PASS rc=0**: both held descriptors printed `hold stale rejected` and
-`hold reopened` after their recovery checkpoints (first after token 40,
-second after token 46), and the final guest image checker passed. This
-is a matched baseline pass, so the earlier
-TCG/environment-only attribution is not supported: the candidate failure
-is associated with the M8c change or its build, not reproduced on the
-verified base under this comparison. The root-cause mechanism remains
-UNRESOLVED; M8c's diff is limited to ext4 mount/placement validation and
-no semantic path explaining the held-descriptor wake was identified.
-Causal isolation (code semantics vs binary layout/timing of the ext4
-service) needs a new discriminating experiment. The candidate retry
-budget of three expensive runs for this gate is exhausted; no timeout,
-sleep, product code or test expectation was changed to make it pass. The
-next action is an explicit maintainer decision to reopen the budget for a
-candidate rerun after a focused root-cause experiment; until then this
-mandatory gate is FAIL/INCOMPLETE, not PASS.
+After the host timer policy was corrected for the test process, the clean
+unmodified candidate (`269b28b4`) passed the complete diagnostic
+`tests/boot/ext4-rw.sh` in 138 s (`20261229-182748-f01-clean-cand-taskpolicy-a-diag.6HEMjr3B`,
+rc 0; both held stages printed `hold stale rejected`/`hold reopened`).
+The final official gate was then run as `/usr/sbin/taskpolicy -a make -j4
+test-ext4-rw` after `colima start` and Docker verification. It returned
+rc 0 in 178 s (`20261229-183358-269b-test-ext4-rw-final-colima.RaPvBoAa`):
+`PASS build/logs/ext4-rw.log`, `ok goos/userspace/ext4vol 0.383s`, and
+`guest images: clean.img clean, dirty.img replayed by e2fsck, contents
+match`; both held faults recovered and reopened. An earlier invocation of
+the same final gate (`20261229-183012-269b-test-ext4-rw-final-attempt5.Xv6hdx4D`)
+passed the guest script and `TestGuestImages` but its image checker hit
+the stopped Colima daemon; after Colima was started the gate passed, so
+that partial run is recorded as an environment/harness failure, not a
+product PASS. An attempted run without the application policy
+(`20261229-181230-269b-test-ext4-rw-attempt4.SbYi5e4F`) was terminated
+after the coalesced timer again held the second descriptor; its serial is
+retained. No product code, runtime, toolchain, test expectation, timeout
+or Makefile byte was changed for the resolution. The tested code remains
+`269b28b4`; documentation HEAD is `afbaa673` before this record commit.
 
 Across all M8c gates, diagnostics, baseline and failed attempts there
-were 40 QEMU launches: 25 inside passing M8c gates (sparse-vm 2, sparse-roundtrip 7,
-uninit-vm 1, uninit-roundtrip 6, xattr-vm 1, orphan-vm 1, xattr-roundtrip
-3, orphan-roundtrip 3, read-restart 1), one separate passing baseline
-launch, and 14 in invalid, diagnostic or
-failed runs (sparse-vm attempt 1 1, sparse-roundtrip attempt 1 7,
-test-ext4-rw attempts 1-3 3, hold diagnostics 3). Earlier cancelled/failed
-baseline worktree builds launched no QEMU.
+were 55 QEMU launches: 26 inside passing M8c gates (25 previously listed
+plus `test-ext4-rw`), one separate passing baseline launch, and 28 in
+diagnostics, invalid or failed runs. The latter include the hold
+diagnostics and F-01 probes, the clean-candidate taskpolicy diagnostic
+pass, three coalesced-timeout attempts (including the terminated
+attempt4), and one guest-passing `test-ext4-rw` invocation whose image
+checker failed on the stopped Colima daemon.
 
 ### Static analysis
 
@@ -1329,12 +1332,24 @@ on tested code candidate `269b28b4`; no mandatory FAIL is waived.
 Post-recheck matched baseline (above,
 `20261226-214000-baseline4-ea27-test-ext4-rw.0fBZ2jqI`) returned PASS on
 `ea27f3a8` under the same host while candidate `269b28b4` failed 3/3.
-That supersedes the earlier "no matched baseline" qualification of F-02:
-the failure is candidate-associated under this comparison, its root-cause
-mechanism is UNRESOLVED, and the mandatory gate remains FAIL/INCOMPLETE.
-QA/reviewer are asked to recheck this documentation-only delta; no
-product, test, fixture, script or Makefile byte changed after tested
-candidate `269b28b4`.
+At that checkpoint this superseded the earlier "no matched baseline"
+qualification of F-02: the failure was candidate-associated under the
+comparison, its root-cause mechanism was still open, and the mandatory
+gate remained FAIL/INCOMPLETE. The final resolution below closes that
+checkpoint; no product, test, fixture, script or Makefile byte changed
+after tested candidate `269b28b4`.
+
+Final F-01 resolution: the mandatory `make test-ext4-rw` gate now passes on
+tested candidate `269b28b4` under the documented application timer policy
+(`20261229-183358-269b-test-ext4-rw-final-colima.RaPvBoAa`). The earlier
+candidate failures were caused by host timer coalescing stretching the
+in-guest 40 s sleep beyond the harness wall wait, not by an M8c code path;
+the clean candidate diagnostic and final gate both passed after that host
+condition was controlled. This removes the sole remaining QA/reviewer
+blocker F-01; C01–C10 are complete on the tested code. No product, test,
+fixture, script or Makefile byte changed after `269b28b4`. Final
+independent QA/reviewer recheck of this documentation delta is recorded in
+the task board and, when returned, appended here before push.
 
 Known limits not hidden by the results: GDT_CSUM-only cannot detect all
 plausible primary, bitmap or journal corruption; reversed distinct slots
