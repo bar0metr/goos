@@ -1461,10 +1461,11 @@ and new `userspace/ext4/qa_sparse_super2_free_test.go` (sha256
 `.dsh/runs/m8c/20261229-212643-corrective-candidate-fingerprint.TLJPIrbQ`).
 Those exact bytes were committed unchanged as
 `1d4d791015204e4fe5c71654d652545ad19dadc6` ("fix: protect ext4 metadata
-from free runs"); doc-only edits follow. All gates in the table below
-exited 0 with full logs preserved (the two explicitly recorded earlier
+from free runs"); doc-only edits follow. Every make gate in the table below
+exited 0 with full logs preserved; the PVS analyzer returned its expected
+findings status 1 (24 existing records, 0 technical), and the two earlier
 development attempts before the final focused pass were test-file
-mistakes, not failures of the final candidate):
+mistakes, not failures of the final candidate:
 
 | Gate | Result | Evidence |
 |---|---|---|
@@ -1511,6 +1512,21 @@ the host scheduler/timer policy was the difference. The corrective
 iteration adds 26 QEMU launches (rw 1, sparse-vm 2, sparse-roundtrip 7,
 uninit-vm 1, uninit-roundtrip 6, xattr-vm 1, xattr-roundtrip 3,
 orphan-vm 1, orphan-roundtrip 3, read-restart 1).
+
+**Final independent acceptance (task-19 QA, task-20 dept-review).** Both
+read-only reviewers verified the hashes above on clean branch
+`feat/ext4-sparse-super2` at docs commit `69af1f0a` (code/test
+`1d4d7910`) and returned **ACCEPT** for DONE/push. QA's pre-final task-18
+findings C-01 (xattr/orphan mutations), C-02 (race retry/PVS/final
+docs-lint), C-03 (read-restart) and C-04 (precedence/no-staging wording)
+are closed. QA verdict: C01–C10 PASS, original C04 PASS — protected
+metadata cannot be allocated or freed as data — corrective iteration
+accepted, M8c DONE. Dept-review confirmed C04 implementation correctness
+and boundedness, the seven independent tests, all gate evidence, the race
+timeout/retry transparency and the 24-record PVS comparison; no new
+material defect or untruthfulness, F-01 remains closed. The sole editorial
+PVS-exit wording note is corrected in this follow-up record. Prior
+evidence and attempt history are preserved.
 
 Known limits not hidden by the results: GDT_CSUM-only cannot detect all
 plausible primary, bitmap or journal corruption; reversed distinct slots
