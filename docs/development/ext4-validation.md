@@ -1204,9 +1204,12 @@ comparison established candidate association at the time but did not
 identify the mechanism. A held descriptor sleeps 40 seconds; the guest
 converts that into 10001 tick deadlines. Under the affected host
 condition, host timer resolves for the background QEMU process were
-coalesced to about 100 ms: `time.sleep(0.004)` averaged 88.55 ms and
-`time.sleep(0.010)` averaged 100.61 ms in a host probe, while
-`/usr/sbin/taskpolicy -a` restored 4.5 ms. With guest timer wakes stretched
+coalesced to about 100 ms. A saved host probe
+(`.dsh/runs/m8c/20261229-184357-host-timer-probe.r9UTDzru`) measured
+`time.sleep(0.004)` at 173.94 ms and `time.sleep(0.010)` at 180.15 ms
+average (earlier probes saw 88.55 ms and 100.61 ms), `caffeinate` alone at
+83.39 ms, while `/usr/sbin/taskpolicy -a` restored 4.49 ms average
+(earlier 4.5 ms). With guest timer wakes stretched
 this way, the 10001-tick sleep exceeds the harness's 450 s wall wait.
 Baseline's held descriptors completed early, while candidate's sleep
 needed the timeout path; this is a host timer-coalescing effect, not an
@@ -1237,9 +1240,20 @@ that partial run is recorded as an environment/harness failure, not a
 product PASS. An attempted run without the application policy
 (`20261229-181230-269b-test-ext4-rw-attempt4.SbYi5e4F`) was terminated
 after the coalesced timer again held the second descriptor; its serial is
-retained. No product code, runtime, toolchain, test expectation, timeout
-or Makefile byte was changed for the resolution. The tested code remains
-`269b28b4`; documentation HEAD is `afbaa673` before this record commit.
+retained. The candidate budget history is explicit: attempts 1–3 were the
+three failed candidate runs before the budget limit; after diagnosis the
+Lead reported the blocked state and asked for a maintainer decision, and
+the user explicitly replied **"I allow, just finish the task, please"**
+on 2026-12-29 (direct response to that blocked report). That authorization
+reopened the candidate retry budget for completing the diagnosis and the
+mandatory gate. Attempts 4–6 are therefore recorded without resetting the
+history: attempt4 was terminated under host coalescing, attempt5 was an
+environment/harness failure at the stopped Colima checker, and attempt6
+(`20261229-183358-269b-test-ext4-rw-final-colima.RaPvBoAa`) is the PASS
+recorded above. No product code, runtime, toolchain, test expectation,
+timeout or Makefile byte was changed for the resolution. The tested code
+remains `269b28b4`; documentation HEAD before this record commit was
+`afbaa673` and the prior record commit is `505cd767`.
 
 Across all M8c gates, diagnostics, baseline and failed attempts there
 were 55 QEMU launches: 26 inside passing M8c gates (25 previously listed
@@ -1350,6 +1364,29 @@ blocker F-01; C01–C10 are complete on the tested code. No product, test,
 fixture, script or Makefile byte changed after `269b28b4`. Final
 independent QA/reviewer recheck of this documentation delta is recorded in
 the task board and, when returned, appended here before push.
+
+Final independent recheck after the F-01 resolution (task-12 QA,
+task-13 dept-review) ran read-only on docs HEAD
+`505cd767ce5dfd4660f97f7955ebe8635546015a`, with tested code still
+`269b28b4` and a clean worktree. QA confirmed F-01 CLOSED, the final gate
+evidence (`PASS build/logs/ext4-rw.log`, `ok goos/userspace/ext4vol
+0.383s`, `guest images: clean.img clean, dirty.img replayed by e2fsck,
+contents match`), both held fault recoveries, the clean diagnostic rc0,
+attempt4/5 classifications, the 55-QEMU arithmetic, and returned C01–C10
+PASS and overall M8c **DONE** with no remaining blocker. Dept-review
+confirmed F-01 technically resolved, the final gate a valid PASS, clean
+uninstrumented kernel/ISO restored, no product/test/timeout change after
+`269b28b4`, and found one documentation/authorization issue: the record
+did not state the explicit user reopening of the exhausted retry budget.
+The reviewer's conditional acceptance required recording that
+authorization; the explicit user reply "I allow, just finish the task,
+please" is recorded in the resolution section above. This final docs
+delta also records both verdicts; no product/test/fixture/script or
+Makefile byte changed. Earlier minor QA/reviewer evidence packaging notes
+(the host sleep probe initially lacked a saved raw log; the docs-final
+directory has logs/status but no head/exit-code files) do not affect the
+verdicts; the raw timer probe is now saved at
+`.dsh/runs/m8c/20261229-184357-host-timer-probe.r9UTDzru`.
 
 Known limits not hidden by the results: GDT_CSUM-only cannot detect all
 plausible primary, bitmap or journal corruption; reversed distinct slots
