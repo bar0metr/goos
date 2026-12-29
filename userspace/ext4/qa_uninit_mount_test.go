@@ -186,7 +186,7 @@ func TestQAUninitStoredSeedProfileWritable(t *testing.T) {
 	checkVolume(t, device)
 }
 
-func TestQAUninitSparseSuper2ReadOnlyControls(t *testing.T) {
+func TestQAUninitSparseSuper2WritableControls(t *testing.T) {
 	for _, name := range []string{"sparse-super2", "sparse-super2-gdt"} {
 		t.Run(name, func(t *testing.T) {
 			data := fixture(t, name).data
@@ -209,8 +209,8 @@ func TestQAUninitSparseSuper2ReadOnlyControls(t *testing.T) {
 			if err != nil {
 				t.Fatalf("read-only sparse_super2 mount: %v", err)
 			}
-			if fs.Status().Negotiation.Support != ReadOnly {
-				t.Fatalf("sparse_super2 negotiated %v", fs.Status().Negotiation.Support)
+			if fs.Status().Negotiation.Support != ReadWrite {
+				t.Fatalf("sparse_super2 negotiated %v, want ReadWrite", fs.Status().Negotiation.Support)
 			}
 			if err := fs.Unmount(); err != nil {
 				t.Fatal(err)
@@ -219,7 +219,36 @@ func TestQAUninitSparseSuper2ReadOnlyControls(t *testing.T) {
 				t.Fatalf("read-only sparse_super2 mount wrote %d times", device.writes)
 			}
 			checkVolume(t, fixture(t, name))
-			qaUninitExpectMount(t, data, true, KindReadOnly, "sparse_super2")
+			// The former blanket read-write refusal is replaced by a real
+			// writable mount and mutation on both checksum profiles.
+			rwDevice := &scratchDevice{data: qaUninitCopy(data)}
+			rw, err := mountScratch(rwDevice, testClock())
+			if err != nil {
+				t.Fatalf("writable sparse_super2 mount: %v", err)
+			}
+			file, err := rw.Create(root(t, rw), []byte("qa-uninit-supplement"), ModeRegular|0o644, 0, 0)
+			if err != nil {
+				t.Fatalf("create on writable sparse_super2: %v", err)
+			}
+			if _, err := rw.WriteFile(file, 0, []byte("writable now\n")); err != nil {
+				t.Fatal(err)
+			}
+			if err := rw.Sync(); err != nil {
+				t.Fatal(err)
+			}
+			file, err = rw.Inode(file.Number)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := string(readAll(t, rw, file)); got != "writable now\n" {
+				t.Fatalf("writable sparse_super2 read back %q", got)
+			}
+			if err := rw.Unmount(); err != nil {
+				t.Fatal(err)
+			}
+			if err := verifyVolume(rwDevice); err != nil {
+				t.Fatalf("sparse_super2 volume accounting: %v", err)
+			}
 		})
 	}
 }

@@ -143,13 +143,24 @@ func (fs *FS) inodeTableBlocks() uint64 {
 // baseMetaBounds returns the reserved superblock, descriptor table and
 // reserved GDT interval at the start of a group that carries a backup. The
 // first block is the boot area of a 1 KiB volume, which precedes group 0.
-func (fs *FS) baseMetaBounds(group uint32) (uint64, uint64) {
+// ok is false when the end overflowed.
+func (fs *FS) baseMetaBounds(group uint32) (uint64, uint64, bool) {
 	start := fs.groupStart(group)
 	first := start
 	if group == 0 {
 		first = 0
 	}
-	return first, start + 1 + fs.descriptorTableBlocks() + uint64(fs.sb.ReservedGDTBlocks)
+	last, ok := addOK(start, 1)
+	if !ok {
+		return 0, 0, false
+	}
+	if last, ok = addOK(last, fs.descriptorTableBlocks()); !ok {
+		return 0, 0, false
+	}
+	if last, ok = addOK(last, uint64(fs.sb.ReservedGDTBlocks)); !ok {
+		return 0, 0, false
+	}
+	return first, last, true
 }
 
 func packRange(start uint64, kind uint64) uint64 { return start<<2 | kind }
@@ -207,6 +218,28 @@ func markGroupRun(bits []byte, start, end, first, last uint64) {
 	}
 }
 
+// validateBackupGroups checks the raw sparse_super2 slots once before any
+// placement decision. A zero slot is an unused placeholder; a nonzero slot
+// names a backup group, and duplicates are rejected more strictly than
+// Linux's membership test. Stale slots are ignored when the feature is
+// clear. This runs after replay, not in the recovery bootstrap, which may
+// read a torn primary whose committed journal copy restores valid slots.
+func (fs *FS) validateBackupGroups() error {
+	if fs.sb.Features.Compat&compatSparseSuper2 == 0 {
+		return nil
+	}
+	first, second := fs.sb.BackupGroups[0], fs.sb.BackupGroups[1]
+	for _, group := range [...]uint32{first, second} {
+		if group != 0 && uint64(group) >= fs.groups {
+			return corrupt("sparse_super2 backup group out of range")
+		}
+	}
+	if first != 0 && first == second {
+		return corrupt("sparse_super2 backup groups are duplicated")
+	}
+	return nil
+}
+
 // validateGroups checks every descriptor once at mount: checksums, legal
 // group flags, metadata locations inside the volume and outside every
 // superblock, descriptor and reserved GDT area, and disjoint metadata
@@ -218,6 +251,9 @@ func markGroupRun(bits []byte, start, end, first, last uint64) {
 // deliberately left to writable mounts: Linux tolerates their lag after
 // an unclean shutdown.
 func (fs *FS) validateGroups() error {
+	if err := fs.validateBackupGroups(); err != nil {
+		return err
+	}
 	itableBlocks := fs.inodeTableBlocks()
 	ranges := make([]uint64, 0, int(fs.groups)*3)
 	for group := uint32(0); uint64(group) < fs.groups; group++ {
@@ -252,9 +288,9 @@ func (fs *FS) validateGroups() error {
 			return corrupt("group counts larger than the group")
 		}
 		if fs.groupHasSuper(group) {
-			first, end := fs.baseMetaBounds(group)
+			first, end, ok := fs.baseMetaBounds(group)
 			groupEnd := fs.groupStart(group) + fs.groupBlocks(group)
-			if end < first || end > groupEnd {
+			if !ok || end < first || end > groupEnd {
 				return corrupt("backup superblock or descriptor table outside its group")
 			}
 		}
@@ -303,7 +339,11 @@ func (fs *FS) validateGroups() error {
 		if !fs.groupHasSuper(group) {
 			continue
 		}
-		first, last := fs.baseMetaBounds(group)
+		first, last, ok := fs.baseMetaBounds(group)
+		groupEnd := fs.groupStart(group) + fs.groupBlocks(group)
+		if !ok || last < first || last > groupEnd {
+			return corrupt("backup superblock or descriptor table outside its group")
+		}
 		for mi < len(ranges) {
 			_, end := fs.rangeBounds(ranges[mi])
 			if end > first {
@@ -321,7 +361,6 @@ func (fs *FS) validateGroups() error {
 	// A block bitmap the descriptor marks uninitialized must agree with the
 	// free count its geometry derives: group blocks minus every reserved
 	// base block and every group's metadata interval physically inside it.
-	baseBlocks := 1 + fs.descriptorTableBlocks() + uint64(fs.sb.ReservedGDTBlocks)
 	mi = 0
 	for group := uint32(0); uint64(group) < fs.groups; group++ {
 		desc, err := fs.group(group)
@@ -347,7 +386,11 @@ func (fs *FS) validateGroups() error {
 		}
 		overhead := uint64(0)
 		if fs.groupHasSuper(group) {
-			overhead += baseBlocks
+			_, last, ok := fs.baseMetaBounds(group)
+			if !ok || last < start || last > end {
+				return corrupt("backup superblock or descriptor table outside its group")
+			}
+			overhead += last - start
 		}
 		for index := mi; index < len(ranges); index++ {
 			first, last := fs.rangeBounds(ranges[index])

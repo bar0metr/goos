@@ -45,6 +45,19 @@ options work with the CRC16 profile. A journal written with Linux
 checksummed v2 or v3 journal on a `uninit_bg`-only volume is also refused
 read-write before any write.
 
+M8c also writes 4 KiB volumes with `sparse_super2` on either checksum
+profile (ADR 0239). The two `s_backup_bgs` slots place backup superblocks
+and descriptor tables instead of the classic sparse rule; a zero slot is
+an unused placeholder, so one-backup and zero-backup volumes are legal.
+GoOS validates the slot values and the complete reserved span before
+writing. Ordinary GoOS writes maintain the primary superblock and group
+descriptor table; backup copies stay at their `mke2fs` snapshot and may
+show older free counts or state bits. They are not an automatic journal
+substitute. To repair a damaged disposable copy with a verified backup
+block number, use `e2fsck -f -y -b <backup-block> -B 4096` with the pinned
+e2fsprogs, then verify with `e2fsck -fn` and `debugfs`. Resizing is not
+supported.
+
 docs/development/ext4-feature-matrix.md lists every feature bit and what
 the reader does with it. Block-mapped ext3-style files and 1 or 2 KiB
 blocks mount read-only.
@@ -205,3 +218,16 @@ use and validates the clean extracted images. `make
 test-ext4-uninit-roundtrip` runs Linux 6.12, GoOS, Linux and GoOS again,
 then preserves a raw dirty cut and recovers it. These targets are wired
 into `test-all` and `release-check`.
+
+`make test-ext4-sparse-super2-unit` runs the sparse_super2 placement,
+slot-validation, allocation, backup-policy, rollback and crash-cut host
+tests. `make test-ext4-sparse-super2-fixtures` checks the pinned zero-,
+one- and two-backup, non-classic backup, both-bits, non-sparse, flex and
+orphan_file combination images independently. `make
+test-ext4-sparse-super2-mutations` exports clean and crash-cut images and
+checks them with pinned e2fsck and debugfs, including explicit backup
+recovery and negative controls. `make test-ext4-sparse-super2-vm` boots
+real GoOS mutations on both checksum profiles, and `make
+test-ext4-sparse-super2-roundtrip` runs the Linux 6.12 to GoOS to Linux to
+GoOS handoff and dirty recovery. These targets are wired into `test-all`
+and `release-check`.

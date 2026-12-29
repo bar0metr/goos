@@ -52,6 +52,18 @@ mount refuses pending orphan work; a writable mount validates the orphan
 file, cleans it and clears the bit on clean unmount only when both orphan
 structures are empty.
 
+`sparse_super2` is writable on either checksum profile (ADR 0239). Group 0
+holds the primary superblock; other groups carry a backup only when named by
+`s_backup_bgs[0]` or `s_backup_bgs[1]`, which takes precedence over the
+classic `sparse_super` rule. A zero slot is an unused placeholder, so
+`{0,0}` has no secondary backup and `{0,1}` or `{1,0}` has one. Nonzero
+slots must be in range; duplicate nonzero slots are rejected as corrupt,
+while reversed distinct slots are accepted without rewriting. A backup's
+superblock, descriptor table copy and reserved GDT span must fit inside its
+physical group. Ordinary writes maintain primary metadata only; backup
+copies stay at their creation snapshot and may lag mutable counters and
+state.
+
 <!-- matrix:begin -->
 | Feature | Word | Bit | Support | Constraint |
 |---|---|---|---|---|
@@ -64,7 +76,7 @@ structures are empty.
 | `lazy_bg` | compat | `0x00000040` | read-only | obsolete lazy group initialization |
 | `exclude_inode` | compat | `0x00000080` | reject | snapshot exclusion is not implemented |
 | `exclude_bitmap` | compat | `0x00000100` | reject | snapshot exclusion is not implemented |
-| `sparse_super2` | compat | `0x00000200` | read-only | backup superblock placement is not maintained |
+| `sparse_super2` | compat | `0x00000200` | read-write | explicit s_backup_bgs placement is maintained; primary metadata only, backup copies stay as created |
 | `fast_commit` | compat | `0x00000400` | read-only | clean volumes only; fast commits are never replayed |
 | `stable_inodes` | compat | `0x00000800` | read-write | inodes are never renumbered |
 | `orphan_file` | compat | `0x00001000` | read-write | inodes are tracked in the orphan file, with classic list fallback when it is full |
@@ -119,8 +131,15 @@ structures are empty.
 | `INODE_UNINIT` on group 0 | reject as corrupt |
 | `INODE_UNINIT` with used inodes or directories | reject as corrupt |
 | `BLOCK_UNINIT` free count different from geometry-derived post-init free blocks | reject as corrupt before writing |
+| `sparse_super2` with both sparse bits set | writable: explicit `s_backup_bgs` placement wins over classic `sparse_super` |
+| Neither `sparse_super` nor `sparse_super2` | writable: every group carries a primary copy or backup |
+| Nonzero `s_backup_bgs` slot at or above the group count, including `0xFFFFFFFF` | reject as corrupt before writing |
+| Equal nonzero `s_backup_bgs` slots | reject as corrupt; stricter than Linux's membership test |
+| Reversed distinct `s_backup_bgs` slots or zero in either slot | accepted as an unordered set; image bytes are not rewritten |
+| Backup superblock, descriptor copy or reserved GDT span outside its physical group, including the final partial group | reject as corrupt before writing |
 | Metadata pointers outside the volume, outside their group without `flex_bg`, overlapping each other, a backup superblock, descriptor table or reserved GDT area | reject as corrupt |
 | Initialized block bitmap marks a reserved metadata block free | reject as corrupt before writing |
+| A free run intersects a superblock, descriptor table, reserved GDT guard or any group's block bitmap, inode bitmap or inode table | reject as corrupt before staging any free mutation, across checksum profiles and sparse placement modes; with `flex_bg` metadata is checked in every group |
 | Reserved inodes in group 0 marked free | reject as corrupt before writing |
 | Block size other than 1, 2 or 4 KiB | reject |
 | More than 2^20 block groups | reject |

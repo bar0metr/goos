@@ -86,7 +86,6 @@ func TestQAUninitNegotiationTable(t *testing.T) {
 		edit func(*FeatureSet)
 		want Support
 	}{
-		{"sparse_super2", func(s *FeatureSet) { s.Compat |= compatSparseSuper2 }, ReadOnly},
 		{"large_dir", func(s *FeatureSet) { s.Incompat |= incompatLargeDir }, ReadOnly},
 		{"quota", func(s *FeatureSet) { s.ROCompat |= roCompatQuota }, ReadOnly},
 		{"fast_commit", func(s *FeatureSet) { s.Compat |= compatFastCommit }, ReadOnly},
@@ -110,6 +109,73 @@ func TestQAUninitNegotiationTable(t *testing.T) {
 	if got := Negotiate(set); got.Support != Reject {
 		t.Fatalf("reject must dominate both-bit read-only: %+v", got)
 	}
+
+	// sparse_super2 is writable on both checksum profiles, with and without
+	// the classic sparse_super bit; the remaining restrictions still win.
+	for _, tc := range []struct {
+		name string
+		edit func(*FeatureSet)
+	}{
+		{"metadata+sparse2+both-sparse-bits", func(s *FeatureSet) {
+			s.ROCompat |= roCompatMetadataCsum
+			s.Compat |= compatSparseSuper2
+		}},
+		{"metadata+sparse2-only", func(s *FeatureSet) {
+			s.ROCompat |= roCompatMetadataCsum
+			s.ROCompat &^= roCompatSparseSuper
+			s.Compat |= compatSparseSuper2
+		}},
+		{"gdt+sparse2+both-sparse-bits", func(s *FeatureSet) {
+			s.ROCompat |= roCompatGDTCsum
+			s.Compat |= compatSparseSuper2
+		}},
+		{"gdt+sparse2-only", func(s *FeatureSet) {
+			s.ROCompat |= roCompatGDTCsum
+			s.ROCompat &^= roCompatSparseSuper
+			s.Compat |= compatSparseSuper2
+		}},
+	} {
+		set := base
+		tc.edit(&set)
+		if got := Negotiate(set); got.Support != ReadWrite {
+			t.Errorf("%s: Negotiate = %v (%s), want ReadWrite", tc.name, got.Support, got.Reason)
+		}
+	}
+	withSparse2 := withG
+	withSparse2.Compat |= compatSparseSuper2
+	for _, feature := range []struct {
+		name string
+		edit func(*FeatureSet)
+		want Support
+	}{
+		{"large_dir", func(s *FeatureSet) { s.Incompat |= incompatLargeDir }, ReadOnly},
+		{"quota", func(s *FeatureSet) { s.ROCompat |= roCompatQuota }, ReadOnly},
+		{"fast_commit", func(s *FeatureSet) { s.Compat |= compatFastCommit }, ReadOnly},
+		{"mmp", func(s *FeatureSet) { s.Incompat |= incompatMMP }, Reject},
+		{"meta_bg", func(s *FeatureSet) { s.Incompat |= incompatMetaBG }, Reject},
+		{"encrypt", func(s *FeatureSet) { s.Incompat |= incompatEncrypt }, Reject},
+	} {
+		set := withSparse2
+		feature.edit(&set)
+		if got := Negotiate(set); got.Support != feature.want {
+			t.Errorf("gdt+sparse2+%s: Negotiate = %v (%s), want %v", feature.name, got.Support, got.Reason, feature.want)
+		}
+	}
+	noChecksum := withoutSparseBits(base)
+	noChecksum.Compat |= compatSparseSuper2
+	if got := Negotiate(noChecksum); got.Support != ReadOnly {
+		t.Fatalf("sparse_super2 without a checksum profile: %+v, want ReadOnly", got)
+	}
+	bothCsum := withSparse2
+	bothCsum.ROCompat |= roCompatMetadataCsum
+	if got := Negotiate(bothCsum); got.Support != ReadOnly {
+		t.Fatalf("sparse_super2 with both checksum bits: %+v, want ReadOnly", got)
+	}
+}
+
+func withoutSparseBits(base FeatureSet) FeatureSet {
+	base.ROCompat &^= roCompatSparseSuper
+	return base
 }
 
 func baseWith(base FeatureSet, incompat, compat, ro uint32) FeatureSet {

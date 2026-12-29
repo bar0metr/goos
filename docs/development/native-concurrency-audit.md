@@ -446,6 +446,9 @@ The orphan-file layout, committed slot table, inode index and staged slot edits
 belong to the same mutation owner. Only owner-serialized unlink, truncate,
 pin/release, mount and unmount paths read or write them; workers never stage an
 orphan block or change orphan state.
+The sparse_super2 backup slots and reserved-span checks read immutable
+superblock fields and existing transient validation ranges on the owner path
+only. They add no shared state, worker access or per-operation retention.
 The service owns one `blockTransport` shared by the per-worker `blockClient`
 objects. Its mutex covers
 the complete encode/send/receive/decode/correlation-validation exchange. Exactly

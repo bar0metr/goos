@@ -49,11 +49,12 @@ The CRC16 choice follows the presence of `uninit_bg`, not the absence of
 `metadata_csum` alone. All other feature restrictions, 4 KiB block size and
 internal journal requirements remain unchanged. Unknown group flag bits and
 uninitialized flags without a group-checksum feature fail as corrupt.
-`sparse_super2` remains read-only and outside the M8b write scope. Read-only
+`sparse_super2` remained read-only and outside the M8b write scope. Read-only
 validation reads `s_backup_bgs[2]` for its backup placement instead of the
 classic `sparse_super` rule, so existing read-only sparse_super2 volumes
 keep their pinned geometry and `BLOCK_UNINIT` free counts. GoOS does not
-maintain sparse_super2 backups.
+maintain sparse_super2 backups. ADR 0239 admits the feature for writable
+mounts on both checksum profiles and supersedes this read-only limit.
 
 ### Descriptor checksum
 
@@ -222,9 +223,10 @@ controls with the same pin: `sparse-super2` (`sparse_super2` +
 (`sparse_super2` + `uninit_bg`, backup groups 1 and 7) and `uninit-nonflex`
 (writable `uninit_bg` without `flex_bg`). The sparse_super2 controls carry
 `BLOCK_UNINIT` groups 3 through 6, where the classic sparse rule would
-misplace a backup; read-only mount checks preserve their placement, and
-writable mount still refuses `sparse_super2`. The non-flex control exercises
-writable first use and rejects a metadata pointer moved into another group.
+misplace a backup; M8b read-only mount checks preserved their placement and
+refused writable `sparse_super2`. ADR 0239 later admits writable mounts on
+both profiles. The non-flex control exercises writable first use and
+rejects a metadata pointer moved into another group.
 
 Host tests cover the negotiation table, independent CRC16 and CRC32C
 vectors, descriptor sizes and field coverage, mount refusals with zero
