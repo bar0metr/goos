@@ -1126,18 +1126,24 @@ were rerun on `269b28b4`.
   span, reserved-GDT overflow, metadata overlap, protected backup metadata
   bits and `BLOCK_UNINIT` free-count mismatch; post-replay refusal tests
   bound permitted replay writes separately.
-- **C04 PASS for the tested placement and allocation invariants**:
-  independent placement/allocation tests cover backup groups
-  1, 7, 5, 10 and flex backup group 1, non-backup groups 3/5 usable at
-  their first block despite classic sparse, zero/one-backup cases, 4096-block
-  lazy first use, synthetic lazy backup group, reserved/GDT spans,
+- **C04 PASS (original criterion, including free-as-data protection)**:
+  independent placement/allocation tests cover backup groups 1, 7, 5, 10
+  and flex backup group 1, non-backup groups 3/5 usable at their first
+  block despite classic sparse, zero/one-backup cases, 4096-block lazy
+  first use, synthetic lazy backup group, reserved/GDT spans,
   allocation/free/reuse, padding and group/global accounting; protected
-  metadata bits are never returned by allocation, mount verifier refuses
-  cleared protected bits, and free tests cover only allocator-returned
-  data blocks. `freeBlocks` has no separate metadata-range guard; a
-  crafted inode extent or xattr naming metadata is a pre-existing
-  boundary across profiles (QA F-02 / reviewer F-04), caught at the next
-  writable mount rather than at the free call.
+  metadata bits are never returned by allocation, and the mount verifier
+  refuses cleared protected bits. The corrective iteration closes the
+  former `freeBlocks` gap: before any staging, `freeBlocks` rejects a run
+  intersecting any protected superblock, descriptor table, reserved GDT,
+  block bitmap, inode bitmap or inode table across metadata_csum and
+  GDT_CSUM/uninit, sparse_super2/classic/nonsparse/both-bits and flex or
+  own-group placement. Focused regression tests assert zero staged/
+  pending/device mutation and the protected diagnostic, cover multi-group
+  runs and precedence, verify legitimate allocation/free/reuse and
+  rollback/credit behavior, and exercise a crafted inode extent through
+  `Truncate`/`Unlink`. The static protected set is the C04 scope; ownership
+  between ordinary files remains governed by checksums and volume checkers.
 - **C05 PASS**: cross-group create/write/rename/truncate/unlink/sync/clean
   unmount/RW remount, xattr and orphan_file combinations, ENOSPC/abort/
   credit rollback and retry; primary checksums/counts valid, backups
@@ -1387,6 +1393,124 @@ Makefile byte changed. Earlier minor QA/reviewer evidence packaging notes
 directory has logs/status but no head/exit-code files) do not affect the
 verdicts; the raw timer probe is now saved at
 `.dsh/runs/m8c/20261229-184357-host-timer-probe.r9UTDzru`.
+
+### C04 corrective iteration: protected metadata cannot be freed as data
+
+The original C04 acceptance criterion is "Prove no metadata block can be
+allocated or freed as data." The previous record narrowed C04 to tested
+allocation/placement invariants and documented a `freeBlocks` boundary in
+ADR 0239. This corrective iteration removes that limitation rather than
+accepting the narrowed criterion.
+
+**Implementation.** `userspace/ext4/alloc.go` now preflights every
+`freeBlocks(start,count)` call before any staging or mutation. After the
+existing argument and checked volume-range checks, the new unexported
+`rejectProtectedFree` validates the entire `[start,end)` run against the
+authoritative geometry already used by mount validation:
+
+- base superblock, descriptor-table and reserved-GDT spans from
+  `groupHasSuper`/`baseMetaBounds` for every target group that carries a
+  copy, including sparse_super2 explicit slots, classic sparse, non-sparse
+  and both-bits precedence;
+- every group's block bitmap, inode bitmap and inode table range. Without
+  `flex_bg`, validation confines metadata to its owning group, so only the
+  target groups' descriptors are read; with `flex_bg`, every descriptor is
+  read because placement may be arbitrary, and uninitialized flags never
+  exempt a metadata range.
+
+An overlap returns `KindCorrupt` with the reason "freeing protected
+metadata block". The preflight uses direct half-open comparisons and
+checked addition, allocates no slice or retained index, stages no block,
+takes no credits or new lock, and runs on the existing single mutation
+owner before `stage`/`sealGroup`/`noteFreed`. A refused run therefore leaves
+the running and pending transactions, device and journal untouched; the
+existing per-chunk `BLOCK_UNINIT`, already-free-bit and count checks and
+rollback semantics remain unchanged for valid runs. Cost is O(target
+groups), or O(groups) with `flex_bg`, bounded by `maxGroups`; the resource
+policy row records this with no memory retention. The protected set is the
+static metadata set validated at mount; ownership of blocks between
+ordinary files remains governed by checksums, mount verification and
+external checkers.
+
+**Focused regression tests.** New `userspace/ext4/qa_sparse_super2_free_test.go`
+adds seven tests using the independent raw `qaSparse*` geometry oracle:
+`TestQASparseSuper2FreeRejectsProtectedMetadata` (metadata_csum and
+GDT_CSUM/uninit, sparse2/classic/nonsparse/both-bits, primary/backup super,
+GDT, reserved GDT, block/inode bitmap and inode-table first/last including
+flex foreign metadata physically in a backup group), `...FreeCrossGroupPrecedence`
+(protected first/middle/last with allocated prefixes/free suffixes, classic
+precedence), `...FreeInvalidArgumentsAndPrecedence`, `...FreeLegitimateReuse`
+(all 16 sparse fixtures allocate/write/free/reallocate/verify),
+`...FreeMultiGroupAndEndOfVolume`, `...FreeRollbackCreditsAndPending` (abort,
+credit exhaustion/retry, pending preservation), and
+`TestQASparseSuper2CraftedMetadataExtentTruncateUnlinkRefused` (crafted
+GDT_CSUM extent naming backup block 4096 through both `Truncate` and
+`Unlink` returns KindCorrupt and rolls back). Every protected-metadata refusal asserts no staged transaction
+blocks/delta, unchanged pending/device/log state, and subsequent
+filesystem usability; the pre-existing uninitialized-group and
+already-free subtests keep their prior per-chunk error precedence after
+transaction abort. Two initial focused runs failed only on
+test-file compile/cleanup mistakes (fixed); the final focused gate passed
+in 10.1 s at `.dsh/runs/m8c/20261229-193845-corrective-focused-free.NMK7PfoF`.
+
+**Corrective gate evidence.** Tested code was the dirty working tree on
+base `be5c593a` with only `userspace/ext4/alloc.go` modified
+(sha256 `7a3f8491c9b82425e5a9b2e8d6ed35526cbfbb34363994c07379b78b5b3161f9`)
+and new `userspace/ext4/qa_sparse_super2_free_test.go` (sha256
+`ee38be724443b2594d8e6569d0df45c54e7bd20ca9b10fe654ed1abb354fc4ce`, recorded in the fingerprint snapshot
+`.dsh/runs/m8c/20261229-212643-corrective-candidate-fingerprint.TLJPIrbQ`).
+Those exact bytes were committed unchanged as
+`1d4d791015204e4fe5c71654d652545ad19dadc6` ("fix: protect ext4 metadata
+from free runs"); doc-only edits follow. All gates in the table below
+exited 0 with full logs preserved (the two explicitly recorded earlier
+development attempts before the final focused pass were test-file
+mistakes, not failures of the final candidate):
+
+| Gate | Result | Evidence |
+|---|---|---|
+| focused new free tests | PASS, 10.1 s | `20261229-193845-corrective-focused-free.NMK7PfoF` |
+| `make lint`, `make docs` | PASS (final docs) | `20261229-224530-corrective-final-lint.vTMzBihK`, `20261229-224636-corrective-final-docs.IAwUXjfz` |
+| `make test-resource-policy` | PASS, 298 Max* bounds classified (final docs) | `20261229-224738-corrective-final-test-resource-policy.INkDZED3` |
+| `make test-concurrency-audit` | PASS, 996 package-level variables inventoried (final code) | `20261229-224824-corrective-final-test-concurrency-audit.yIQ9y4J8` |
+| `make test-ext4-sparse-super2-unit` | PASS, ext4 91.1 s | `20261229-194316-corrective-sparse-unit.vrOYXDgY` |
+| `make test-ext4-unit` | PASS, ext4 400.9 s | `20261229-194546-corrective-ext4-unit.1j4b03is` |
+| `make test-ext4-uninit-unit` | PASS, ext4 44.6 s | `20261229-195320-corrective-test-ext4-uninit-unit.49V8ZURk` |
+| `make test-ext4-orphan-unit` | PASS | `20261229-195452-corrective-test-ext4-orphan-unit.TDLSVUvJ` |
+| `make test-ext4-xattr-unit` | PASS, ext4 421.6 s | `20261229-195550-corrective-xattr-unit.Z08GhDyu` |
+| `make test-ext4-mutations` | PASS, five clean images, six cuts, e2fsck/debugfs match | `20261229-200357-corrective-ext4-mutations.kjJbl11J` |
+| `make test-ext4-stress` | PASS, ext4 1121.5 s | `20261229-201523-corrective-ext4-stress.pln4isAb` |
+| `make test-ext4-rw` | PASS under `/usr/sbin/taskpolicy -a` with Colima; both held faults recovered; guest image checker clean/dirty pass | `20261229-203513-corrective-test-ext4-rw.JLqFunjp` |
+| `make test-ext4-sparse-super2-mutations` | PASS, six cases, external backup/wrong-location/no-backup controls | `20261229-203906-corrective-sparse-mutations.Wy3MeZfK` |
+| `make test-ext4-sparse-super2-vm` | PASS, two launches, six images | `20261229-204118-corrective-sparse-vm.XKk8wbCH` |
+| `make test-ext4-sparse-super2-roundtrip` | PASS, both profiles, lazy transitions, dirty recovery, e2fsck clean | `20261229-204426-corrective-sparse-roundtrip.OcbzvHxJ` |
+| `make test-ext4-uninit-mutations` | PASS, five cases | `20261229-205138-corrective-uninit-mutations.MfbE53WA` |
+| `make test-ext4-uninit-vm` | PASS | `20261229-205324-corrective-uninit-vm.FzADc7xf` |
+| `make test-ext4-uninit-roundtrip` | PASS, dirty cut/recovery, e2fsck clean | `20261229-205534-corrective-uninit-roundtrip.wFbYF82k` |
+| `make test-ext4-xattr-vm` | PASS, shared COW/free accounting | `20261229-210241-corrective-xattr-vm.9FCu9GB4` |
+| `make test-ext4-orphan-vm` | PASS | `20261229-210449-corrective-orphan-vm.IvwE7nHZ` |
+| `make test-ext4-xattr-roundtrip` | PASS, three GoOS/Linux handoffs, e2fsck clean | `20261229-210721-corrective-xattr-roundtrip.RKC7fVdi` |
+| `make test-ext4-orphan-roundtrip` | PASS, three GoOS/Linux handoffs, e2fsck clean | `20261229-211154-corrective-orphan-roundtrip.8eh0ciMF` |
+| `make test-ext4-xattr-mutations` | PASS, five clean images + eleven crash cuts independently checked | `20261229-221950-corrective-test-ext4-xattr-mutations.VADsDlMt` |
+| `make test-ext4-orphan-mutations` | PASS, two clean images + five crash cuts | `20261229-222206-corrective-test-ext4-orphan-mutations.Wq86aB60` |
+| `make test-ext4-read-restart` | PASS under taskpolicy -a; active readers revoked/reopened for volume/block/driver faults, guest images clean/dirty pass | `20261229-222336-corrective-read-restart.oj1gIaR3` |
+| PVS-Studio isolated | 1,229 paths including new test; 24 records, 0 technical; no new record versus prior 1,228-path report; report `build/pvs/20261229T192755Z-isolated-1pw5m8w7` | `20261229-222754-corrective-pvs-isolated-postcommit.uc5c4lFU` |
+| `make test-ext4-concurrency` (retry) | PASS under `/usr/sbin/taskpolicy -a`; equivalence tests plus race ext4 883.5 s | `20261229-223012-corrective-ext4-concurrency-retry.pH0h15Y1` |
+
+Unchanged fixture/raw checker gates were not rerun because the corrective
+diff leaves their inputs and scripts unchanged; their prior evidence on
+`269b28b4` remains attributable to those unchanged inputs. The first
+`test-ext4-concurrency` race attempt without the policy timed out at the
+existing 60-minute package timeout
+(`20261229-211626-corrective-ext4-concurrency.lD5NB7SH`, rc 2, no
+data-race report; it was still running `TestXattrCorruptCases`). The new
+focused tests alone passed under `-race` in 86.0 s
+(`20261229-221756-corrective-race-focused-new.Aif8dHk4`), and the retried
+full gate under `/usr/sbin/taskpolicy -a` passed the same code in 883.5 s
+(wall 904 s). No test, timeout or code changed between the two attempts;
+the host scheduler/timer policy was the difference. The corrective
+iteration adds 26 QEMU launches (rw 1, sparse-vm 2, sparse-roundtrip 7,
+uninit-vm 1, uninit-roundtrip 6, xattr-vm 1, xattr-roundtrip 3,
+orphan-vm 1, orphan-roundtrip 3, read-restart 1).
 
 Known limits not hidden by the results: GDT_CSUM-only cannot detect all
 plausible primary, bitmap or journal corruption; reversed distinct slots

@@ -139,6 +139,7 @@ state.
 | Backup superblock, descriptor copy or reserved GDT span outside its physical group, including the final partial group | reject as corrupt before writing |
 | Metadata pointers outside the volume, outside their group without `flex_bg`, overlapping each other, a backup superblock, descriptor table or reserved GDT area | reject as corrupt |
 | Initialized block bitmap marks a reserved metadata block free | reject as corrupt before writing |
+| A free run intersects a superblock, descriptor table, reserved GDT guard or any group's block bitmap, inode bitmap or inode table | reject as corrupt before staging any free mutation, across checksum profiles and sparse placement modes; with `flex_bg` metadata is checked in every group |
 | Reserved inodes in group 0 marked free | reject as corrupt before writing |
 | Block size other than 1, 2 or 4 KiB | reject |
 | More than 2^20 block groups | reject |

@@ -64,7 +64,11 @@ inodes and the most free blocks; other inodes start in the parent's group.
 `itable_unused` shrinks as inodes are taken from the unused tail. A new
 inode's generation is one past the slot's previous value. Blocks freed in a
 transaction cannot be reused before it commits, which journal revoke will
-depend on. Freeing a block or inode whose bit is clear is damage.
+depend on. Freeing a block or inode whose bit is clear is damage. A free
+run is refused as corrupt before staging if it intersects any protected
+superblock, descriptor table, reserved GDT guard, block bitmap, inode
+bitmap or inode table range; the guard scans the authoritative geometry
+without allocating or changing credits.
 
 **Extent trees.** An edit stages the path from the root to one leaf,
 rewrites that leaf, merges neighbours that continue each other, and splits

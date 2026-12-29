@@ -94,11 +94,23 @@ span before allocation, and the pre-mutation bitmap verifier requires every
 span bit to be set. Allocation then starts at the first block after the
 span. The allocator returns only clear bits outside the reserved span, and
 the pre-mutation bitmap verifier rejects initialized bitmaps whose
-protected metadata bits are clear. Tests free only blocks returned by the
-allocator. `freeBlocks` itself has no metadata-range guard; a crafted inode
-extent or xattr pointer naming metadata is a pre-existing boundary shared
-by all checksum profiles, caught by the next writable mount's protected-bit
-verification rather than by the free call.
+protected metadata bits are clear. Positive-path tests free only blocks returned by the allocator. Before any
+free run is staged, `freeBlocks` validates the whole `[start, end)` against
+the same protected geometry: each target group's base span (superblock,
+descriptor table and reserved GDT) according to `groupHasSuper`, and every
+group's block bitmap, inode bitmap and inode table range. Without `flex_bg`
+validation confines each group's metadata to that group, so only target
+group descriptors are read; with `flex_bg` every descriptor is scanned,
+regardless of uninitialized flags, because placement may be anywhere in the
+volume. After the existing basic checks, any intersection returns `KindCorrupt`
+with the reason "freeing protected metadata block" before any bitmap,
+descriptor, counter, freed-run record or journal state is staged; a run
+starting at or below `FirstDataBlock` keeps the earlier "freeing a
+reserved block" refusal. The guard allocates no slice or other
+state, reserves no credits, adds no lock and retains no index; its cost is
+O(target groups), or O(groups) with `flex_bg`. This invariant covers the
+static metadata set validated at mount; cross-inode data ownership remains
+governed by mount checks, checksums and checkers.
 
 ### Primary and backup field maintenance
 
