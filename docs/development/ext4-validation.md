@@ -1566,7 +1566,7 @@ synthetic disposable builder now unlinks `/sparse` and the raw checker maps
 logical directory blocks. Both were fixture/checker faults, not product
 faults. No candidate-run budget was consumed for a QEMU gate here.
 
-### Host 10k/100k workload measurements (candidate)
+### Host 10k/100k workload measurements (taskpolicy -a)
 
 `tools/ext4dirbench` ran five rounds on fresh copies of the pinned empty
 images produced by `make-large-dir-bench-volumes.sh` (`empty-10k.img`
@@ -1574,20 +1574,31 @@ images produced by `make-large-dir-bench-volumes.sh` (`empty-10k.img`
 of length 15 and operations create, lookup, enumerate, rename, rename-cross
 and delete. These are host file-backed Go core measurements, not KVM/VFS
 measurements. Values are medians over five rounds; all individual rounds
-and raw JSON/TSV are under the evidence directory above.
+and raw JSON/TSV are under the evidence directories below. Both candidate
+and baseline runs used `/usr/sbin/taskpolicy -a`; the earlier candidate
+run without that policy is retained as raw evidence but is not used for
+comparison because host scheduling inflated every phase by roughly 3-6x.
 
 | Workload | create | lookup | readdir | prefetch | rename | rename-cross | delete |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| 10k names | 1.136 s | 0.225 s | 3.01 ms | 35.9 ms | 1.564 s | 2.167 s | 0.699 s |
-| 100k names | 23.254 s | 3.999 s | 45.4 ms | 751.5 ms | 45.687 s | 48.907 s | 20.732 s |
+| 10k candidate | 0.2659 s | 46.94 ms | 0.494 ms | 6.079 ms | 416.6 ms | 772.0 ms | 218.1 ms |
+| 10k baseline f0b4 | 0.2619 s | 47.40 ms | 0.503 ms | 6.034 ms | 416.5 ms | 773.8 ms | 219.6 ms |
+| 100k candidate | 8.787 s | 0.868 s | 7.513 ms | 121.7 ms | 18.001 s | 19.129 s | 9.237 s |
 
-The 100k run reaches root depth 1 (root count 2, three index blocks;
+The 10k candidate and baseline medians agree within 2% in every phase;
+their device/cache counters match except for the added collision/hash
+work in this fixture. The 100k candidate reaches root depth 1 (root count 2, three index blocks;
 directory 3,678,208 bytes), so it exercises real root growth 0->1 and
 intermediate-node splits without a synthetic tree. Per-phase device
 read/write/flush counts, ext4 cache/prefetch counters, commits, Go heap
-and max RSS are in `10k/ext4dirbench.{json,tsv,txt}` and
-`100k/ext4dirbench.{json,tsv,txt}`. The five-round spread was 10.5–42.4%
-across phases, so these numbers are descriptive, not a wall-clock gate.
+and max RSS are in `bench-candidate-policy/10k/ext4dirbench.{json,tsv,txt}`,
+`bench-candidate-policy/100k/ext4dirbench.{json,tsv,txt}` and
+`bench-baseline/10k/ext4dirbench.{json,tsv,txt}`. The five-round candidate
+spread was 1.9-22.2% across phases, so these numbers are descriptive, not
+a wall-clock gate. The baseline f0b4 candidate-limit probe on the identical
+100k image (`-names 100000 -name-len 15 -ops create`) stops at index 58046
+with `directory index node full` (`bench-baseline/100k-create`, rc 1,
+expected diagnostic), so 100k mutation is not a comparable baseline cell.
 The separate QA in-memory workload test also passed both sizes; its
 `host-workload-metrics/large-dir-host-workloads.tsv` records different
 in-memory counters (10k: 81 blocks, 10k names in 0.164 s; 100k: 897 blocks,
