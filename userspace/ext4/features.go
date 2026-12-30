@@ -155,7 +155,7 @@ var Features = [...]Feature{
 	{"ea_inode", Incompat, incompatEAInode, ReadOnly, "large attribute values in inodes are not written"},
 	{"dirdata", Incompat, incompatDirData, Reject, "directory entry data is not implemented"},
 	{"metadata_csum_seed", Incompat, incompatCsumSeed, ReadWrite, "checksum seed stored in the superblock"},
-	{"large_dir", Incompat, incompatLargeDir, ReadOnly, "three-level hash trees are read, not built"},
+	{"large_dir", Incompat, incompatLargeDir, ReadWrite, "hash trees up to three index levels (root and two node levels) are written; the bit must already be set and is never enabled automatically; directories stay below 4 GiB"},
 	{"inline_data", Incompat, incompatInlineData, Reject, "inline data is not implemented"},
 	{"encrypt", Incompat, incompatEncrypt, Reject, "encryption is not implemented"},
 	{"casefold", Incompat, incompatCasefold, Reject, "case-insensitive names are not implemented"},

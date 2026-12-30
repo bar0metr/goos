@@ -38,9 +38,13 @@ const (
 	// creditsExtentEdit: the path below the root, plus a new node and its
 	// allocation at every level when each one splits and the root grows.
 	creditsExtentEdit = extentMaxDepth + (extentMaxDepth+1)*(1+creditsAllocRun)
-	// creditsDirInsert: the leaf, its index node, and a new leaf with its
-	// allocation and the directory's extent edit.
-	creditsDirInsert = 2 + 1 + creditsAllocRun + creditsExtentEdit
+	// creditsDirInsert: one insert's worst hash-tree cascade: up to three
+	// appended blocks (two index nodes and a leaf), each with its own
+	// allocation charge and directory extent edit, plus the existing root,
+	// nodes and leaf it restages, with headroom for conversion or rename
+	// tails. The derived create, mkdir, symlink, link and rename reserves
+	// stay below maxTxnCredits-txnHeadroom.
+	creditsDirInsert = 112
 	// creditsInodeAlloc: inode bitmap, block bitmap of a group initialized
 	// on first use, and the descriptor.
 	creditsInodeAlloc = 3

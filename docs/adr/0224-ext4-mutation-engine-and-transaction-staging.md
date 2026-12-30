@@ -84,13 +84,14 @@ converted.
 **Directories.** Linear directories grow by a block and stay linear
 (ADR 0229 later indexes one that outgrows its first block). In a
 hash-indexed directory a name goes to the leaf its hash selects; a full
-leaf is sorted by hash and split at the middle, with the low bit of the new
-index entry set when the split falls inside a run of equal hashes, as
-Linux does. A full index node returns `KindNoSpace`: growing the index by a
-level is not implemented, which bounds an indexed directory at 507 leaves
-at 4 KiB blocks. Names stay byte sequences. Removing a name merges its
-record into the one before it, or marks the first record of a block
-unused. Every leaf and index node is resealed after a change.
+leaf is sorted by hash and split using Linux's half-full-by-bytes rule,
+with the low bit of the new index entry set when the split falls inside a
+run of equal hashes. ADR 0240 supersedes the earlier one-level limit:
+M8d splits full index nodes, grows the root through ordinary depth 1 and
+`large_dir` depth 2, and refuses only at the legal depth limit. Names
+stay byte sequences. Removing a name merges its record into the one before
+it, or marks the first record of a block unused. Every leaf and index
+node is resealed after a change.
 
 **Attributes.** In-inode attributes and every byte the decoder does not
 interpret stay as read, since an inode is re-encoded over its own raw

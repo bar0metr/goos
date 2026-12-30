@@ -3,10 +3,11 @@ package ext4
 // Directory mutation. A linear directory that fills its one block becomes
 // hash-indexed, as Linux makes it (ADR 0229); one that is already longer
 // grows by whole blocks and stays linear. In a hash-indexed directory a
-// name goes to the leaf its hash selects; a full leaf is split by hash into a new block whose index entry
-// joins the parent node. A full index node is refused: growing the index by
-// a level is not implemented, which bounds an indexed directory at the
-// leaves one index node holds (507 at 4 KiB blocks).
+// name goes to the leaf its hash selects; a full leaf is split by hash into
+// a new block whose index entry joins the parent node. A full path splits an
+// index node and inserts its separator above, growing the root when every
+// index block on the path is full. Ordinary volumes hold the root plus one
+// node level; large_dir adds a second node level.
 
 // entryLoc is where a name lives in its directory.
 type entryLoc struct {
@@ -19,9 +20,17 @@ type entryLoc struct {
 
 func direntSize(nameLen int) int { return (8 + nameLen + 3) &^ 3 }
 
-// maxDirBlocks keeps directories below 2 GiB, the size e2fsck accepts
-// without large_dir.
-func (fs *FS) maxDirBlocks() uint64 { return (1 << 31) / uint64(fs.blockSize) }
+// maxDirBlocks is the largest directory block count: strictly below 2 GiB
+// without large_dir and strictly below 4 GiB with it. The large_dir cap is
+// stricter than the format's 64-bit size on purpose: it keeps directory
+// block offsets inside uint32 cursors and i_size_high zero.
+func (fs *FS) maxDirBlocks() uint64 {
+	limit := uint64(1) << 31
+	if fs.sb.Features.Incompat&incompatLargeDir != 0 {
+		limit = uint64(1) << 32
+	}
+	return limit/uint64(fs.blockSize) - 1
+}
 
 // leafLimit is where the records of a leaf block end.
 func (fs *FS) leafLimit() int {
@@ -51,6 +60,51 @@ func (fs *FS) sealDx(dir *Inode, data []byte, offset int) {
 	crc = crc32c(crc, data[tail:tail+4])
 	crc = crc32cZeros(crc, 4)
 	putLE32(data[tail+4:], crc)
+}
+
+// dxOffset is where the entry array of a hash-tree block at level starts:
+// the root follows its dot entries and root info, a node its fake dirent.
+func dxOffset(level int) int {
+	if level == 0 {
+		return dxRootEntries
+	}
+	return dxNodeEntries
+}
+
+// dxLimit is the entry capacity of a root or node block: the entry array
+// ends before the checksum tail when metadata_csum is enabled.
+func (fs *FS) dxLimit(level int) int {
+	space := int(fs.blockSize) - dxOffset(level)
+	if fs.sb.HasMetadataCsum() {
+		space -= dxTailSize
+	}
+	return space / 8
+}
+
+// initDxNode prepares an appended index node: a zeroed block whose fake
+// dirent has inode 0 and spans the block, with name length and type zero.
+func (fs *FS) initDxNode(data []byte) {
+	for index := range data {
+		data[index] = 0
+	}
+	putLE16(data[4:], uint16(fs.blockSize))
+}
+
+// insertDxEntry inserts (hash, block) at index at of a root or node whose
+// count is below its limit. Index 0 is the count/limit header and is never
+// inserted at.
+func (fs *FS) insertDxEntry(data []byte, offset int, at int, hash uint32, block uint32) error {
+	count := int(le16(data, offset+2))
+	limit := int(le16(data, offset))
+	if at <= 0 || at > count || count >= limit {
+		return corrupt("hash tree node has no room for an entry")
+	}
+	base := offset + 8*at
+	copy(data[base+8:offset+8*(count+1)], data[base:offset+8*count])
+	putLE32(data[base:], hash)
+	putLE32(data[base+4:], block)
+	putLE16(data[offset+2:], uint16(count+1))
+	return nil
 }
 
 // initLeaf formats an empty leaf: one unused record and the checksum tail.
@@ -220,15 +274,12 @@ func (fs *FS) addEntry(dir *Inode, name []byte, inode uint32, fileType uint8) er
 }
 
 // reserveDirStep starts a step for one more directory insert inside an
-// operation that reserved for one. The operation's own transaction is far
-// below a transaction's limit, so the step can only commit the batch before
-// it, never split the operation.
+// operation that reserved for one. It may commit only the pending batch:
+// splitting the running operation would expose a partial structural edit,
+// so a step that still lacks room fails without folding. Every pass of one
+// insert stays in one step and transaction.
 func (fs *FS) reserveDirStep() error {
-	committed, err := fs.reserve(creditsDirInsert, 0)
-	if err == nil && committed {
-		err = fail(KindInternal, "a directory insert split its operation")
-	}
-	return err
+	return fs.reservePendingOnly(creditsDirInsert, 0)
 }
 
 // indexDir turns a linear directory whose one block is full into a hash
@@ -291,11 +342,7 @@ func (fs *FS) indexDir(dir *Inode) (bool, error) {
 	putDirent(root, 12, parent, size-12, []byte(".."), FileTypeDir)
 	root[dxRootInfo+4] = version
 	root[dxRootInfo+5] = 8
-	space := size - dxRootEntries
-	if fs.sb.HasMetadataCsum() {
-		space -= dxTailSize
-	}
-	putLE16(root[dxRootEntries:], uint16(space/8))
+	putLE16(root[dxRootEntries:], uint16(fs.dxLimit(0)))
 	putLE16(root[dxRootEntries+2:], 1)
 	putLE32(root[dxRootEntries+4:], 1)
 	fs.sealDx(dir, root, dxRootEntries)
@@ -356,10 +403,24 @@ func (fs *FS) dxDescend(dir *Inode, name []byte) (dxDescent, error) {
 			at = index
 		}
 		descent.frames[level] = dxFrame{block: block, at: at, count: node.count}
-		block, offset = uint64(node.block(at)), dxNodeEntries
-		if block == 0 || block >= blocks {
+		next := uint64(node.block(at))
+		if next == 0 || next >= blocks {
 			return descent, corrupt("hash tree points outside the directory")
 		}
+		if dxAncestor(descent.frames[:level+1], next) {
+			return descent, corrupt("hash tree references an ancestor block")
+		}
+		block, offset = next, dxNodeEntries
+	}
+	leaf, err := fs.dirBlock(dir, block)
+	if err != nil {
+		return descent, err
+	}
+	if leaf == nil {
+		return descent, corrupt("hole in an indexed directory")
+	}
+	if isIndexNode(leaf) {
+		return descent, corrupt("hash tree leaf is an index block")
 	}
 	descent.leaf = block
 	return descent, nil
@@ -371,61 +432,91 @@ type dxEntry struct {
 	fileType uint8
 	hash     uint32
 	name     []byte
+	recLen   int
 }
 
-// addIndexed inserts into the leaf the name's hash selects, splitting it
-// when full.
+// addIndexed inserts into the leaf the name's hash selects. A full leaf is
+// split by hash; when its parent is full the lowest ancestor with room is
+// split, or the root grows while the depth limit allows. Each structural
+// change restarts the descent through the staged overlay.
 func (fs *FS) addIndexed(dir *Inode, name []byte, inode uint32, fileType uint8) error {
-	descent, err := fs.dxDescend(dir, name)
-	if err != nil {
-		return err
-	}
-	data, err := fs.dirBlock(dir, descent.leaf)
-	if err != nil {
-		return err
-	}
-	if data == nil {
-		return corrupt("hole in an indexed directory")
-	}
-	need := direntSize(len(name))
-	offset, used, ok, err := fs.leafSlot(dir, data, need)
-	if err != nil {
-		return err
-	}
-	if ok {
-		if data, err = fs.stageDirBlock(dir, descent.leaf); err != nil {
+	maxLevels := fs.maxIndexLevels()
+	for attempt := 0; attempt <= maxLevels; attempt++ {
+		descent, err := fs.dxDescend(dir, name)
+		if err != nil {
 			return err
 		}
-		placeDirent(data, offset, used, inode, name, fileType)
-		fs.sealLeaf(dir, data)
-		return nil
+		data, err := fs.dirBlock(dir, descent.leaf)
+		if err != nil {
+			return err
+		}
+		if data == nil {
+			return corrupt("hole in an indexed directory")
+		}
+		need := direntSize(len(name))
+		offset, used, ok, err := fs.leafSlot(dir, data, need)
+		if err != nil {
+			return err
+		}
+		if ok {
+			if data, err = fs.stageDirBlock(dir, descent.leaf); err != nil {
+				return err
+			}
+			placeDirent(data, offset, used, inode, name, fileType)
+			fs.sealLeaf(dir, data)
+			return nil
+		}
+		// The leaf's records are copied out before the parent is read: a
+		// cache read may reuse the leaf's buffer.
+		entries, err := fs.leafEntries(dir, data, descent.version)
+		if err != nil {
+			return err
+		}
+		parent := descent.frames[descent.levels]
+		parentOffset := dxOffset(descent.levels)
+		parentData, err := fs.dirBlock(dir, parent.block)
+		if err != nil {
+			return err
+		}
+		if parentData == nil {
+			return corrupt("hole in an indexed directory")
+		}
+		if parent.count < int(le16(parentData, parentOffset)) {
+			return fs.splitLeaf(dir, descent, entries, name, inode, fileType)
+		}
+		// The leaf's parent is full. Walk up while the ancestors are full
+		// too; the first ancestor with room receives the separator.
+		k := descent.levels
+		for k > 0 && descent.frames[k-1].count == fs.dxLimit(k-1) {
+			k--
+		}
+		if k > 0 {
+			if err := fs.splitDxNode(dir, descent, k); err != nil {
+				return err
+			}
+			continue
+		}
+		if descent.levels+1 == maxLevels {
+			return fail(KindNoSpace, "directory index tree is at its maximum depth")
+		}
+		if err := fs.growDxRoot(dir, descent); err != nil {
+			return err
+		}
 	}
-	// The leaf's records are copied out before the parent is read: a
-	// cache read may reuse the leaf's buffer.
-	entries, err := fs.leafEntries(dir, data, descent.version)
-	if err != nil {
-		return err
-	}
-	parent := descent.frames[descent.levels]
-	parentOffset := dxNodeEntries
-	if descent.levels == 0 {
-		parentOffset = dxRootEntries
-	}
-	parentData, err := fs.dirBlock(dir, parent.block)
-	if err != nil {
-		return err
-	}
-	if int(le16(parentData, parentOffset+2)) >= int(le16(parentData, parentOffset)) {
-		return fail(KindNoSpace, "directory index node full")
-	}
-	if len(entries) < 2 {
+	return fail(KindInternal, "directory insert did not converge")
+}
+
+// splitLeaf splits a full leaf using Linux's size-aware rule, inserts the
+// new name into the half its raw hash selects, and adds the separator to
+// the parent.
+func (fs *FS) splitLeaf(dir *Inode, descent dxDescent, entries []dxEntry, name []byte, inode uint32, fileType uint8) error {
+	split, ok := fs.leafSplit(entries)
+	if !ok {
 		return fail(KindNoSpace, "directory leaf cannot be split")
 	}
-	split := len(entries) / 2
-	splitHash := entries[split].hash
-	if splitHash == entries[split-1].hash {
-		splitHash |= 1
-	}
+	hash2 := entries[split].hash
+	continued := entries[split].hash == entries[split-1].hash
+	need := direntSize(len(name))
 	newLogical, newData, err := fs.growDir(dir)
 	if err != nil {
 		return err
@@ -438,13 +529,13 @@ func (fs *FS) addIndexed(dir *Inode, name []byte, inode uint32, fileType uint8) 
 	fs.packLeaf(newData, entries[split:])
 	fs.sealLeaf(dir, oldData)
 	fs.sealLeaf(dir, newData)
-	// The index entry's low bit marks a hash continued from the previous
-	// leaf; a name equal to the split hash itself stays on the left.
+	// Linux puts a name equal to hash2 in the new block; the separator is
+	// odd when the same hash continues across the split.
 	target := oldData
-	if descent.hash >= splitHash {
+	if descent.hash >= hash2 {
 		target = newData
 	}
-	offset, used, ok, err = fs.leafSlot(dir, target, need)
+	offset, used, ok, err := fs.leafSlot(dir, target, need)
 	if err != nil {
 		return err
 	}
@@ -453,18 +544,142 @@ func (fs *FS) addIndexed(dir *Inode, name []byte, inode uint32, fileType uint8) 
 	}
 	placeDirent(target, offset, used, inode, name, fileType)
 	fs.sealLeaf(dir, target)
-	node, err := fs.stageDirBlock(dir, parent.block)
+	parent := descent.frames[descent.levels]
+	parentOffset := dxOffset(descent.levels)
+	parentData, err := fs.stageDirBlock(dir, parent.block)
 	if err != nil {
 		return err
 	}
-	count := int(le16(node, parentOffset+2))
-	at := parent.at + 1
-	base := parentOffset + 8*at
-	copy(node[base+8:parentOffset+8*(count+1)], node[base:parentOffset+8*count])
-	putLE32(node[base:], splitHash)
-	putLE32(node[base+4:], uint32(newLogical))
-	putLE16(node[parentOffset+2:], uint16(count+1))
-	fs.sealDx(dir, node, parentOffset)
+	separator := hash2
+	if continued {
+		separator++
+	}
+	if err := fs.insertDxEntry(parentData, parentOffset, parent.at+1, separator, uint32(newLogical)); err != nil {
+		return err
+	}
+	fs.sealDx(dir, parentData, parentOffset)
+	return nil
+}
+
+// leafPackedSize is the bytes records occupy when repacked tightly.
+func leafPackedSize(entries []dxEntry) int {
+	size := 0
+	for index := range entries {
+		size += direntSize(len(entries[index].name))
+	}
+	return size
+}
+
+// leafSplit applies Linux's size-aware split rule to hash-sorted entries:
+// move the shortest suffix whose on-disk records fit the half-block budget,
+// or split by count when the active area fits within half the block. The
+// chosen split must leave two nonempty halves that fit the leaf.
+func (fs *FS) leafSplit(entries []dxEntry) (int, bool) {
+	count := len(entries)
+	if count < 2 {
+		return 0, false
+	}
+	half := int(fs.blockSize) / 2
+	size, move := 0, 0
+	index := count - 1
+	for ; index >= 0; index-- {
+		if size+entries[index].recLen/2 > half {
+			break
+		}
+		size += entries[index].recLen
+		move++
+	}
+	split := count / 2
+	if index > 0 {
+		split = count - move
+	}
+	limit := fs.leafLimit()
+	if split <= 0 || split >= count ||
+		leafPackedSize(entries[:split]) > limit || leafPackedSize(entries[split:]) > limit {
+		split = count / 2
+		if split <= 0 || split >= count ||
+			leafPackedSize(entries[:split]) > limit || leafPackedSize(entries[split:]) > limit {
+			return 0, false
+		}
+	}
+	return split, true
+}
+
+// splitDxNode splits the full index node frames[k] in half, appends the
+// upper half as a new node, and inserts their separator into the parent.
+// The parent is known to have room; the caller restarts the descent.
+func (fs *FS) splitDxNode(dir *Inode, descent dxDescent, k int) error {
+	frame := descent.frames[k]
+	nodeData, err := fs.dirBlock(dir, frame.block)
+	if err != nil {
+		return err
+	}
+	if nodeData == nil || !isIndexNode(nodeData) {
+		return corrupt("hash tree node is not an index block")
+	}
+	icount := int(le16(nodeData, dxNodeEntries+2))
+	if icount != frame.count || icount < 2 {
+		return corrupt("hash tree node count changed under the descent")
+	}
+	leftCount := icount / 2
+	rightCount := icount - leftCount
+	separatorHash := le32(nodeData, dxNodeEntries+8*leftCount)
+	newLogical, node, err := fs.growDir(dir)
+	if err != nil {
+		return err
+	}
+	left, err := fs.stageDirBlock(dir, frame.block)
+	if err != nil {
+		return err
+	}
+	fs.initDxNode(node)
+	copy(node[dxNodeEntries:dxNodeEntries+8*rightCount],
+		left[dxNodeEntries+8*leftCount:dxNodeEntries+8*icount])
+	putLE16(node[dxNodeEntries:], uint16(fs.dxLimit(1)))
+	putLE16(node[dxNodeEntries+2:], uint16(rightCount))
+	putLE16(left[dxNodeEntries+2:], uint16(leftCount))
+	fs.sealDx(dir, left, dxNodeEntries)
+	fs.sealDx(dir, node, dxNodeEntries)
+	parent := descent.frames[k-1]
+	parentOffset := dxOffset(k - 1)
+	parentData, err := fs.stageDirBlock(dir, parent.block)
+	if err != nil {
+		return err
+	}
+	if err := fs.insertDxEntry(parentData, parentOffset, parent.at+1, separatorHash, uint32(newLogical)); err != nil {
+		return err
+	}
+	fs.sealDx(dir, parentData, parentOffset)
+	return nil
+}
+
+// growDxRoot adds a level above a tree whose whole root-to-leaf index path
+// is full: the root becomes a one-entry root pointing at a new node that
+// holds the old root's entries.
+func (fs *FS) growDxRoot(dir *Inode, descent dxDescent) error {
+	root, err := fs.stageDirBlock(dir, 0)
+	if err != nil {
+		return err
+	}
+	count := descent.frames[0].count
+	if count < 1 || int(le16(root, dxRootEntries+2)) != count {
+		return corrupt("hash tree root changed under the descent")
+	}
+	newLogical, node, err := fs.growDir(dir)
+	if err != nil {
+		return err
+	}
+	fs.initDxNode(node)
+	copy(node[dxNodeEntries:dxNodeEntries+8*count],
+		root[dxRootEntries:dxRootEntries+8*count])
+	putLE16(node[dxNodeEntries:], uint16(fs.dxLimit(1)))
+	putLE16(node[dxNodeEntries+2:], uint16(count))
+	putLE16(root[dxRootEntries:], uint16(fs.dxLimit(0)))
+	putLE16(root[dxRootEntries+2:], 1)
+	putLE32(root[dxRootEntries+4:], uint32(newLogical))
+	root[dxRootInfo+6]++
+	fs.sealDx(dir, root, dxRootEntries)
+	fs.sealDx(dir, node, dxNodeEntries)
 	return nil
 }
 
@@ -488,7 +703,7 @@ func (fs *FS) leafEntries(dir *Inode, data []byte, version uint8) ([]dxEntry, er
 			continue
 		}
 		hash, _ := dirHash(raw.name, version, &fs.sb.HashSeed)
-		entries = append(entries, dxEntry{inode: raw.inode, fileType: raw.fileType, hash: hash, name: append([]byte(nil), raw.name...)})
+		entries = append(entries, dxEntry{inode: raw.inode, fileType: raw.fileType, hash: hash, name: append([]byte(nil), raw.name...), recLen: raw.recLen})
 	}
 	for index := 1; index < len(entries); index++ {
 		for at := index; at > 0 && entries[at-1].hash > entries[at].hash; at-- {
@@ -571,6 +786,9 @@ func (fs *FS) findIndexed(dir *Inode, name []byte) (entryLoc, error) {
 		if data == nil {
 			return entryLoc{}, corrupt("hole in an indexed directory")
 		}
+		if isIndexNode(data) {
+			return entryLoc{}, corrupt("hash tree leaf is an index block")
+		}
 		loc, found, err := fs.scanLeaf(dir, data, name)
 		if err != nil {
 			return entryLoc{}, err
@@ -586,9 +804,16 @@ func (fs *FS) findIndexed(dir *Inode, name []byte) (entryLoc, error) {
 		if !more || startHash&^1 != descent.hash || startHash&1 == 0 {
 			return entryLoc{}, fail(KindNotFound, "")
 		}
-		if block = next; block == 0 || block >= blocks {
+		if next == block {
+			return entryLoc{}, corrupt("hash tree leaf references itself")
+		}
+		if next == 0 || next >= blocks {
 			return entryLoc{}, corrupt("hash tree points outside the directory")
 		}
+		if dxAncestor(descent.frames[:descent.levels+1], next) {
+			return entryLoc{}, corrupt("hash tree leaf references an ancestor block")
+		}
+		block = next
 	}
 	return entryLoc{}, corrupt("hash tree collision chain does not end")
 }

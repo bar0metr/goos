@@ -198,19 +198,27 @@ func (fs *FS) dxRoot(dir *Inode, data []byte) (uint8, int, error) {
 	if le32(data, dxRootInfo) != 0 || data[dxRootInfo+5] != 8 {
 		return 0, 0, corrupt("hash tree root info invalid")
 	}
+	if data[dxRootInfo+7] != 0 {
+		return 0, 0, corrupt("hash tree root unused flags nonzero")
+	}
 	version := data[dxRootInfo+4]
 	levels := int(data[dxRootInfo+6])
-	maxLevels := 2
-	if fs.sb.Features.Incompat&incompatLargeDir != 0 {
-		maxLevels = 3
-	}
-	if levels >= maxLevels {
+	if levels >= fs.maxIndexLevels() {
 		return 0, 0, corrupt("hash tree too deep")
 	}
 	if version <= hashTEA && fs.sb.Flags&flagUnsignedHash != 0 {
 		version += 3
 	}
 	return version, levels, nil
+}
+
+// maxIndexLevels is the legal number of hash-tree index levels: the root
+// alone plus one node level, or plus two node levels with large_dir.
+func (fs *FS) maxIndexLevels() int {
+	if fs.sb.Features.Incompat&incompatLargeDir != 0 {
+		return 3
+	}
+	return 2
 }
 
 // dirBlocks is the block count of a directory, which must be whole blocks.
@@ -378,6 +386,17 @@ type dxFrame struct {
 	count int
 }
 
+// dxAncestor reports whether block is already on the descent path as an
+// index block, which would make a self or cycle reference.
+func dxAncestor(frames []dxFrame, block uint64) bool {
+	for index := range frames {
+		if frames[index].block == block {
+			return true
+		}
+	}
+	return false
+}
+
 // lookupIndexed descends the hash tree to the leaf that holds name's hash,
 // then follows the collision chain: a following leaf whose starting hash
 // equals the name's hash with the low bit set continues the same hash.
@@ -426,10 +445,14 @@ func (fs *FS) lookupIndexed(dir *Inode, name []byte) (uint32, uint8, bool, error
 			at = index
 		}
 		frames[level] = dxFrame{block: block, at: at, count: node.count}
-		block, offset = uint64(node.block(at)), dxNodeEntries
-		if block == 0 || block >= blocks {
+		next := uint64(node.block(at))
+		if next == 0 || next >= blocks {
 			return 0, 0, false, corrupt("hash tree points outside the directory")
 		}
+		if dxAncestor(frames[:level+1], next) {
+			return 0, 0, false, corrupt("hash tree references an ancestor block")
+		}
+		block, offset = next, dxNodeEntries
 	}
 	// Each leaf visit either finds the name or advances the deepest frame,
 	// so the loop ends after at most the directory's block count.
@@ -441,6 +464,9 @@ func (fs *FS) lookupIndexed(dir *Inode, name []byte) (uint32, uint8, bool, error
 		if data == nil {
 			return 0, 0, false, corrupt("hole in an indexed directory")
 		}
+		if isIndexNode(data) {
+			return 0, 0, false, corrupt("hash tree leaf is an index block")
+		}
 		inode, fileType, found, err := fs.searchLeaf(dir, data, name)
 		if err != nil || found {
 			return inode, fileType, found, err
@@ -449,10 +475,16 @@ func (fs *FS) lookupIndexed(dir *Inode, name []byte) (uint32, uint8, bool, error
 		if err != nil || !more || startHash&^1 != hash || startHash&1 == 0 {
 			return 0, 0, false, err
 		}
-		block = next
-		if block == 0 || block >= blocks {
+		if next == block {
+			return 0, 0, false, corrupt("hash tree leaf references itself")
+		}
+		if next == 0 || next >= blocks {
 			return 0, 0, false, corrupt("hash tree points outside the directory")
 		}
+		if dxAncestor(frames[:levels+1], next) {
+			return 0, 0, false, corrupt("hash tree leaf references an ancestor block")
+		}
+		block = next
 	}
 	return 0, 0, false, corrupt("hash tree collision chain does not end")
 }
@@ -500,6 +532,9 @@ func (fs *FS) nextLeaf(dir *Inode, frames []dxFrame) (uint64, uint32, bool, erro
 			}
 			if childData == nil || !isIndexNode(childData) {
 				return 0, 0, false, corrupt("hash tree node is not an index block")
+			}
+			if dxAncestor(frames[:level+1], child) {
+				return 0, 0, false, corrupt("hash tree references an ancestor block")
 			}
 			frames[level+1].count = int(le16(childData, dxNodeEntries+2))
 			continue

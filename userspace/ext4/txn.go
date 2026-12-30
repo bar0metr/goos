@@ -283,6 +283,26 @@ func (fs *FS) reserve(meta int, data int) (bool, error) {
 	return committed, nil
 }
 
+// reservePendingOnly starts a step like reserve, but may commit only the
+// pending batch. It never folds or commits the running operation: a step
+// that still lacks room fails without folding, leaving the operation's
+// layer intact for the caller to abort.
+func (fs *FS) reservePendingOnly(meta int, data int) error {
+	if meta > maxTxnCredits-txnHeadroom || data > maxTxnData {
+		return fail(KindInternal, "step larger than a transaction")
+	}
+	if !fs.fits(meta, data) && fs.pending != nil {
+		if err := fs.commitPending(); err != nil {
+			return err
+		}
+	}
+	if !fs.fits(meta, data) {
+		return fail(KindInternal, "step does not fit the running transaction")
+	}
+	fs.txn.stepStart, fs.txn.stepCost = fs.txn.meta, meta
+	return nil
+}
+
 func (fs *FS) charge(block uint64, meta bool) error {
 	if p := fs.pending; p != nil && p.blocks[block] != nil {
 		// The commit writes the block once; the pending layer paid for it.

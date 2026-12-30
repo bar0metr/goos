@@ -1536,3 +1536,64 @@ reserved GDT is verified by a pinned fixture with both sparse bits set,
 while GoOS does not resize; backups are intentionally not mirrored and are
 not an automatic recovery path; 1/2 KiB RW, large_dir/M8d, MMP/M8e,
 persistent-root changes and full release/M14 suites remain out of scope.
+
+## M8d deeper HTree and large_dir results
+
+M8d starts from verified `origin/main` `f0b4b978ea52dad8c14f31d462527cf79ddf1960`
+(PR #152, including M8c and the C04 protected-metadata free guard
+`rejectProtectedFree`) on branch `feat/ext4-large-dir`. The implementation
+follows ADR 0240 and the M8d card. The evidence below is from this branch;
+the final tested candidate and HEAD are recorded with the closure record.
+
+### New M8d gates
+
+| Gate | Result and scope | Evidence directory under `.dsh/runs/m8d/` |
+|---|---|---|
+| focused existing ext4 tests (old files, named list) | PASS, rc 0, 398 s; all pre-M8d ext4 tests on production code | `20261230-220759-existing-ext4-tests.m8d-ev.BtLAt4` |
+| full `TestQALargeDir*` host suite | PASS, rc 0, 20 s; split/cascade/root, hashes/collisions, features, lifecycle, ENOSPC/rollback, crash cuts, malformed trees, 10k/100k | `20261230-222311-qa-large-dir-full-2.m8d-ev.MOCzRR` |
+| `make test-ext4-large-dir-unit` | PASS, rc 0, 125 s; focused M8d plus selected existing unit/matrix/hash/prefetch tests | `20261230-222400-test-ext4-large-dir-unit.m8d-ev.qAYs8h` |
+| `make test-ext4-large-dir-fixtures` | PASS, rc 0, 120 s; pinned e2fsprogs 1.47.2 fresh explicit large_dir and unsigned-hash fixtures, e2fsck -fn/debugfs | `20261230-222621-test-ext4-large-dir-fixtures-2.m8d-ev.xcm7dZ` |
+| `make test-ext4-large-dir-mutations` | PASS, rc 0, 472 s; four clean images (clean-leaf-d0, clean-node-d1, clean-root-large-d2, clean-crc16-d1) and three deterministic cuts (old-precommit, new-committed, new-checkpoint), raw validator, pinned e2fsck/debugfs replay, raw inputs unchanged, five negative controls | `20261230-224603-test-ext4-large-dir-mutations-3.m8d-ev.eCAPXn` |
+| `make bench-ext4-large-dir` (candidate) | PASS, rc 0, 1012 s; fresh pinned images, host file-backed `tools/ext4dirbench`, five rounds each at 10k/100k with 15-byte names | `20261230-225401-bench-ext4-large-dir-candidate-2.m8d-ev.iYQbUB` |
+| `make test-ext4-large-dir-vm` | PASS, rc 0, 116 s under `taskpolicy -a`; incremental build + one QEMU TCG boot: depth-2 large_dir CRUD/rename, Linux abi-probe, read-only remount, clean unmount; pinned e2fsck/debugfs and 1273 qatree entries | `20261230-231059-test-ext4-large-dir-vm.m8d-ev.i19rDs` |
+| `make test-ext4-large-dir-roundtrip` | PASS, rc 0, 365 s under `taskpolicy -a`; Linux 6.12 -> GoOS -> Linux 6.12 -> GoOS, clean handoffs checked by pinned e2fsck/debugfs at depth 2, dirty GoOS cut raw preserved, GoOS recovery and clean checker; 6 QEMU launches | `20261230-231301-test-ext4-large-dir-roundtrip.m8d-ev.N1ggxa` |
+
+Mutation-gate attempts preserved: attempt 1 failed in the raw checker
+(`walk(0,0)` used physical block 0 instead of the inode's mapped root);
+attempt 2 was cancelled after the checker spent minutes hashing the 5 GiB
+sparse file that `debugfs rdump` expanded from the canonical base; the
+synthetic disposable builder now unlinks `/sparse` and the raw checker maps
+logical directory blocks. Both were fixture/checker faults, not product
+faults. No candidate-run budget was consumed for a QEMU gate here.
+
+### Host 10k/100k workload measurements (candidate)
+
+`tools/ext4dirbench` ran five rounds on fresh copies of the pinned empty
+images produced by `make-large-dir-bench-volumes.sh` (`empty-10k.img`
+64 MiB/12,000 inodes; `empty-100k.img` 128 MiB/110,000 inodes), with names
+of length 15 and operations create, lookup, enumerate, rename, rename-cross
+and delete. These are host file-backed Go core measurements, not KVM/VFS
+measurements. Values are medians over five rounds; all individual rounds
+and raw JSON/TSV are under the evidence directory above.
+
+| Workload | create | lookup | readdir | prefetch | rename | rename-cross | delete |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 10k names | 1.136 s | 0.225 s | 3.01 ms | 35.9 ms | 1.564 s | 2.167 s | 0.699 s |
+| 100k names | 23.254 s | 3.999 s | 45.4 ms | 751.5 ms | 45.687 s | 48.907 s | 20.732 s |
+
+The 100k run reaches root depth 1 (root count 2, three index blocks;
+directory 3,678,208 bytes), so it exercises real root growth 0->1 and
+intermediate-node splits without a synthetic tree. Per-phase device
+read/write/flush counts, ext4 cache/prefetch counters, commits, Go heap
+and max RSS are in `10k/ext4dirbench.{json,tsv,txt}` and
+`100k/ext4dirbench.{json,tsv,txt}`. The five-round spread was 10.5–42.4%
+across phases, so these numbers are descriptive, not a wall-clock gate.
+The separate QA in-memory workload test also passed both sizes; its
+`host-workload-metrics/large-dir-host-workloads.tsv` records different
+in-memory counters (10k: 81 blocks, 10k names in 0.164 s; 100k: 897 blocks,
+root_depth 1, readdir 9.92 ms, prefetch 59.7 ms, prefetch_device_reads 820)
+and includes shared test-process heap overhead.
+
+PVE/KVM is unavailable from this host: `PVE_HOST` in the local environment
+refuses connections and `make pve-doctor` timed out. PVE/KVM performance
+results are therefore NOT RUN; all guest evidence here is TCG QEMU.

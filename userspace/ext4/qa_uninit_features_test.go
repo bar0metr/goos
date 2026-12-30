@@ -80,13 +80,14 @@ func TestQAUninitNegotiationTable(t *testing.T) {
 		}
 	}
 
-	// Existing restrictions are not broadened by admitting uninit_bg.
+	// M8d promotes large_dir on both writable checksum profiles; the other
+	// restrictions are not broadened by admitting uninit_bg.
 	for _, feature := range []struct {
 		name string
 		edit func(*FeatureSet)
 		want Support
 	}{
-		{"large_dir", func(s *FeatureSet) { s.Incompat |= incompatLargeDir }, ReadOnly},
+		{"large_dir", func(s *FeatureSet) { s.Incompat |= incompatLargeDir }, ReadWrite},
 		{"quota", func(s *FeatureSet) { s.ROCompat |= roCompatQuota }, ReadOnly},
 		{"fast_commit", func(s *FeatureSet) { s.Compat |= compatFastCommit }, ReadOnly},
 		{"mmp", func(s *FeatureSet) { s.Incompat |= incompatMMP }, Reject},
@@ -148,7 +149,7 @@ func TestQAUninitNegotiationTable(t *testing.T) {
 		edit func(*FeatureSet)
 		want Support
 	}{
-		{"large_dir", func(s *FeatureSet) { s.Incompat |= incompatLargeDir }, ReadOnly},
+		{"large_dir", func(s *FeatureSet) { s.Incompat |= incompatLargeDir }, ReadWrite},
 		{"quota", func(s *FeatureSet) { s.ROCompat |= roCompatQuota }, ReadOnly},
 		{"fast_commit", func(s *FeatureSet) { s.Compat |= compatFastCommit }, ReadOnly},
 		{"mmp", func(s *FeatureSet) { s.Incompat |= incompatMMP }, Reject},

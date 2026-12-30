@@ -59,3 +59,8 @@ and reads 3 now.
 A directory GoOS fills keeps lookups at one leaf plus the root, as on
 Linux. A directory past 507 leaves still refuses new names with
 `ENOSPC`; growing the index by a level stays out of 0.3.0.
+
+ADR 0240 supersedes the one-level writer limit for M8d. The writer now
+splits full index nodes and grows the root through ordinary depth 1 and
+`large_dir` depth 2; a volume without `large_dir` still stops at its
+ordinary limit.

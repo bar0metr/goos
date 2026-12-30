@@ -253,7 +253,7 @@ func TestQASparseSuper2NegotiationTable(t *testing.T) {
 			set := withM
 			set.Incompat |= incompatLargeDir
 			return set
-		}()), ReadOnly, "large_dir"},
+		}()), ReadWrite, ""},
 		{"sparse2-quota", addSparse2(func() FeatureSet {
 			set := withM
 			set.ROCompat |= roCompatQuota

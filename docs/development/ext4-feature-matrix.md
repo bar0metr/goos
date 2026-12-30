@@ -109,7 +109,7 @@ state.
 | `ea_inode` | incompat | `0x00000400` | read-only | large attribute values in inodes are not written |
 | `dirdata` | incompat | `0x00001000` | reject | directory entry data is not implemented |
 | `metadata_csum_seed` | incompat | `0x00002000` | read-write | checksum seed stored in the superblock |
-| `large_dir` | incompat | `0x00004000` | read-only | three-level hash trees are read, not built |
+| `large_dir` | incompat | `0x00004000` | read-write | hash trees up to three index levels (root and two node levels) are written; the bit must already be set and is never enabled automatically; directories stay below 4 GiB |
 | `inline_data` | incompat | `0x00008000` | reject | inline data is not implemented |
 | `encrypt` | incompat | `0x00010000` | reject | encryption is not implemented |
 | `casefold` | incompat | `0x00020000` | reject | case-insensitive names are not implemented |
