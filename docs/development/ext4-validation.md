@@ -2044,13 +2044,14 @@ check reads at most R parent blocks and performs at most R*N entry
 checks; depth 0/1 checks are bounded by R. At most T on-demand checks
 precede one full validation; the full depth-2 pass is bounded by
 O(R*N*N) leaf-pointer checks and O(R*N) node reads (at 4 KiB CRC16,
-R is at most 508 and N is 511). The per-call cost is
-`min(E*Q, T*Q + V)`, where E is canonical blocks encountered, Q one
-on-demand check and V one full pass. Thus the worst case is about twice
-one full index walk; a single emptied leaf pays only one parent scan,
-and repeated PrefetchDir batches recompute locally without shared
-state. The canonical branch retains the `blocks > maxDirBlocks()+1`
-corrupt guard before allocating root scratch.
+R is at most 508 and N is 511). For E canonical blocks encountered,
+Q one on-demand check and V one full pass, the index-check work is
+`E*Q` when E<=T and `T*Q + V` when E>T. Since `T*Q` is about V at the
+format limit, the worst case is about twice one full index walk; a
+single emptied leaf pays only one parent scan, and repeated PrefetchDir
+batches recompute locally without shared state. The canonical branch
+retains the `blocks > maxDirBlocks()+1` corrupt guard before allocating
+root scratch.
 
 Accepted tradeoff: the old bitmap also rejected duplicate index
 references across siblings/cousins. Global duplicate detection needs
@@ -2074,8 +2075,10 @@ Create reinsertion into that leaf without growth or root changes,
 directory inode identity, root/node/key structure, Sync, `checkVolume`
 and a zero-write clean read-only remount with exact lists. Depth 1 uses
 two index nodes and seven one-entry leaves in 10 blocks; depth 2 uses
-large_dir, two depth-1 nodes, three depth-2 nodes and seven one-entry
-leaves in 10 blocks.
+large_dir, two depth-1 nodes, three depth-2 nodes and four one-entry
+leaves in 10 blocks. The wider depth-2 allocation fixture adds three
+one-entry leaves under the same index fanout, for seven leaves in 13
+blocks.
 
 Zeroed intermediate nodes are rejected by Lookup and ReadDir at depths
 1 and 2. Two threshold fixtures use 515 one-entry leaves (518 blocks at
@@ -2105,17 +2108,19 @@ The depth-2 10-block and 13-block fixtures have the same index fanout
 and add three directory blocks; both allocation deltas remain 5 and
 both byte deltas remain 8,240 (about two fixed 4 KiB index buffers plus
 small accounting), while total ReadDir bytes rise with the ordinary
-per-block copies. The earlier `(blocks+7)/8` bitmap would add 1,536
-more bytes at 13 blocks than at 10 before scaling further. Measured
-canonical-check byte deltas are bounded by 13,312 bytes and count deltas
-by 6. Threshold fixtures (518/519 blocks, full validation triggered)
-show allocation deltas of 3 and 4, also within 6. After warm-up all
-fixtures show zero device cache reads and zero prefetch device reads;
-prefetch still performs 10 fetches for 10 passes. The 50-read elapsed
-logs were 0.22-1.31 ms across fixtures and are descriptive only, not a
-timing gate. Heap-live snapshots were negative because of GC and are
-logged without assertion; the static bound is the call-local 12 KiB of
-index buffers, discarded at return. There is no persistent or shared
+per-block copies. At these small sizes `(blocks+7)/8` itself is two
+bytes for both 10 and 13 blocks, so that equality alone does not detect
+a reintroduced bitmap; the absolute canonical-check byte bound and
+count bound below do. Measured canonical-check byte deltas are bounded
+by 13,312 bytes and count deltas by 6. Threshold fixtures (518/519
+blocks, full validation triggered) show allocation deltas of 3 and 4,
+also within 6. After warm-up all fixtures show zero device cache reads
+and zero prefetch device reads; prefetch still performs 10 fetches for
+10 passes. The 50-read elapsed logs in the final frozen run were
+0.176-0.257 ms across fixtures and are descriptive only, not a timing
+gate. Heap-live snapshots were negative because of GC and are logged
+without assertion; the static bound is the call-local 12 KiB of index
+buffers, discarded at return. There is no persistent or shared
 retention.
 
 `TestQALargeDirGrowDirMaxBlocksBoundary` adds behavioral coverage of
@@ -2153,6 +2158,8 @@ The frozen candidate has full logs and exit-code artifacts under
 | `make lint` | PASS, 82 s | `20270101-185331-final-lint.m8d-ev.mQNM5v` |
 | `make docs` (before corrective documentation edits) | PASS, 64 s | `20270101-185454-final-docs.m8d-ev.g5m4GE` |
 | `make test-resource-policy` | PASS, 50 s | `20270101-185559-final-test-resource-policy.m8d-ev.6xiBtV` |
+| `make docs` (final documentation content; diff equals commit `5486a5dd`) | PASS, 66 s | `20270101-192525-final-docs-v2-docs.m8d-ev.XTp8eL` |
+| `make test-resource-policy` (same final docs content) | PASS, 53 s | `20270101-192632-final-docs-v2-test-resource-policy.m8d-ev.enZY35` |
 | `make test-concurrency-audit` | PASS, 52 s | `20270101-185650-final-test-concurrency-audit.m8d-ev.f6mpyE` |
 | `make test-ext4-large-dir-unit` | PASS, 28 s | `20270101-185745-final-test-ext4-large-dir-unit.m8d-ev.O67HxA` |
 | `make test-ext4-unit` | PASS, 92 s; ext4 80.2 s plus ext4vol/fsdetect/volume/diskcompose | `20270101-185817-final-test-ext4-unit.m8d-ev.rhIofm` |
@@ -2197,4 +2204,7 @@ small, so that worst-case arithmetic is bounded by fanout and depth and
 is not a large-directory timing measurement. Index buffers use up to
 12 KiB temporary heap per ReadDir call only on canonical handling and
 retain nothing. Linux canonical-leaf reproduction remains one pinned
-kernel and fixture.
+kernel and fixture. Finally, the new ReadDir helper itself was exercised
+by host tests and the race detector, not inside a QEMU/KVM guest; prior
+guest evidence remains attributable to the unchanged on-disk format,
+writer and metadata_csum guest paths.

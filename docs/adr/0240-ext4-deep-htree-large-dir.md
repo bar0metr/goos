@@ -142,12 +142,13 @@ Let R be the root entry count and N the node entry limit. An on-demand
 depth-2 check reads at most R parent blocks and performs at most R*N
 entry checks; at most T such checks precede one full validation. The
 full depth-2 pass is bounded by the same index fanout (at 4 KiB CRC16,
-R is at most 508 and N is 511). The per-call index-check work is
-therefore bounded by `min(E*Q, T*Q + V)`, where E is the number of
-canonical blocks met, Q one on-demand check and V one full pass. This
-keeps the worst case within about twice one full index walk while a
-single emptied leaf pays only one parent scan. Buffers are reused per
-depth, die when ReadDir returns, and retain nothing across calls.
+R is at most 508 and N is 511). Let E be the number of canonical blocks
+met, Q one on-demand check and V one full pass. The per-call
+index-check work is `E*Q` when E<=T and `T*Q + V` when E>T. Since
+`T*Q` is about V at the format limit, the worst case is about twice one
+full index walk, while a single emptied leaf pays only one parent scan.
+Buffers are reused per depth, die when ReadDir returns, and retain
+nothing across calls.
 
 The canonical branch keeps the `blocks > maxDirBlocks()+1` corrupt
 guard. Linear, metadata_csum and indexed directories without a canonical
@@ -168,8 +169,9 @@ prefetch bounds, M3 read barriers and owner serialisation stay as they
 were. Every new index or leaf is listed as a skipped index node or leaf
 block by the existing walk. ReadDir adds only the bounded call-local
 check above for a canonical all-unused CRC16 leaf; it does not change
-listing order or the protocol cursor. No temporary allocation depends
-on the directory's block count.
+listing order or the protocol cursor. No index-validation temporary
+allocation depends on the directory's block count; the existing
+per-block ReadDir copies are unchanged.
 
 CRC16/GDT_CSUM volumes have no directory checksum. A logically valid
 but altered hash, separator or entry in such a directory can therefore
