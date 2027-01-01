@@ -30,10 +30,18 @@ tools/ext4fixture/check-large-dir-fixture.sh inside the same pinned image:
                        large_dir; 8192 4-KiB blocks; 800 names; mke2fs -d,
                        e2fsck -fyD index rebuild, e2fsck -fn clean,
                        debugfs htree_dump, dump e2fs name/major hash 1.47.2.
-  unsigned.img         explicit base features; 300 high-byte names;
-                       mke2fs -d, debugfs ssv flags 2 (unsigned_directory_hash),
-                       tune2fs -E hash_alg=tea, e2fsck -fyD index rebuild,
-                       e2fsck -fn clean, dumpe2fs echoes unsigned_directory_hash
-                       and Default directory hash: tea.
-The gate log records the SHA-256 of both fresh fixtures; no committed
-testdata bytes are replaced by this run.
+  unsigned-<alg>.img   explicit base features; /unsigned holds 300 names
+                       containing bytes above 0x7f (so signed and unsigned
+                       hash values differ); alg is one of legacy, half_md4,
+                       tea. mke2fs -d, debugfs ssv flags 2
+                       (unsigned_directory_hash), tune2fs -E hash_alg for
+                       legacy/tea (half_md4 is the explicit default), e2fsck
+                       -fyD rebuilds the /unsigned index with the unsigned
+                       hash, e2fsck -fn clean, dumpe2fs echoes
+                       unsigned_directory_hash and Default directory hash:
+                       <alg>, debugfs htree_dump /unsigned shows the index.
+                       e2fsprogs 1.47.2 e2fsck is the independent oracle for
+                       unsigned hash ordering and structure on those names.
+The gate log records the SHA-256 of the fresh large_dir fixture and all
+three fresh unsigned fixtures; no committed testdata bytes are replaced by
+this run.

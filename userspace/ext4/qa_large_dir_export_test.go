@@ -118,7 +118,7 @@ func qaLdExportCrashCut(t *testing.T, out string, run *qaLdCrashRun, name string
 }
 
 // TestQALargeDirExportImages writes the fixed M8d independent-checker
-// inventory: four clean writable-profile deep/CRC16 images and three
+// inventory: six clean writable-profile deep/CRC16 images and three
 // deterministic crash cuts around commit/checkpoint of a large_dir 1->2
 // cascade. tools/ext4fixture/check-large-dir-mutations.sh checks the
 // inventory with pinned e2fsprogs and an independent raw Python validator.
@@ -145,6 +145,8 @@ func TestQALargeDirExportImages(t *testing.T) {
 		{"clean-node-d1", "export-clean-node-d1", "canonical", false, qaLdDepth1NodeSplitPlan(qaLdMetaNodeLimit)},
 		{"clean-root-large-d2", "export-clean-root-large-d2", "canonical", true, qaLdDepth1RootFullPlan(qaLdMetaRootLimit, qaLdMetaNodeLimit)},
 		{"clean-crc16-d1", "export-clean-crc16-d1", "legacy", false, qaLdDepth0RootFullPlan(qaLdCRCRootLimit)},
+		{"clean-crc16-node-d1", "export-clean-crc16-node-d1", "legacy", false, qaLdDepth1NodeSplitPlan(qaLdCRCNodeLimit)},
+		{"clean-crc16-large-d2", "export-clean-crc16-large-d2", "legacy", true, qaLdDepth1RootFullPlan(qaLdCRCRootLimit, qaLdCRCNodeLimit)},
 	}
 	for _, scenario := range cleanScenarios {
 		built := qaLdBuilt(t, scenario.builtKey, scenario.base, scenario.largeDir, scenario.plan)
@@ -173,7 +175,7 @@ func TestQALargeDirExportImages(t *testing.T) {
 		t.Fatalf("export crash run has no home metadata event after commit")
 	}
 	qaLdExportCrashCut(t, out, run, "crash-new-checkpoint", checkpoint, true)
-	t.Logf("exported 4 clean and 3 crash large-dir images to %s", out)
+	t.Logf("exported 6 clean and 3 crash large-dir images to %s", out)
 }
 
 // TestQALargeDirVMImage writes one clean deep large_dir image for the

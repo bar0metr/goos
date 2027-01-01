@@ -1,7 +1,7 @@
 #!/bin/sh
 # M8d independent checker for the GOOS_EXT4_LARGE_DIR_EXPORT inventory.
 #
-# TestQALargeDirExportImages writes four clean deep/CRC16 images and three
+# TestQALargeDirExportImages writes six clean deep/CRC16 images and three
 # deterministic crash cuts around commit/checkpoint. This script:
 #   1. validates the fixed inventory and raw tree/meta/manifest invariants
 #      with the independent Python checker;
@@ -28,9 +28,9 @@ mkdir -p "$out"
 echo "check-large-dir-mutations: verifying fixed inventory"
 clean_count=$(find "$out/clean" -maxdepth 1 -name '*.img' | wc -l | tr -d ' ')
 crash_count=$(find "$out/crash" -maxdepth 1 -name '*.img' | wc -l | tr -d ' ')
-[ "$clean_count" -eq 4 ] || { echo "expected 4 clean exports, found $clean_count" >&2; exit 1; }
+[ "$clean_count" -eq 6 ] || { echo "expected 6 clean exports, found $clean_count" >&2; exit 1; }
 [ "$crash_count" -eq 3 ] || { echo "expected 3 crash cuts, found $crash_count" >&2; exit 1; }
-for name in clean-leaf-d0 clean-node-d1 clean-root-large-d2 clean-crc16-d1; do
+for name in clean-leaf-d0 clean-node-d1 clean-root-large-d2 clean-crc16-d1 clean-crc16-node-d1 clean-crc16-large-d2; do
 	[ -s "$out/clean/$name.img" ] && [ -s "$out/clean/$name.manifest.tsv" ] && [ -s "$out/clean/$name.meta" ] || {
 		echo "missing clean export $name" >&2; exit 1; }
 done
@@ -114,7 +114,7 @@ for img in out/crash/*.img; do
 	echo "$name: e2fsck replayed, tree matches the predeclared GoOS manifest"
 	replayed=$((replayed + 1))
 done
-[ "$checked" -eq 4 ] && [ "$replayed" -eq 3 ] || status=1
+[ "$checked" -eq 6 ] && [ "$replayed" -eq 3 ] || status=1
 exit $status
 '
 
@@ -122,4 +122,4 @@ exit $status
 	shasum -a 256 "$f"
 done) >"$after"
 cmp -s "$before" "$after" || { echo "raw exported images changed during checking" >&2; exit 1; }
-echo "PASS check-large-dir-mutations (4 clean, 3 deterministic crash cuts, raw inputs unchanged)"
+echo "PASS check-large-dir-mutations (6 clean, 3 deterministic crash cuts, raw inputs unchanged)"

@@ -193,7 +193,11 @@ func qaLdSetSuperblockFields(data []byte, incompat uint32, hash *uint8, unsigned
 	if unsigned {
 		putLE32(sb[0x160:], le32(sb, 0x160)|flagUnsignedHash)
 	}
-	putLE32(sb[0x3FC:], crc32c(^uint32(0), sb[:0x3FC]))
+	// GDT_CSUM-only volumes have no superblock checksum; leave the field
+	// untouched there (the pinned legacy image keeps its original zero).
+	if le32(sb, 0x64)&roCompatMetadataCsum != 0 {
+		putLE32(sb[0x3FC:], crc32c(^uint32(0), sb[:0x3FC]))
+	}
 }
 
 type qaLdBuildOptions struct {

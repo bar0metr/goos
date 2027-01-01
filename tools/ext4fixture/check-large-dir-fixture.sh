@@ -6,7 +6,9 @@
 # 2. Builds fresh explicit-feature large_dir and unsigned-hash fixtures
 #    inside the pinned Alpine e2fsprogs 1.47.2 image (mke2fs with an
 #    explicit -O none,<features> list, e2fsck -fyD index rebuild, e2fsck
-#    -fn clean, debugfs htree_dump/dx_hash, dumpe2fs feature echo) and
+#    -fn clean, debugfs htree_dump/dx_hash, dumpe2fs feature echo) for
+#    unsigned legacy, half_md4 and tea hash algorithms with high-byte names
+#    and records their SHA-256 in the gate log.
 #    records their SHA-256 in the gate log. No distribution defaults or
 #    existing committed bytes are silently replaced.
 set -eu
@@ -71,16 +73,17 @@ while [ $i -lt 800 ]; do
 	printf "name-%d\n" "$i" >"/src/names/name-$i"
 	i=$((i+1))
 done
-mkdir -p /src/unsigned
+mkdir -p /src/unsigned/unsigned
 i=0
 while [ $i -lt 300 ]; do
-	printf "high-%d\n" "$i" >"/src/unsigned/high-$i"
+	name=$(printf "h\351\377-%d" "$i")
+	printf "high %d\n" "$i" >"/src/unsigned/unsigned/$name"
 	i=$((i+1))
 done
 features=has_journal,ext_attr,resize_inode,dir_index,filetype,extent,flex_bg,sparse_super,large_file,huge_file,dir_nlink,extra_isize,metadata_csum,64bit,large_dir
 mke2fs -q -F -t ext4 -b 4096 -g 4096 -I 256 -N 4096 \
 	-O "none,$features" -U 6f6f7367-6578-7434-0000-0000000000bb \
-	-L large-dir-fixture -J size=4 \
+	-L ld-fresh -J size=4 \
 	-E lazy_itable_init=0,lazy_journal_init=0,root_owner=0:0 \
 	-d /src /tmp/large-dir-fresh.img 8192
 e2fsck -fyD /tmp/large-dir-fresh.img >/dev/null 2>&1 || [ $? -le 1 ]
@@ -91,26 +94,39 @@ debugfs -R "htree_dump /names" /tmp/large-dir-fresh.img >/tmp/fresh.htree 2>/dev
 grep -qi "hash" /tmp/fresh.htree || { echo "fresh large_dir tree not indexed" >&2; exit 1; }
 sha256sum /tmp/large-dir-fresh.img
 
-# Fresh pinned unsigned-hash fixture: mke2fs -d, unsigned directory flag,
-# then e2fsck -fyD rebuilds the index with the unsigned hash, e2fsck -fn
-# must accept it, and dumpe2fs must echo unsigned_directory_hash.
+# Fresh pinned unsigned-hash fixtures for all three supported hash
+# algorithms, built over names carrying bytes above 0x7f so signed and
+# unsigned hashes differ: mke2fs -d, unsigned directory flag, optional
+# hash algorithm selection, then e2fsck -fyD rebuilds the index with the
+# unsigned hash and e2fsck -fn must accept it. dumpe2fs must echo
+# unsigned_directory_hash and the selected algorithm.
 base=has_journal,ext_attr,resize_inode,dir_index,filetype,extent,flex_bg,sparse_super,large_file,huge_file,dir_nlink,extra_isize,metadata_csum,64bit
-mke2fs -q -F -t ext4 -b 4096 -g 4096 -I 256 -N 2048 \
-	-O "none,$base" -U 6f6f7367-6578-7434-0000-0000000000bc \
-	-L large-dir-unsigned -J size=4 \
-	-E lazy_itable_init=0,lazy_journal_init=0,root_owner=0:0 \
-	-d /src/unsigned /tmp/unsigned.img 4096
-debugfs -w -R "ssv flags 2" /tmp/unsigned.img >/dev/null 2>&1 || {
-	echo "debugfs could not set unsigned_directory_hash" >&2; exit 1; }
-tune2fs -E hash_alg=tea /tmp/unsigned.img >/dev/null 2>&1
-e2fsck -fyD /tmp/unsigned.img >/dev/null 2>&1 || [ $? -le 1 ]
-clean /tmp/unsigned.img
-dumpe2fs -h /tmp/unsigned.img 2>/dev/null | grep -q "unsigned_directory_hash" || {
-	echo "fresh unsigned fixture lacks unsigned_directory_hash" >&2; exit 1; }
-dumpe2fs -h /tmp/unsigned.img 2>/dev/null | grep -q "Default directory hash:   tea" || {
-	echo "fresh unsigned fixture lost tea hash" >&2; exit 1; }
-debugfs -R "htree_dump /" /tmp/unsigned.img >/tmp/unsigned.htree 2>/dev/null
-sha256sum /tmp/unsigned.img
-echo "fresh pinned large_dir and unsigned-hash fixtures pass e2fsck/debugfs"
+for alg in legacy half_md4 tea; do
+	img=/tmp/unsigned-$alg.img
+	mke2fs -q -F -t ext4 -b 4096 -g 4096 -I 256 -N 2048 \
+		-O "none,$base" -U 6f6f7367-6578-7434-0000-0000000000bc \
+		-L ld-unsigned -J size=4 \
+		-E lazy_itable_init=0,lazy_journal_init=0,root_owner=0:0 \
+		-d /src/unsigned "$img" 4096
+	debugfs -w -R "ssv flags 2" "$img" >/dev/null 2>&1 || {
+		echo "debugfs could not set unsigned_directory_hash ($alg)" >&2; exit 1; }
+	case "$alg" in
+		legacy|tea)
+			tune2fs -E hash_alg="$alg" "$img" >/dev/null 2>&1 || {
+				echo "tune2fs could not select hash_alg=$alg" >&2; exit 1; }
+			;;
+	esac
+	e2fsck -fyD "$img" >/dev/null 2>&1 || [ $? -le 1 ]
+	clean "$img"
+	dumpe2fs -h "$img" 2>/dev/null | grep -q "unsigned_directory_hash" || {
+		echo "fresh unsigned ($alg) fixture lacks unsigned_directory_hash" >&2; exit 1; }
+	dumpe2fs -h "$img" 2>/dev/null | grep -q "Default directory hash:   $alg" || {
+		echo "fresh unsigned ($alg) fixture has wrong default hash" >&2; exit 1; }
+	debugfs -R "htree_dump /unsigned" "$img" >/tmp/unsigned.htree 2>/dev/null
+	grep -qi "hash" /tmp/unsigned.htree || {
+		echo "fresh unsigned ($alg) /unsigned is not indexed" >&2; exit 1; }
+	sha256sum "$img"
+done
+echo "fresh pinned large_dir and unsigned legacy/half_md4/tea fixtures pass e2fsck/debugfs"
 '
 echo "PASS check-large-dir-fixtures (pinned testdata sums, existing hash corpus, fresh large_dir/unsigned fixtures)"

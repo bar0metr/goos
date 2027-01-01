@@ -16,6 +16,8 @@ CLEAN = {
     "clean-node-d1": dict(large_dir=0, metadata_csum=1, depth=1, root_count=3, root_limit=507, node_limit=510, leaf_limit=4084),
     "clean-root-large-d2": dict(large_dir=1, metadata_csum=1, depth=2, root_count=1, root_limit=507, node_limit=510, leaf_limit=4084),
     "clean-crc16-d1": dict(large_dir=0, metadata_csum=0, depth=1, root_count=1, root_limit=508, node_limit=511, leaf_limit=4096),
+    "clean-crc16-node-d1": dict(large_dir=0, metadata_csum=0, depth=1, root_count=3, root_limit=508, node_limit=511, leaf_limit=4096),
+    "clean-crc16-large-d2": dict(large_dir=1, metadata_csum=0, depth=2, root_count=1, root_limit=508, node_limit=511, leaf_limit=4096),
 }
 CRASH = {
     "crash-old-precommit": dict(large_dir=1, metadata_csum=1, depth=1, root_count=507, root_limit=507),
@@ -334,7 +336,7 @@ def main():
             else:
                 check_crash(img_path, expected_set[name], meta)
                 check_manifest(manifest_path, new_name, meta["state"] == "new")
-    print("check-large-dir-raw: PASS (4 clean + 3 crash raw checks)")
+    print("check-large-dir-raw: PASS (6 clean + 3 crash raw checks)")
 
 
 if __name__ == "__main__":
