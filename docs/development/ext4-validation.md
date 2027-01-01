@@ -1915,3 +1915,29 @@ larger read-only CRC16 indexed directory returns corrupt instead of
 allocating beyond the cap. Crash cuts still model JBD2/flush/sector
 boundaries rather than arbitrary controller reorder. PVE/KVM remains
 NOT RUN for the reason recorded above.
+
+Independent corrective acceptance. QA task-15 verified F-01/F-02/F-03,
+compatibility and the frozen gates, then returned INCOMPLETE only for
+B-01: the replay images and trace existed in the mutations gate's
+transient work directory and were removed with it. After the focused
+persistent export and validation record update above, QA task-17 closed
+B-01 and returned **DONE / ACCEPT** on current HEAD `f1eee1b2` (task-17
+rechecked the four artifacts, SHA256SUMS, raw block difference, meta,
+event trace and docs). Fresh `dept-review` task-16 returned **ACCEPT for
+DONE/push** with no blocking findings on the same HEAD. Its nonblocking
+advisories remain visible rather than waived: the replay trace currently
+labels the journal-superblock write inside the log as `log copy` because
+its classifier tests `log.inLog` first; offsets, block numbers, raw
+images, meta and the retirement assertions are correct, and the trace is
+not the authority for phase or retirement. The positive canonical-leaf
+fixture is depth 0; depth-1 zeroed-node rejection is tested, while the
+successful role-bitmap path at depth 1 or 2 has only code and broader
+gate coverage, not a dedicated positive fixture. The
+`blocks > maxDirBlocks()+1` rejection has arithmetic/code coverage, not
+a behavioral fixture. A crash image alone cannot tell a fully landed
+commit write before F2 from the post-F2 snapshot: their bytes are
+identical. Durability comes from the writer-side event analysis and the
+retained trace; the raw checker derives journal/home state from the
+image and checks recorded event/cut consistency. PVS was not rerun and
+the benchmark figures remain pre-corrective descriptive host evidence;
+both limits are stated above.
