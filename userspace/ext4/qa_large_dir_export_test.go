@@ -65,12 +65,7 @@ func qaLdExportClean(t *testing.T, out string, built *qaLdBuiltTree, name string
 
 func qaLdExportCrashCut(t *testing.T, out string, run *qaLdCrashRun, name string, point int, wantNew bool) {
 	t.Helper()
-	var image []byte
-	if point == run.end {
-		image = run.device.landed(point)
-	} else {
-		image = run.device.landed(point)
-	}
+	image := run.device.landed(point)
 	fs, err := mountScratch(&scratchDevice{data: append([]byte(nil), image...)}, testClock())
 	if err != nil {
 		t.Fatalf("%s: recovery mount: %v", name, err)
