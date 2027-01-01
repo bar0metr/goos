@@ -2208,3 +2208,17 @@ kernel and fixture. Finally, the new ReadDir helper itself was exercised
 by host tests and the race detector, not inside a QEMU/KVM guest; prior
 guest evidence remains attributable to the unchanged on-disk format,
 writer and metadata_csum guest paths.
+
+Independent acceptance (2027-01-01). QA task-22 audited the frozen
+candidate and returned §17.2 **PASS**, overall **DONE / ACCEPT**, with no
+blocking findings; its four nonblocking documentation advisories were
+corrected in docs-only commit `0fe64452afd0d42c9881a950d356fe67096e9c9e`.
+QA task-24 rechecked that delta and returned final **DONE / ACCEPT**
+with all advisories closed. Fresh `dept-review` task-23 independently
+returned **ACCEPT for DONE/push** on `5486a5dd` with no blocking
+findings; its four nonblocking documentation/complexity citations and
+the host-only helper limit were corrected in the same docs-only commit,
+and task-25 rechecked the delta and returned **ACCEPT for DONE/push**
+with no remaining blocking findings. Both reviewers confirmed the
+frozen code/test candidate remains `39af51d5` and the docs delta changes
+only ADR 0240 and this validation record.
