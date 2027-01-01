@@ -287,6 +287,7 @@ func qaLdWriteReplayEvidence(t *testing.T, out string, evidence *qaLdReplayEvide
 	var trace strings.Builder
 	trace.WriteString("event\tclass\toffset\tblock\n")
 	log := run.device.log
+	retirementClass := ""
 	for i, event := range evidence.replayEvents {
 		if event.flush {
 			fmt.Fprintf(&trace, "%d\t%s\t-\t-\n", i, classFlush)
@@ -295,16 +296,28 @@ func qaLdWriteReplayEvidence(t *testing.T, out string, evidence *qaLdReplayEvide
 		class := classData
 		block := event.offset / uint64(run.device.blockSize)
 		switch {
-		case log.inLog(block):
-			class = classCopy
 		case event.offset == log.superBlock*uint64(run.device.blockSize):
 			class = classLogSuper
+		case log.inLog(block):
+			class = classCopy
 		default:
 			if _, ok := run.newHomeBlocks[block]; ok {
 				class = classHome
 			}
 		}
+		if event.offset == log.superBlock*uint64(run.device.blockSize) && class != classLogSuper {
+			t.Fatalf("replay evidence: journal-superblock event %d classified %q, want %q", i, class, classLogSuper)
+		}
+		if i == evidence.retirement {
+			retirementClass = class
+			if class != classLogSuper {
+				t.Fatalf("replay evidence: retirement event %d classified %q, want %q", i, class, classLogSuper)
+			}
+		}
 		fmt.Fprintf(&trace, "%d\t%s\t%d\t%d\n", i, class, event.offset, block)
+	}
+	if retirementClass != classLogSuper {
+		t.Fatalf("replay evidence: retirement event %d was not classified as %q (got %q)", evidence.retirement, classLogSuper, retirementClass)
 	}
 	if err := os.WriteFile(filepath.Join(dir, "replay-events.tsv"), []byte(trace.String()), 0o644); err != nil {
 		t.Fatalf("write replay event trace: %v", err)

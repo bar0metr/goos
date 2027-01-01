@@ -122,6 +122,29 @@ func (fs *FS) dirBlock(dir *Inode, index uint64) ([]byte, error) {
 	return append([]byte(nil), data...), nil
 }
 
+// dirBlockInto copies directory block index into dst, which must hold one
+// block. It reports false for a hole and applies the same unwritten extent
+// rule as dirBlock.
+func (fs *FS) dirBlockInto(dir *Inode, index uint64, dst []byte) (bool, error) {
+	mapping, err := fs.mapBlock(dir, index)
+	if err != nil {
+		return false, err
+	}
+	if mapping.Hole {
+		return false, nil
+	}
+	if mapping.Unwritten {
+		return false, corrupt("unwritten extent in a directory")
+	}
+	data, unlock, err := fs.cache.get(mapping.Physical)
+	if err != nil {
+		return false, err
+	}
+	defer unlock()
+	copy(dst, data)
+	return true, nil
+}
+
 // leafEnd verifies the checksum tail of a leaf block and returns where its
 // entries end.
 func (fs *FS) leafEnd(dir *Inode, data []byte) (int, error) {
@@ -207,74 +230,151 @@ func (fs *FS) parseDxEntries(dir *Inode, data []byte, offset int) (dxNode, error
 	return node, nil
 }
 
-// readDirIndexBitmap marks the non-root index blocks reachable from an
-// indexed directory's validated root. Only depths 1..levels are index
-// positions; the deepest level's entries point at leaves and do not affect
-// the bitmap. A nil bitmap means the root alone indexes the leaves.
-func (fs *FS) readDirIndexBitmap(dir *Inode, blocks uint64) ([]byte, error) {
-	limit := fs.maxDirBlocks() + 1
-	if blocks > limit {
-		return nil, corrupt("hash tree index bitmap exceeds directory size bound")
+// readDirIndexRoot loads the root of an indexed directory into buf, reusing
+// an existing block buffer when supplied, and validates it for ReadDir.
+func (fs *FS) readDirIndexRoot(dir *Inode, buf []byte) ([]byte, dxNode, int, error) {
+	if buf == nil {
+		buf = make([]byte, int(fs.blockSize))
 	}
-	root, err := fs.dirBlock(dir, 0)
+	found, err := fs.dirBlockInto(dir, 0, buf)
 	if err != nil {
-		return nil, err
+		return nil, dxNode{}, 0, err
 	}
-	if root == nil {
-		return nil, corrupt("hole in an indexed directory")
+	if !found {
+		return nil, dxNode{}, 0, corrupt("hole in an indexed directory")
 	}
-	_, levels, err := fs.dxRoot(dir, root)
+	_, levels, err := fs.dxRoot(dir, buf)
 	if err != nil {
-		return nil, err
+		return nil, dxNode{}, 0, err
 	}
-	if levels == 0 {
-		return nil, nil
-	}
-	node, err := fs.parseDxEntries(dir, root, dxRootEntries)
+	node, err := fs.parseDxEntries(dir, buf, dxRootEntries)
 	if err != nil {
-		return nil, err
+		return nil, dxNode{}, 0, err
 	}
-	indexBlocks := make([]byte, (blocks+7)/8)
-	for index := 0; index < node.count; index++ {
-		if err := fs.markReadDirIndexBlock(dir, blocks, indexBlocks, uint64(node.block(index)), 1, levels); err != nil {
-			return nil, err
-		}
-	}
-	return indexBlocks, nil
+	return buf, node, levels, nil
 }
 
-// markReadDirIndexBlock marks one non-root index block and walks its children
-// while their level remains an index position. Marked bits also detect
-// duplicate and cyclic references.
-func (fs *FS) markReadDirIndexBlock(dir *Inode, blocks uint64, indexBlocks []byte, block uint64, depth, levels int) error {
-	if block == 0 || block >= blocks {
-		return corrupt("hash tree points outside the directory")
+// readDirIndexOnDemandLimit is the canonical-block count ReadDir classifies
+// individually before validating the whole index tree once. It is the
+// no-checksum dx node entry limit.
+func (fs *FS) readDirIndexOnDemandLimit() int {
+	return (int(fs.blockSize) - dxNodeEntries) / 8
+}
+
+// readDirIndexNode reports whether block is a reachable non-root index node
+// using the validated cached root. parentBuf is reusable scratch for the
+// depth-1 parents; it must be one block long when levels is 2.
+func (fs *FS) readDirIndexNode(dir *Inode, blocks, block uint64, rootNode dxNode, levels int, parentBuf []byte) (bool, error) {
+	if levels == 0 {
+		return false, nil
 	}
-	slot := int(block >> 3)
-	bit := byte(1) << (block & 7)
-	if indexBlocks[slot]&bit != 0 {
-		return corrupt("hash tree references an index block twice")
+	rootChild := false
+	for index := 0; index < rootNode.count; index++ {
+		child := uint64(rootNode.block(index))
+		if child == 0 || child >= blocks {
+			return false, corrupt("hash tree points outside the directory")
+		}
+		if child == block {
+			rootChild = true
+		}
 	}
-	indexBlocks[slot] |= bit
-	data, err := fs.dirBlock(dir, block)
+	if rootChild {
+		return true, nil
+	}
+	if levels == 1 {
+		return false, nil
+	}
+	for index := 0; index < rootNode.count; index++ {
+		parentBlock := uint64(rootNode.block(index))
+		found, err := fs.dirBlockInto(dir, parentBlock, parentBuf)
+		if err != nil {
+			return false, err
+		}
+		if !found {
+			return false, corrupt("hole in an indexed directory")
+		}
+		if !isIndexNode(parentBuf) {
+			return false, corrupt("hash tree node is not an index block")
+		}
+		node, err := fs.parseDxEntries(dir, parentBuf, dxNodeEntries)
+		if err != nil {
+			return false, err
+		}
+		for at := 0; at < node.count; at++ {
+			child := uint64(node.block(at))
+			if child == 0 || child >= blocks {
+				return false, corrupt("hash tree points outside the directory")
+			}
+			if child == parentBlock {
+				return false, corrupt("hash tree node references itself")
+			}
+			if child == block {
+				return true, nil
+			}
+		}
+	}
+	return false, nil
+}
+
+// validateReadDirIndexTree validates every reachable index position at
+// depths 1..levels once, reusing buffers by depth and tracking the ancestor
+// path. The deepest index level validates leaf pointers without reading
+// leaves.
+func (fs *FS) validateReadDirIndexTree(dir *Inode, blocks uint64, rootNode dxNode, levels int, buffers *[3][]byte, path *[3]uint64) error {
+	if levels == 0 {
+		return nil
+	}
+	path[0] = 0
+	for index := 0; index < rootNode.count; index++ {
+		child := uint64(rootNode.block(index))
+		if child == 0 || child >= blocks {
+			return corrupt("hash tree points outside the directory")
+		}
+		path[1] = child
+		if err := fs.validateReadDirIndexDepth(dir, blocks, levels, 1, child, buffers, path); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// validateReadDirIndexDepth validates one non-root index node and descends
+// into its children while they are index positions.
+func (fs *FS) validateReadDirIndexDepth(dir *Inode, blocks uint64, levels, depth int, block uint64, buffers *[3][]byte, path *[3]uint64) error {
+	path[depth] = block
+	if buffers[depth] == nil {
+		buffers[depth] = make([]byte, int(fs.blockSize))
+	}
+	data := buffers[depth]
+	found, err := fs.dirBlockInto(dir, block, data)
 	if err != nil {
 		return err
 	}
-	if data == nil {
+	if !found {
 		return corrupt("hole in an indexed directory")
 	}
-	if !isIndexNode(data) {
+	if !isIndexNode(data) || fs.isCanonicalEmptyLeaf(data) {
 		return corrupt("hash tree node is not an index block")
-	}
-	if depth == levels {
-		return nil
 	}
 	node, err := fs.parseDxEntries(dir, data, dxNodeEntries)
 	if err != nil {
 		return err
 	}
 	for index := 0; index < node.count; index++ {
-		if err := fs.markReadDirIndexBlock(dir, blocks, indexBlocks, uint64(node.block(index)), depth+1, levels); err != nil {
+		child := uint64(node.block(index))
+		if child == 0 || child >= blocks {
+			return corrupt("hash tree points outside the directory")
+		}
+		for ancestor := 0; ancestor <= depth; ancestor++ {
+			if child == path[ancestor] {
+				return corrupt("hash tree references an ancestor block")
+			}
+		}
+		if depth == levels {
+			continue
+		}
+		path[depth+1] = child
+		if err := fs.validateReadDirIndexDepth(dir, blocks, levels, depth+1, child, buffers, path); err != nil {
 			return err
 		}
 	}
@@ -337,8 +437,14 @@ func (fs *FS) ReadDir(dir *Inode, cursor uint64, emit func(*DirEntry) bool) (uin
 	blockSize := uint64(fs.blockSize)
 	var entry DirEntry
 	var leaf []byte
-	var indexBlocks []byte
-	indexBlocksBuilt := false
+	// Index-check state lives on this call's stack: three reusable block
+	// buffers and the ancestor path are allocated only when needed.
+	var indexBuffers [3][]byte
+	var indexPath [3]uint64
+	var indexRoot dxNode
+	var indexLevels int
+	var indexRootReady, indexValidated bool
+	var canonicalBlocks int
 	for index := cursor / blockSize; index < blocks; index++ {
 		data, err := fs.dirBlock(dir, index)
 		if err != nil {
@@ -360,14 +466,36 @@ func (fs *FS) ReadDir(dir *Inode, cursor uint64, emit func(*DirEntry) bool) (uin
 			continue
 		}
 		if indexed && fs.isCanonicalEmptyLeaf(data) {
-			if !indexBlocksBuilt {
-				indexBlocks, err = fs.readDirIndexBitmap(dir, blocks)
+			if blocks > fs.maxDirBlocks()+1 {
+				return 0, corrupt("hash tree index exceeds directory size bound")
+			}
+			if !indexRootReady {
+				indexBuffers[0], indexRoot, indexLevels, err = fs.readDirIndexRoot(dir, indexBuffers[0])
 				if err != nil {
 					return 0, err
 				}
-				indexBlocksBuilt = true
+				indexRootReady = true
 			}
-			if len(indexBlocks) == 0 || indexBlocks[int(index>>3)]&(byte(1)<<(index&7)) == 0 {
+			if indexValidated {
+				continue
+			}
+			if canonicalBlocks < fs.readDirIndexOnDemandLimit() {
+				canonicalBlocks++
+				if indexLevels == 2 && indexBuffers[1] == nil {
+					indexBuffers[1] = make([]byte, blockSize)
+				}
+				indexNode, err := fs.readDirIndexNode(dir, blocks, index, indexRoot, indexLevels, indexBuffers[1])
+				if err != nil {
+					return 0, err
+				}
+				if !indexNode {
+					continue
+				}
+			} else {
+				if err := fs.validateReadDirIndexTree(dir, blocks, indexRoot, indexLevels, &indexBuffers, &indexPath); err != nil {
+					return 0, err
+				}
+				indexValidated = true
 				continue
 			}
 		}

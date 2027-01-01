@@ -150,3 +150,76 @@ func TestQALargeDirMaxDirBlocksCap(t *testing.T) {
 		t.Fatalf("large_dir cap %d did not grow beyond ordinary cap %d", fsLarge.maxDirBlocks(), fs.maxDirBlocks())
 	}
 }
+
+// TestQALargeDirGrowDirMaxBlocksBoundary drives production growDir with an
+// inode copy already at the largest supported directory size. The size gate
+// must return KindNoSpace before resolving an extent goal, allocating a
+// block, staging zeroes or touching counters, on both checksum profiles and
+// on both ordinary and large_dir limits, without constructing huge images.
+func TestQALargeDirGrowDirMaxBlocksBoundary(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		base     string
+		largeDir bool
+		ceiling  uint64
+	}{
+		{"ordinary-metadata_csum", "canonical", false, uint64(1) << 31},
+		{"ordinary-crc16", "legacy", false, uint64(1) << 31},
+		{"large_dir-metadata_csum", "canonical", true, uint64(1) << 32},
+		{"large_dir-crc16", "legacy", true, uint64(1) << 32},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := append([]byte(nil), fixture(t, tc.base).data...)
+			if tc.largeDir {
+				qaLdSetSuperblockFields(raw, incompatLargeDir, nil, false)
+			}
+			device := &scratchDevice{data: raw}
+			fs, err := mountScratch(device, testClock())
+			if err != nil {
+				t.Fatalf("mount %s: %v", tc.name, err)
+			}
+			blockSize := uint64(fs.blockSize)
+			wantBlocks := tc.ceiling/blockSize - 1
+			if got := fs.maxDirBlocks(); got != wantBlocks {
+				t.Fatalf("%s: maxDirBlocks=%d, want %d", tc.name, got, wantBlocks)
+			}
+			if got := fs.sb.Features.Incompat&incompatLargeDir != 0; got != tc.largeDir {
+				t.Fatalf("%s: large_dir feature=%v, want %v", tc.name, got, tc.largeDir)
+			}
+			dir := root(t, fs)
+			original := *dir
+			blocked := *dir
+			blocked.Size = wantBlocks * blockSize
+			blocked.Blocks512 = wantBlocks * (blockSize / 512)
+			writesBefore := device.writes
+			infoBefore := fs.Info()
+			stateBefore := fs.State()
+			got, data, err := fs.growDir(&blocked)
+			wantKind(t, err, KindNoSpace)
+			if got != 0 || data != nil {
+				t.Fatalf("%s: growDir returned logical=%d data=%v with %v", tc.name, got, data, err)
+			}
+			if blocked.Size != wantBlocks*blockSize || blocked.Blocks512 != wantBlocks*(blockSize/512) {
+				t.Fatalf("%s: refused growDir changed copied inode size=%d blocks512=%d",
+					tc.name, blocked.Size, blocked.Blocks512)
+			}
+			if dir.Size != original.Size || dir.Blocks512 != original.Blocks512 {
+				t.Fatalf("%s: refused growDir changed the mounted inode", tc.name)
+			}
+			if device.writes != writesBefore {
+				t.Fatalf("%s: refused growDir performed %d device writes", tc.name, device.writes-writesBefore)
+			}
+			if fs.State() != stateBefore || fs.State() != StateReadyRW {
+				t.Fatalf("%s: refused growDir changed state %v -> %v", tc.name, stateBefore, fs.State())
+			}
+			infoAfter := fs.Info()
+			if infoAfter.FreeBlocks != infoBefore.FreeBlocks || infoAfter.FreeInodes != infoBefore.FreeInodes {
+				t.Fatalf("%s: refused growDir changed free blocks/inodes %d/%d -> %d/%d",
+					tc.name, infoBefore.FreeBlocks, infoBefore.FreeInodes, infoAfter.FreeBlocks, infoAfter.FreeInodes)
+			}
+			if err := fs.Unmount(); err != nil {
+				t.Fatalf("%s: unmount after boundary refusal: %v", tc.name, err)
+			}
+		})
+	}
+}
