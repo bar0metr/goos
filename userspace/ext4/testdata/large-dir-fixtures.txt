@@ -1,0 +1,58 @@
+M8d large_dir/deep HTree fixture provenance
+==========================================
+
+The M8d synthetic depth-0/1/2, collision-continuation and unsigned-hash
+trees are built in-process by userspace/ext4/qa_large_dir_helpers_test.go
+from the committed pinned bases canonical.img.gz, legacy.img.gz and
+links.img.gz. Their format bytes are validated by pinned e2fsprogs inside
+tools/ext4fixture/check-large-dir-mutations.sh and by the host raw checker
+tools/ext4fixture/check-large-dir-mutations-raw.py.
+
+The existing pinned corpus used unchanged by M8d:
+  canonical.img.gz   metadata_csum + 64bit; /big half_md4 signed 2000 names
+  legacy.img.gz      uninit_bg (CRC16, no metadata_csum); same canonical tree
+  hash-tea.img.gz    metadata_csum; /names tea signed 1200 names
+  hash-legacy.img.gz metadata_csum; /names legacy signed 1200 names
+  many.img.gz        metadata_csum + metadata_csum_seed; /many 10000 names
+
+All are built by tools/ext4fixture/make-fixtures.sh with the pinned Alpine
+image alpine@sha256:5291449c3df73caf6ed85e649dec1b9e818b39a5d8c871e97afc13e9cd5e8fa8
+(mke2fs/e2fsck/debugfs 1.47.2) and an explicit -O none,<features> list;
+SHA256SUMS pins their bytes. linux-large-dir-roundtrip.sh uses the pinned
+Linux 6.12.115-0-virt kernel, modloop modules and static BusyBox recorded
+in docs/development/ext4-reference-versions.md.
+
+Fresh pinned fixtures are generated at gate time by
+tools/ext4fixture/check-large-dir-fixture.sh inside the same pinned image:
+  large-dir-fresh.img  explicit has_journal,ext_attr,resize_inode,dir_index,
+                       filetype,extent,flex_bg,sparse_super,large_file,
+                       huge_file,dir_nlink,extra_isize,metadata_csum,64bit,
+                       large_dir; 8192 4-KiB blocks; 800 names; mke2fs -d,
+                       e2fsck -fyD index rebuild, e2fsck -fn clean,
+                       debugfs htree_dump, dump e2fs name/major hash 1.47.2.
+  unsigned-<alg>.img   explicit base features; /unsigned holds 300 names
+                       containing bytes above 0x7f (so signed and unsigned
+                       hash values differ); alg is one of legacy, half_md4,
+                       tea. mke2fs -d, debugfs ssv flags 2
+                       (unsigned_directory_hash), tune2fs -E hash_alg for
+                       legacy/tea (half_md4 is the explicit default), e2fsck
+                       -fyD rebuilds the /unsigned index with the unsigned
+                       hash, e2fsck -fn clean, dumpe2fs echoes
+                       unsigned_directory_hash and Default directory hash:
+                       <alg>, debugfs htree_dump /unsigned shows the index.
+                       e2fsprogs 1.47.2 e2fsck is the independent oracle for
+                       unsigned hash ordering and structure on those names.
+The gate log records the SHA-256 of the fresh large_dir fixture and all
+three fresh unsigned fixtures; no committed testdata bytes are replaced by
+this run.
+
+Crash-cut provenance: the three exported crash manifests are the writer's
+pre-operation snapshot or successful post-Sync snapshot, never a manifest
+obtained by mounting or recovering the tested crash image. The export
+metadata records the actual target sequence, descriptor/metadata blocks,
+commit block, first and second flush event indices, the commit-landed cut
+(commit event + 1), the post-second-fence durable cut (second flush + 1)
+and the checkpoint home writes. The export also preserves the committed
+cut and interrupted replay raw images plus the actual GoOS replay event
+trace under replay/; the independent raw checker derives phase and HTree
+state from the raw journal and home blocks, not from the sidecar state.

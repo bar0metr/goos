@@ -40,8 +40,10 @@ and `metadata_csum` on 4 KiB blocks, and allows `ext_attr`,
 `resize_inode`, `dir_index`, `sparse_super`, `large_file`, `huge_file`,
 `dir_nlink`, `extra_isize`, `flex_bg`, `64bit`, `metadata_csum_seed`,
 `stable_inodes` and `dir_prealloc`. `uninit_bg` volumes, block-mapped
-files, 1 and 2 KiB blocks, and the quota, project, verity, `large_dir`,
-`ea_inode`, `orphan_file` and `fast_commit` features are read-only.
+files, 1 and 2 KiB blocks, and the quota, project, verity, `ea_inode`,
+`orphan_file` and `fast_commit` features are read-only. M8b–M8d later
+admitted `uninit_bg`, `sparse_super2` and `large_dir` on their documented
+profiles; ADR 0240 records the deep HTree and `large_dir` decision.
 
 **No writes yet.** The constant `writeSupported` is false, and `Mount`
 refuses `Options{Writable: true}` with `KindReadOnly`. It turns true only

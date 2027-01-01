@@ -58,6 +58,18 @@ block number, use `e2fsck -f -y -b <backup-block> -B 4096` with the pinned
 e2fsprogs, then verify with `e2fsck -fn` and `debugfs`. Resizing is not
 supported.
 
+M8d extends the existing hash-indexed directory writer (ADR 0240). An
+ordinary indexed directory may hold a root plus one index-node level;
+`large_dir` adds a second node level and three index levels total. The
+writer splits full leaves and index nodes and grows the root in the same
+transaction. It never sets `large_dir` on a volume: an existing bit is
+kept, and an ordinary volume that fills its depth limit returns `ENOSPC`.
+Directories stay below 2 GiB without `large_dir` and below 4 GiB with it.
+The supported hashes are legacy, half-MD4 and TEA, signed or unsigned as
+selected by the volume flags; SipHash remains unsupported. CRC16
+volumes have no directory-block checksums, so structurally valid but
+altered entries there cannot be detected by checksum.
+
 docs/development/ext4-feature-matrix.md lists every feature bit and what
 the reader does with it. Block-mapped ext3-style files and 1 or 2 KiB
 blocks mount read-only.
@@ -195,6 +207,19 @@ again on the mixed and shared partitions, checking `e2fsck -fn` and `debugfs`
 at every clean handoff. `tools/ext4fixture/check-xattr-fixture.sh` checks the
 committed fixtures independently. All five `test-ext4-xattr-*` targets are
 wired into `test-all` and `release-check`.
+
+`make test-ext4-large-dir-unit` runs the synthetic legal-depth, split,
+root-growth, hash/collision, rollback, crash-cut, corruption, lifecycle
+and host 10k/100k workload tests for M8d. `test-ext4-large-dir-fixtures`
+builds fresh explicit-feature `large_dir` and unsigned-hash images in the
+pinned e2fsprogs container and checks them with `e2fsck -fn`, `debugfs`
+and raw geometry. `test-ext4-large-dir-mutations` exports six clean
+depth-0/1/2 metadata_csum and CRC16/GDT_CSUM images plus deterministic commit/checkpoint cuts
+and checks them independently. `test-ext4-large-dir-vm` and
+`test-ext4-large-dir-roundtrip` exercise a depth-2 large_dir tree through
+QEMU, Linux 6.12 handoffs and clean remounts. The `large_dir` gates are
+wired into `test-all` and `release-check`; `make bench-ext4-large-dir`
+records host 10k/100k timings with `tools/ext4dirbench`.
 
 `make test-ext4-orphan-unit` runs the orphan-file format, mount, pin,
 truncate, exhaustion, corruption, crash-cut, replay and ext4vol host tests.

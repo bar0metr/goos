@@ -671,6 +671,11 @@ test-all:
 	$(MAKE) test-ext4-sparse-super2-vm
 	$(MAKE) test-ext4-sparse-super2-mutations
 	$(MAKE) test-ext4-sparse-super2-roundtrip
+	$(MAKE) test-ext4-large-dir-unit
+	$(MAKE) test-ext4-large-dir-fixtures
+	$(MAKE) test-ext4-large-dir-mutations
+	$(MAKE) test-ext4-large-dir-vm
+	$(MAKE) test-ext4-large-dir-roundtrip
 	$(MAKE) lint
 	$(MAKE) docs
 	$(MAKE) test-incremental
@@ -739,6 +744,11 @@ release-check:
 	$(MAKE) test-ext4-sparse-super2-vm
 	$(MAKE) test-ext4-sparse-super2-mutations
 	$(MAKE) test-ext4-sparse-super2-roundtrip
+	$(MAKE) test-ext4-large-dir-unit
+	$(MAKE) test-ext4-large-dir-fixtures
+	$(MAKE) test-ext4-large-dir-mutations
+	$(MAKE) test-ext4-large-dir-vm
+	$(MAKE) test-ext4-large-dir-roundtrip
 	$(MAKE) test-incremental
 	$(MAKE) test-crypto-frames
 	$(MAKE) test-storage-stress
@@ -1184,11 +1194,60 @@ test-ext4-sparse-super2-roundtrip:
 	@MEMORY=$(MEMORY) tests/boot/ext4-sparse-super2-roundtrip.sh $(ISO) $(OVMF_CODE) $(BUILD_DIR)/ext4-sparse-super2-roundtrip
 	@tools/ext4fixture/check-sparse-super2-handoff-transitions.sh $(BUILD_DIR)/ext4-sparse-super2-roundtrip
 
+.PHONY: test-ext4-large-dir-unit test-ext4-large-dir-fixtures test-ext4-large-dir-mutations test-ext4-large-dir-vm test-ext4-large-dir-roundtrip
+# M8d deeper HTree writer and large_dir (ADR 0240): synthetic depth-0/1/2
+# trees, split/cascade/root transitions, hash/collision continuation,
+# deep CRUD/prefetch/remount, ENOSPC/credit/read/write rollback, crash
+# cuts, malformed trees and 10k/100k host workloads.
+test-ext4-large-dir-unit:
+	$(BUILD_ENV) go test -count=1 -timeout 60m -run '^(TestQALargeDir.*|TestQAUninitNegotiationTable|TestQASparseSuper2NegotiationTable|TestFeatureMatrix(Document|Unique)|TestNegotiateOrder|TestHashVariants|TestIndexedDirectoryLookup|TestReadDirCursor|TestPrefetch.*|TestIndexedDirectory|TestLinearDirectoryBecomesIndexed|TestReadDirSurvivesEviction)$$' ./userspace/ext4 ./userspace/ext4vol ./userspace/cmd/ext4
+
+# Pinned signed hash/deep corpus plus fresh explicit-feature large_dir and
+# unsigned-hash fixtures checked with Alpine e2fsprogs 1.47.2
+# (mke2fs -O none,<features>, e2fsck -fyD/-fn, debugfs htree_dump).
+test-ext4-large-dir-fixtures:
+	tools/ext4fixture/check-large-dir-fixture.sh
+
+# Exported clean depth-0/1/2 and CRC16 images plus deterministic
+# commit/checkpoint crash cuts checked by pinned e2fsck/debugfs and the
+# independent raw Python validator, followed by negative controls.
+test-ext4-large-dir-mutations:
+	$(BUILD_ENV) tools/ext4fixture/check-large-dir-mutations.sh
+	$(BUILD_ENV) tools/ext4fixture/check-large-dir-mutations-negative.sh
+
+# GoOS QEMU functional gate on a host-generated depth-2 large_dir tree:
+# create/delete/rename in the deep directory, Linux abi-probe ext4-rw,
+# read-only remount, clean unmount, extracted partition checked by pinned
+# e2fsprogs/debugfs.
+test-ext4-large-dir-vm:
+	@$(MAKE) --no-print-directory iso system-tree VALIDATION=1
+	@mkdir -p $(BUILD_DIR)
+	@GOOS_EXT4_LARGE_DIR_VM_IMAGE=$(abspath $(BUILD_DIR)/ext4-large-dir-vm.img) $(BUILD_ENV) go test -count=1 -run '^TestQALargeDirVMImage$$' ./userspace/ext4
+	@MEMORY=$(MEMORY) tests/boot/ext4-large-dir.sh $(ISO) $(OVMF_CODE) $(BUILD_DIR)/ext4-large-dir $(abspath $(BUILD_DIR)/ext4-large-dir-vm.img)
+	@tools/ext4fixture/check-large-dir.sh $(BUILD_DIR)/ext4-large-dir
+
+# Linux 6.12 -> GoOS -> Linux 6.12 -> GoOS handoff on a depth-2 large_dir
+# tree, then a raw dirty GoOS cut preserved and recovered, with pinned
+# e2fsck -fn/debugfs at every clean boundary.
+test-ext4-large-dir-roundtrip:
+	@$(MAKE) --no-print-directory iso system-tree VALIDATION=1
+	@mkdir -p $(BUILD_DIR)
+	@GOOS_EXT4_LARGE_DIR_VM_IMAGE=$(abspath $(BUILD_DIR)/ext4-large-dir-roundtrip-base.img) $(BUILD_ENV) go test -count=1 -run '^TestQALargeDirVMImage$$' ./userspace/ext4
+	@MEMORY=$(MEMORY) tests/boot/ext4-large-dir-roundtrip.sh $(ISO) $(OVMF_CODE) $(BUILD_DIR)/ext4-large-dir-roundtrip $(abspath $(BUILD_DIR)/ext4-large-dir-roundtrip-base.img)
+
 test-ext4-read-restart:
 	@$(MAKE) --no-print-directory iso system-tree VALIDATION=1 EXT4_RESTART_GATE=1
 	@EXT4_ACTIVE_RESTART=1 MEMORY=$(MEMORY) SMP=4 tests/boot/ext4-rw.sh $(ISO) $(OVMF_CODE) $(BUILD_DIR)/ext4-read-restart
 	@$(BUILD_ENV) GOOS_EXT4_GUEST=$(abspath $(BUILD_DIR)/ext4-read-restart) go test -count=1 -run '^TestGuestImages$$' ./userspace/ext4vol
 	@tools/ext4fixture/check-guest-images.sh $(BUILD_DIR)/ext4-read-restart
+
+.PHONY: bench-ext4-large-dir
+# M8d host real-file-backed 10k/100k workload evidence: fresh explicit-
+# feature images (12000/110000 inodes), tools/ext4dirbench five rounds
+# each with 15-byte names, recording timing and resource/read counters.
+# Timing is host evidence (not KVM) and is not part of release-check.
+bench-ext4-large-dir:
+	$(BUILD_ENV) tools/ext4fixture/run-large-dir-bench.sh $(if $(BENCH_OUT),$(BENCH_OUT),)
 
 # The network gate (ADR 0190, 0191): DHCP and ping on QEMU user networking
 # with a driver replacement, two guests on a private stream backend, and a
@@ -1358,6 +1417,7 @@ docs:
 	@test -f docs/adr/0232-ext4-parallel-read-execution.md
 	@test -f docs/adr/0233-identity-account-core.md
 	@test -f docs/adr/0234-session-credentials-creation-metadata.md
+	@test -f docs/adr/0240-ext4-deep-htree-large-dir.md
 	@test -f docs/userspace/ext4.md
 	@test -f docs/development/ext4-feature-matrix.md
 	@test -f docs/development/ext4-reference-versions.md

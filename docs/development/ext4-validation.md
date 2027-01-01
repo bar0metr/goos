@@ -1536,3 +1536,689 @@ reserved GDT is verified by a pinned fixture with both sparse bits set,
 while GoOS does not resize; backups are intentionally not mirrored and are
 not an automatic recovery path; 1/2 KiB RW, large_dir/M8d, MMP/M8e,
 persistent-root changes and full release/M14 suites remain out of scope.
+
+## M8d deeper HTree and large_dir results
+
+M8d starts from verified `origin/main` `f0b4b978ea52dad8c14f31d462527cf79ddf1960`
+(PR #152, including M8c and the C04 protected-metadata free guard
+`rejectProtectedFree`) on branch `feat/ext4-large-dir`. The implementation
+follows ADR 0240 and the M8d card. The evidence below is from this branch;
+the final tested candidate and HEAD are recorded with the closure record.
+
+### New M8d gates
+
+| Gate | Result and scope | Evidence directory under `.dsh/runs/m8d/` |
+|---|---|---|
+| focused existing ext4 tests (old files, named list) | PASS, rc 0, 398 s; all pre-M8d ext4 tests on production code | `20261230-220759-existing-ext4-tests.m8d-ev.BtLAt4` |
+| full `TestQALargeDir*` host suite | PASS, rc 0, 20 s; split/cascade/root, hashes/collisions, features, lifecycle, ENOSPC/rollback, crash cuts, malformed trees, 10k/100k | `20261230-222311-qa-large-dir-full-2.m8d-ev.MOCzRR` |
+| `make test-ext4-large-dir-unit` | PASS, rc 0, 125 s; focused M8d plus selected existing unit/matrix/hash/prefetch tests | `20261230-222400-test-ext4-large-dir-unit.m8d-ev.qAYs8h` |
+| `make test-ext4-large-dir-fixtures` | PASS, rc 0, 120 s; pinned e2fsprogs 1.47.2 fresh explicit large_dir and unsigned-hash fixtures, e2fsck -fn/debugfs | `20261230-222621-test-ext4-large-dir-fixtures-2.m8d-ev.xcm7dZ` |
+| `make test-ext4-large-dir-mutations` | PASS, rc 0, 472 s; four clean images (clean-leaf-d0, clean-node-d1, clean-root-large-d2, clean-crc16-d1) and three deterministic cuts (old-precommit, new-committed, new-checkpoint), raw validator, pinned e2fsck/debugfs replay, raw inputs unchanged, five negative controls | `20261230-224603-test-ext4-large-dir-mutations-3.m8d-ev.eCAPXn` |
+| `make bench-ext4-large-dir` (candidate) | PASS, rc 0, 1012 s; fresh pinned images, host file-backed `tools/ext4dirbench`, five rounds each at 10k/100k with 15-byte names | `20261230-225401-bench-ext4-large-dir-candidate-2.m8d-ev.iYQbUB` |
+| `make test-ext4-large-dir-vm` | PASS, rc 0, 116 s under `taskpolicy -a`; incremental build + one QEMU TCG boot: depth-2 large_dir CRUD/rename, Linux abi-probe, read-only remount, clean unmount; pinned e2fsck/debugfs and 1273 qatree entries | `20261230-231059-test-ext4-large-dir-vm.m8d-ev.i19rDs` |
+| `make test-ext4-large-dir-roundtrip` | PASS, rc 0, 365 s under `taskpolicy -a`; Linux 6.12 -> GoOS -> Linux 6.12 -> GoOS, clean handoffs checked by pinned e2fsck/debugfs at depth 2, dirty GoOS cut raw preserved, GoOS recovery and clean checker; 6 QEMU launches | `20261230-231301-test-ext4-large-dir-roundtrip.m8d-ev.N1ggxa` |
+
+Mutation-gate attempts preserved: attempt 1 failed in the raw checker
+(`walk(0,0)` used physical block 0 instead of the inode's mapped root);
+attempt 2 was cancelled after the checker spent minutes hashing the 5 GiB
+sparse file that `debugfs rdump` expanded from the canonical base; the
+synthetic disposable builder now unlinks `/sparse` and the raw checker maps
+logical directory blocks. Both were fixture/checker faults, not product
+faults. No candidate-run budget was consumed for a QEMU gate here.
+
+### Host 10k/100k workload measurements (taskpolicy -a)
+
+`tools/ext4dirbench` ran five rounds on fresh copies of the pinned empty
+images produced by `make-large-dir-bench-volumes.sh` (`empty-10k.img`
+64 MiB/12,000 inodes; `empty-100k.img` 128 MiB/110,000 inodes), with names
+of length 15 and operations create, lookup, enumerate, rename, rename-cross
+and delete. These are host file-backed Go core measurements, not KVM/VFS
+measurements. Values are medians over five rounds; all individual rounds
+and raw JSON/TSV are under the evidence directories below. Both candidate
+and baseline runs used `/usr/sbin/taskpolicy -a`; the earlier candidate
+run without that policy is retained as raw evidence but is not used for
+comparison because host scheduling inflated every phase by roughly 3-6x.
+
+| Workload | create | lookup | readdir | prefetch | rename | rename-cross | delete |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 10k candidate | 0.2659 s | 46.94 ms | 0.494 ms | 6.079 ms | 416.6 ms | 772.0 ms | 218.1 ms |
+| 10k baseline f0b4 | 0.2619 s | 47.40 ms | 0.503 ms | 6.034 ms | 416.5 ms | 773.8 ms | 219.6 ms |
+| 100k candidate | 8.787 s | 0.868 s | 7.513 ms | 121.7 ms | 18.001 s | 19.129 s | 9.237 s |
+
+The 10k candidate and baseline medians agree within 2% in every phase;
+their device/cache counters match except for the added collision/hash
+work in this fixture. The 100k candidate reaches root depth 1 (root count 2, three index blocks;
+directory 3,678,208 bytes), so it exercises real root growth 0->1 and
+intermediate-node splits without a synthetic tree. Per-phase device
+read/write/flush counts, ext4 cache/prefetch counters, commits, Go heap
+and max RSS are in `bench-candidate-policy/10k/ext4dirbench.{json,tsv,txt}`,
+`bench-candidate-policy/100k/ext4dirbench.{json,tsv,txt}` and
+`bench-baseline/10k/ext4dirbench.{json,tsv,txt}`. The five-round candidate
+spread was 1.9-22.2% across phases, so these numbers are descriptive, not
+a wall-clock gate. The baseline f0b4 candidate-limit probe on the identical
+100k image (`-names 100000 -name-len 15 -ops create`) stops at index 58046
+with `directory index node full` (`bench-baseline/100k-create`, rc 1,
+expected diagnostic), so 100k mutation is not a comparable baseline cell.
+The separate QA in-memory workload test also passed both sizes; its
+`host-workload-metrics/large-dir-host-workloads.tsv` records different
+in-memory counters (10k: 81 blocks, 10k names in 0.164 s; 100k: 897 blocks,
+root_depth 1, readdir 9.92 ms, prefetch 59.7 ms, prefetch_device_reads 820)
+and includes shared test-process heap overhead.
+
+The initial M8d pass did not run PVE/KVM: the attempted check reported
+the lab unavailable, and that conclusion was wrong. The Proxmox follow-up
+below reran the check and completed the KVM ext4 gate. The deep
+large_dir/HTree guest evidence in the tables above was collected under
+TCG QEMU.
+
+### Final frozen candidate and closure record
+
+Final code/test candidate: `adae1995db5ff142a384a56815ddbf0bf27eb93b`
+("test: simplify crash cut export"), with production source identical to
+`2abda567489947ee8386377f3413407917e0a0a5`. The two corrective test
+commits are `24a33ff8c167e60f3e58403a71cd5cfccd1a2849` (CRC16 deep
+transitions and unsigned fixture provenance) and `adae1995`. The final
+documentation-only commit is recorded in the closure entry below. Base:
+`f0b4b978ea52dad8c14f31d462527cf79ddf1960`.
+
+| Gate / check | Frozen result | Evidence under `.dsh/runs/m8d/` |
+|---|---|---|
+| `make test-ext4-unit` | PASS on `adae1995`, rc 0, 560 s; ext4 510 s | `20270101-142640-suite-test-ext4-unit.m8d-ev.j2gsE3` |
+| `make test-ext4-large-dir-unit` | PASS on `adae1995`, rc 0, 133 s; includes 3 new CRC16 deep tests | `20270101-141859-suite-test-ext4-large-dir-unit.m8d-ev.Uq4lQc` |
+| `make test-ext4-large-dir-fixtures` | PASS on `adae1995`, rc 0, 56 s; fresh pinned `large_dir` and unsigned legacy/half_md4/tea fixtures with high-byte names | `20270101-142112-suite-test-ext4-large-dir-fixtures.m8d-ev.Q1SRrV` |
+| `make test-ext4-large-dir-mutations` | PASS on `adae1995`, rc 0; 6 clean images (incl. `clean-crc16-node-d1`, `clean-crc16-large-d2`) + 3 deterministic crash cuts, raw validator, pinned e2fsck/debugfs replay, raw inputs unchanged, 5 negative controls | `20270101-143601-suite-test-ext4-large-dir-mutations.m8d-ev.Z8cst1` |
+| `make test-ext4-large-dir-vm` | PASS on `adae1995`, rc 0, 74 s under `taskpolicy -a`; 1 QEMU TCG boot | `20270101-142209-suite-test-ext4-large-dir-vm.m8d-ev.HLdsyd` |
+| `make test-ext4-large-dir-roundtrip` | PASS on `adae1995`, rc 0, 197 s under `taskpolicy -a`; Linux 6.12 -> GoOS -> Linux -> GoOS depth-2 handoff, dirty cut preserved and recovered, 6 QEMU TCG launches | `20270101-142323-suite-test-ext4-large-dir-roundtrip.m8d-ev.Gxnhkj` |
+| `make test-ext4-mutations` | PASS on `391927d`, rc 0, 680 s; production source identical to `adae1995`, selected tests/fixtures unchanged | `20261230-233909-frozen-test-ext4-mutations.m8d-ev.fdVF7R` |
+| `make test-ext4-rw` | PASS on `391927d`, rc 0, 352 s under `taskpolicy -a`; production source identical to `adae1995` | `20261230-235037-frozen-test-ext4-rw.m8d-ev.0P5cHp` |
+| `make test-ext4-stress` | PASS on `391927d`, rc 0, 329 s under `taskpolicy -a`; production source identical to `adae1995` | `20261230-235646-frozen-test-ext4-stress.m8d-ev.nljUZx` |
+| `make test-ext4-concurrency` | PASS on `24a33ff` (test-only delta from `adae1995`), rc 0, 1248 s under `taskpolicy -a`; equivalence plus race ext4 1227 s, cmd/ext4 1.3 s | `20270101-135538-suite-test-ext4-concurrency.m8d-ev.9osclV` |
+| `lint`, `docs`, `test-resource-policy`, `test-concurrency-audit` | PASS on `24a33ff`, rc 0; test-only delta to `adae1995` | `.dsh/runs/m8d/suite-20270101-125321.log` and matching `suite-*` directories |
+| PVS-Studio isolated | 1241 paths, 24 records, 0 technical, 0 package/SSA/read failures; same 24-record set as the prior M8c report, no report from new files | `20270101-144402-pvs-isolated-final.m8d-ev.gz1jBM`; report `build/pvs/20270101T114403Z-isolated-gbidsaw5` |
+
+The `24a33ff` suite also passed every affected modern-feature regression
+on the same package state: `test-ext4-{xattr,orphan,uninit,sparse-super2}`
+unit, fixtures, mutations, VM and roundtrip gates, each with rc 0 and its
+own `20270101-*` evidence directory. The full 26-line suite record is
+`.dsh/runs/m8d/suite-20270101-125321.log`; the final test-commit suite
+record is `.dsh/runs/m8d/suite-20270101-141859.log`. Production files in
+`24a33ff` and `adae1995` are identical to `391927d`'s production files.
+
+Corrective audit findings. F-01 (Medium) is closed by
+`qa_large_dir_crc16_test.go`: CRC16 depth-1 node split with root room,
+CRC16 ordinary depth-1 max-depth ENOSPC with byte-identical untouched
+image, and CRC16+large_dir root growth 1->2 plus node/leaf split and a
+clean writable remount, all through production `Create`/link paths. The
+independent mutations inventory now also checks two CRC16 clean deep
+images through the raw validator and pinned e2fsck/debugfs. F-02 (Low) is
+closed by fresh pinned unsigned legacy, half_md4 and tea fixtures with
+high-byte names, `e2fsck -fyD/-fn` and `debugfs htree_dump` validation,
+with SHA-256 values logged by the fixture gate. F-03 (frozen evidence
+binding) is closed by rerunning all five new M8d gates and the full
+`test-ext4-unit` on `adae1995`; the affected-family suite ran on
+`24a33ff`, whose only later delta is one dead branch removed in the
+skipped export test. F-04 is this closure record and the independent
+verdicts below.
+
+Benchmark conclusions: on the same pinned 10k image with `taskpolicy -a`,
+candidate and baseline medians agree within 2% in every phase; 100k
+candidate completes five rounds at depth 1 and is candidate-only because
+the baseline writer stops at 507 leaf entries (index 58046). All timing
+is host file-backed core evidence, not KVM/VFS. `tools/pve-ext4` and
+`make pve-doctor` were not run in the original M8d pass; both were
+verified in the Proxmox follow-up below.
+
+Total QEMU TCG launches in this task's gate runs: 46 (21 for the five
+new M8d VM/roundtrip gates across three candidate freezes, 24 affected
+xattr/orphan/uninit/sparse VM and roundtrip boots, 1 RW boot); 0 QEMU
+attempts were invalid. One `test-ext4-concurrency` attempt was invalid
+because the host shut down (signal 15, no exit-code artifact); attempt 2
+passed. One fixture gate invocation failed before Docker started
+(Colima was stopped); after preflight restart it passed.
+
+Remaining limits: `maxDirBlocks` caps are verified by arithmetic tests,
+not an end-to-end 2 GiB/4 GiB directory; CRC16/GDT_CSUM has no
+directory-block checksums and cannot detect every logically altered but
+structurally valid directory; unsigned fixtures are generated fresh in
+the pinned container rather than committed bytes; crash cuts model the
+JBD2/sector/flush boundaries, not arbitrary storage-controller reorder;
+SipHash, 1/2 KiB RW, `meta_bg`, resize, MMP/M8e and persistent-root work
+remain out of scope. One narrow reader-validation limit remains in the
+original record: the new collision/ancestor/out-of-range checks are
+exercised alongside existing node self-cycle, bad-pointer, ordering,
+checksum and non-index-intermediate negatives rather than one dedicated
+test per branch. The previous no-checksum all-unused leaf limitation was
+reproduced on pinned Linux and corrected in the D06 corrective iteration
+below; it is no longer a limit. Baseline run-wrapper `head` files record
+the invoking candidate checkout, not the detached baseline worktree. The
+baseline commands ran in `/Volumes/Data/git/goos-m8d-baseline` at
+`f0b4b978` with a copied harness, and the baseline-only 100k failure at
+index 58046 confirms which writer ran; future benchmark wrappers should
+record the baseline worktree SHA and harness hash explicitly.
+
+Independent acceptance (2027-01-01). QA task-9 reviewed final docs HEAD
+`a23cee9` and tested code/test `adae1995` against the original D01–D10
+requirements and returned **DONE / ACCEPT**: D01–D10 PASS, no blocking
+findings, with N-01 requiring these verdicts to be recorded in the final
+docs-only closure commit. Fresh `dept-review` task-10 returned
+**ACCEPT for DONE/push**, no blocking findings; its advisory to correct
+the "four clean" user-doc wording is fixed in this commit, and its other
+advisories are recorded in the limits above. Final HEAD after this
+docs-only verdict commit is the tested `adae1995` tree plus documentation
+changes only.
+
+### Corrective verification: interrupted replay, crash phases and empty CRC16 leaves
+
+A focused post-acceptance iteration started from `b5be71be8d0d92a8bfcc273fe08575dc62cea112`.
+It preserved every earlier evidence directory and attempt record. The
+original D06 requirement stayed in force: the earlier crash exports used
+a GoOS recovery of the tested image to produce the expected manifest,
+the raw checker trusted sidecar phase fields, and no interrupted replay
+test exercised the large_dir root-growth 1->2 cascade.
+
+The corrective code/test candidate is
+`584de1dc840387e010511f1bac1474a613292c45` (tree
+`f5397b425061f3039968207605cd4f395e3c1cbc`), preceded by
+`17ef6fcd2c26833e5511faae3687920b4efa3b16`; base is starting HEAD
+`b5be71b`. Both corrective commits carry author and committer
+`Dmitry Shabalin <d_shabalin@g-togl.site>` (identity from
+`CONTRIBUTORS.md` and prior Git history). Each rewritten commit preserves
+the tree of its predecessor: `17ef6fcd` replaces `9b509552`, and
+`584de1dc` replaces `a91a1c46`. The local Git identity was changed to
+Dmitry Shabalin, and the author metadata rewrite preserved every tree.
+
+#### F-01: interrupted replay of the real 1->2 cascade
+
+`TestQALargeDirInterruptedReplayRootGrowth12Cascade` runs on the
+metadata_csum, large_dir synthetic depth-1 root-full tree whose Create
+grows the root to depth 2. The recording pass starts after a committed
+database Sync and fixes the target sequence, descriptor, twelve metadata
+copies, F1, commit block and F2 from actual device events.
+`qa_large_dir_export_test.go` exports the writer-side manifests before
+the operation and after its successful Sync; no expected manifest comes
+from mounting a crash image.
+
+The test starts recovery from `landed(F2+1)`, before any home write:
+the journal superblock still has nonzero `s_start`, and the target
+commit block is present. The actual GoOS replay writes target home blocks
+in descriptor order; block 0 is first at replay event 2. Recovery cuts
+at event 3, after one of twelve target home blocks is new and before
+journal retirement at event 15. At that cut the journal remains active
+with the original `s_start`, the target commit is still present, and
+eleven target blocks remain old. A second GoOS recovery plus a separate
+clean read-only remount yield the writer-declared manifest, every
+name-to-inode identity, root version/depth/count/limit, full HTree node
+and block map, all lookups, checksums and `verifyVolume` accounting.
+Repeated recovery reproduces the same result. The raw committed cut,
+interrupted image, replay metadata and actual event trace
+(`replay-committed-cut.img`, `replay-interrupted.img`,
+`replay-interrupted.meta`, `replay-events.tsv`) are written under
+`out/replay/` when the export is requested; the mutations gate requires
+all four before running the checkers. The gate's temporary export tree is
+removed on exit, so the acceptance run reran the focused test with
+`GOOS_EXT4_LARGE_DIR_EXPORT` set to a persistent directory. The retained
+copy is `.dsh/runs/m8d/corrective/replay-evidence/replay/`, with
+`SHA256SUMS`; the interrupted image hash is
+`d8be625d98cccef439bd1f3142b5d068d59e5baae50bfedd8e8e61deb632620f`,
+the committed cut hash is
+`71bee7c88256d6a6c1dd58eb0bc65d4d4bdde534812cd62c6968a8bbe60ef4fe`,
+and the event trace hash is
+`2b86e5d79fb32b624a82a640f264a91fd1ef04af5c715be789185e3ad72c08b6`.
+
+#### F-02 and F-03: independent raw phases and durability fences
+
+`check-large-dir-mutations-raw.py` now validates image geometry and
+journal mapping from raw bytes. It parses the ext4 journal inode and
+JBD2 superblock, including 64-bit tags and checksum v2/v3 CRC32C over
+descriptors, revoke tails, commit blocks, metadata copies and the log
+superblock. It walks the target descriptor and metadata copies, derives
+the target sequence and commit block from the journal, compares the home
+blocks with the committed copies and validates the old or committed-view
+HTree structure and checksums without trusting sidecar state. Observed
+phases on the final gate:
+
+| Crash export | Raw phase | Raw state | Target seq | Descriptors | Metadata | Home landed |
+|---|---|---|---|---|---|---|
+| `crash-old-precommit` | precommit | old | 17 | 1 | 12 | 0/12 |
+| `crash-new-committed` | durable-committed | new | 17 | 1 | 12 | 0/12 |
+| `crash-new-checkpoint` | partial-checkpoint | new | 17 | 1 | 12 | 6/12 |
+
+`crash-new-committed` is now the post-second-fence cut at F2+1, not the
+earlier commit-event+1 snapshots. The event analysis identifies F1,
+the target descriptor/copies, the commit write at C, F2 and the
+checkpoint home writes. A commit block that has landed before F2 is
+therefore distinct from a transaction durable after F2. The crash
+metadata records those events, but the checker derives phase and state
+from the image and uses metadata only as a cross-check. The old cut is
+the commit event with no commit block; the checkpoint cut is the midpoint
+after six home writes. Pinned e2fsck and debugfs replay all three images
+and compare their trees with the predeclared manifests.
+
+The negative-control script now rejects eleven cases with specific
+diagnostics: missing inventory, wrong depth, old manifest for a committed
+cut, feature mismatch, extra image, truncated geometry, a substituted
+old image for the durable phase (`raw phase precommit`), wrong target
+sequence, missing `second_flush_event` (`missing durability evidence`),
+a pre-fence cut relabelled durable (`pre-fence`), and a zeroed target
+commit header (raw phase precommit rather than durable). The first
+corrective mutations attempt failed only because the new raw checker
+did not yet parse the checksummed JBD2 journal (`incompat 0x13`); it was
+extended and the reruns passed. No product assertion was changed.
+
+#### Empty CRC16 leaf: Linux reproduction and bounded compatibility fix
+
+The ADR 0240 ambiguity was reproducible with ordinary lifecycle
+operations. On the committed CRC16/GDT_CSUM fixture, pinned Linux
+`6.12.115-0-virt` deleted the 181 names of one `/big` leaf in reverse
+order, synced and unmounted. Physical block 722 became exactly inode 0,
+`rec_len` 4096, `name_len` 0, `file_type` 0, with every byte after the
+header zero. Pinned `e2fsck 1.47.2 -fn` accepted the image clean
+(`fsck_rc=0`, 1844 inodes, 3657/16384 blocks). Before the fix GoOS lookup
+failed with `hash tree leaf is an index block` and ReadDir with
+`hash tree node count or limit invalid`.
+
+Evidence under `.dsh/runs/m8d/corrective/` preserves the before and after
+raw images, hashes, Linux log and e2fsck log:
+`legacy-before-linux-delete.img`,
+`legacy-after-linux-delete.img`,
+`linux-empty-leaf-repro.log`,
+`e2fsck-empty-leaf.log`,
+`empty-leaf-sha256.txt`,
+`empty-leaf-raw.txt`, and `repro-empty-leaf.sh`. GoOS then reinserted
+`file-845` into that Linux leaf, cleanly remounted it, listed 1820 names
+and passed pinned `e2fsck -fn` (`legacy-after-goos-reinsert.img`,
+`goos-write-empty-leaf-probe.log`).
+
+The fix adds `(*FS).isCanonicalEmptyLeaf`: only a no-metadata_csum block
+with that exact canonical shape is accepted at leaf positions in
+`lookupIndexed`, `dxDescend` and `findIndexed`. Metadata_csum leaves,
+noncanonical partial shapes and actual index blocks stay corrupt. For
+ReadDir the shape is ambiguous with a zeroed index node, so indexed
+CRC16 walks originally used a role bitmap. That bitmap allocated
+`(blocks+7)/8` bytes, so the final §17.2 iteration below replaced it
+with call-local reusable buffers and bounded index checks: no temporary
+allocation depends on directory block count. A zeroed intermediate node
+still returns corrupt, metadata_csum and linear paths are unchanged,
+and the guard for directories beyond `maxDirBlocks()+1` remains.
+`qa_large_dir_empty_leaf_test.go` covers the Linux shape, metadata_csum
+rejection, three noncanonical shapes and zeroed intermediate index nodes
+at depths 1 and 2; the final iteration adds positive depth 1 and 2
+fixtures, the threshold full-validation branch, allocation measurements
+and the size-boundary behavior test.
+
+#### Frozen corrective gates and preserved earlier evidence
+
+All rows below exited 0 with full logs in the named directory under
+`.dsh/runs/m8d/`. Unless noted, they ran on tree `f5397b42` at candidate
+`584de1dc` (the tree-identical pre-rewrite `a91a1c46` during the first
+group). The runner `head` files for lint through concurrency name
+`a91a1c46`; the later RW, stress and general mutations runs record
+`584de1dc`. The trees and file content hashes match.
+
+| Gate / check | Result and scope | Evidence directory |
+|---|---|---|
+| full `TestQALargeDir*` (pre-freeze dirty tree, same test bytes) | PASS, 106 s; all M8d host tests including new replay and empty-leaf cases | `20270101-155619-corr-qald-full.m8d-ev.JTP8FU` |
+| focused empty-leaf regression | PASS, 14 s; four tests/subtests, including zero index node Lookup and ReadDir | `20270101-154602-corr-empty-leaf-tests-6.m8d-ev.SxsWkt` |
+| focused interrupted replay with persistent export | PASS, 12 s under `taskpolicy -a`; archived four replay artifacts and SHA256SUMS at `.dsh/runs/m8d/corrective/replay-evidence/replay/` | `20270101-170354-corr-replay-evidence.m8d-ev.tCsNnO` |
+| frozen `make lint` | PASS, 58 s | `20270101-160020-corr-frozen-lint-2.m8d-ev.FhPkg6` |
+| frozen `make docs` | PASS, 53 s | `20270101-160124-corr-frozen-docs.m8d-ev.HUmpy7` |
+| frozen `make test-resource-policy` | PASS, 43 s | `20270101-160218-corr-frozen-test-resource-policy.m8d-ev.fHA5QQ` |
+| frozen `make test-concurrency-audit` | PASS, 39 s | `20270101-160301-corr-frozen-test-concurrency-audit.m8d-ev.FJjyx2` |
+| frozen `make test-ext4-large-dir-unit` | PASS, 30 s; all `TestQALargeDir*` plus selected unit/matrix/hash/prefetch tests | `20270101-160345-corr-frozen-test-ext4-large-dir-unit.m8d-ev.5CqxpT` |
+| frozen `make test-ext4-large-dir-mutations` | PASS, 431 s; 6 clean + 3 crash raw checks, JBD2 csum v3 parsing, pinned e2fsck/debugfs replay, 11 negative controls, raw inputs unchanged | `20270101-160420-corr-frozen-test-ext4-large-dir-mutations.m8d-ev.NlUEc2` |
+| frozen `make test-ext4-unit` | PASS, 89 s; ext4 79.9 s plus ext4vol, fsdetect, volume, diskcompose | `20270101-161134-corr-frozen-test-ext4-unit.m8d-ev.mQXvdF` |
+| frozen `make test-ext4-large-dir-vm` | PASS, 86 s under `taskpolicy -a`; 1 QEMU TCG boot, deep CRUD/ABI probe/RO remount, pinned e2fsck 1273 entries | `20270101-161307-corr-frozen-test-ext4-large-dir-vm.m8d-ev.LAnILp` |
+| frozen `make test-ext4-large-dir-roundtrip` | PASS, 210 s under `taskpolicy -a`; four Linux/GoOS handoffs, dirty cut/recovery, 6 QEMU TCG boots, pinned e2fsck/debugfs | `20270101-161437-corr-frozen-test-ext4-large-dir-roundtrip.m8d-ev.BWBKmU` |
+| frozen `make test-ext4-concurrency` | PASS, 1304 s under `taskpolicy -a`; equivalence 6.95 s + host 0.45 s, race ext4 1284.6 s and cmd/ext4 1.28 s | `20270101-161810-corr-frozen-test-ext4-concurrency.m8d-ev.P8f6ke` |
+| frozen `make test-ext4-rw` | PASS, 178 s under `taskpolicy -a`; guest RW, clean/dirty image e2fsck | `20270101-164013-corr-frozen-test-ext4-rw.m8d-ev.cf03SV` |
+| frozen `make test-ext4-stress` | PASS, 322 s under `taskpolicy -a`; random metadata damage, power cuts, xattr crash cuts | `20270101-164314-corr-frozen-test-ext4-stress.m8d-ev.TdERz2` |
+| frozen `make test-ext4-mutations` | PASS, 578 s under `taskpolicy -a`; 5 clean trees and 6 crash cuts, pinned e2fsck/debugfs, 2030/2626/2145/12177/1505 entries | `20270101-164855-corr-frozen-test-ext4-mutations.m8d-ev.fGHfNW` |
+
+The first frozen lint invocation (`20270101-155856-corr-frozen-lint.m8d-ev.AdvTzR`)
+passed `go vet` but failed in the following gofmt check because two
+private investigation programs under `.dsh/runs/m8d/corrective/` had a
+`.go` suffix and were picked up by the repository's
+`find ... -name '*.go'` gofmt check. Renaming those private probe sources
+to `.go.txt` restored lint; no tracked source changed.
+Pre-freeze focused passes for the new suite were replay
+`20270101-153301-corr-replay-focused.m8d-ev.Z8sKPt` (8 s), existing crash
+cuts `20270101-153315-corr-crash-cuts.m8d-ev.QO6Q7d` (36 s), and a
+dirty mutations run `20270101-154619-corr-test-ext4-large-dir-mutations-2.m8d-ev.jUBQgg`
+(543 s).
+
+Preserved prior evidence and equivalence. The five new M8d gates were
+rerun on the frozen candidate except `test-ext4-large-dir-fixtures`: its
+pinned e2fsprogs container scripts and fixture-generation inputs did not
+change, and its prior PASS on `adae1995` remains attributable
+(`20270101-142112-suite-test-ext4-large-dir-fixtures.m8d-ev.Q1SRrV`).
+The affected-family xattr/orphan/uninit/sparse gates, read-restart and
+the 10k/100k benchmarks retain their prior `20270101-*` / `20261230-*`
+evidence. The production delta adds a canonical-empty-leaf check that
+short-circuits to false for metadata_csum volumes, leaves linear and
+normal CRC16 indexed directories in the existing walk, and is exercised
+by `test-ext4-unit`, the frozen VM/roundtrip/RW/stress/mutations gates,
+the race detector and the four dedicated compatibility tests. The
+corrective iteration therefore reused those unaffected-family and
+benchmark results rather than repeating them. PVS-Studio was not rerun in
+this focused corrective iteration; the prior M8d report remains
+attributable to the pre-corrective production files, not to `584de1dc`.
+
+Corrective QEMU gate launches total 8 (1 VM, 6 roundtrip, 1 RW), all
+successful; there were no invalid gate boots. The Linux empty-leaf
+reproduction used one successful pinned guest boot; two earlier probe
+invocations failed on the private harness command before exercising a
+leaf and were not product evidence. Remaining limits: the Linux
+reproduction proves the ordinary reverse-order unlink lifecycle on one
+pinned kernel and fixture; other noncanonical empty shapes, metadata_csum
+zero blocks and zeroed intermediate nodes stay rejected. The earlier
+role-bitmap allocation was removed by the final §17.2 iteration below:
+its oversized-directory bound remains on the canonical branch, and the
+replacement uses only fixed call-local buffers. Crash cuts still model
+JBD2/flush/sector boundaries rather than arbitrary controller reorder.
+PVE/KVM remains covered by the follow-up below.
+
+Independent corrective acceptance. QA task-15 verified F-01/F-02/F-03,
+compatibility and the frozen gates, then returned INCOMPLETE only for
+B-01: the replay images and trace existed in the mutations gate's
+transient work directory and were removed with it. After the focused
+persistent export and validation record update above, QA task-17 closed
+B-01 and returned **DONE / ACCEPT** on current HEAD `f1eee1b2` (task-17
+rechecked the four artifacts, SHA256SUMS, raw block difference, meta,
+event trace and docs). Fresh `dept-review` task-16 returned **ACCEPT for
+DONE/push** with no blocking findings on the same HEAD. Its nonblocking
+advisories were recorded rather than waived. The final §17.2 iteration
+below corrects the replay trace's journal-superblock classification,
+adds positive canonical-leaf fixtures at depths 1 and 2, replaces the
+role bitmap, adds a behavioral size-limit boundary test, and runs
+isolated PVS on the new tracked candidate. A crash image alone cannot
+tell a fully landed commit write before F2 from the post-F2 snapshot:
+their bytes are identical. Durability comes from the writer-side event
+analysis and the retained trace; the raw checker derives journal/home
+state from the image and checks recorded event/cut consistency. Benchmark
+figures remain pre-corrective descriptive host evidence.
+
+### Proxmox KVM follow-up
+
+The earlier PVE/KVM NOT RUN statement was an error. `make pve-doctor`
+passes on `suptests` with PVE 7.4-16, TLS and token privileges verified,
+SSH and passwordless sudo working, tools present, `arch x86_64`, KVM
+`/dev/kvm` available and `cpu host`; evidence is
+`20270101-171413-pve-doctor-check.m8d-ev.wHzQri` (rc 0, 55 s).
+
+Attempt history. `make -j4 test-pve-ext4` was started on final HEAD
+`9f8ba3e4` and stopped after about 52 minutes because its default
+non-validation dependencies rebuilt the full distribution userland from
+scratch. It never reached PVE input creation or VM creation; no remote VM
+was made. Evidence directory
+`20270101-171530-pve-test-ext4-final.m8d-ev.AyCns4` has the terminated
+build log and no exit-code artifact; it is STOPPED/INVALID, not a gate
+result. A first lean invocation (`20270101-180803-pve-test-ext4-lean-final.m8d-ev.WFiIWH`,
+rc 1, 1 s) failed on a private preflight path typo (`system/bin` lives one
+level below the tree root); the corrected invocation passed.
+
+The successful lean run reused the already-built validation artifacts
+from the tested candidate tree `f5397b42`: ISO
+`819b40c88ea05a0d523e4181aa06f96799324454b79a4aa5efd4b3220d85cfbf`
+and `build/variants/hz250-validation-opt2/system`, both created at
+16:13/16:40 on 2027-01-01. No distribution rebuild occurred. The script
+made a fresh FAT32 system disk and a fresh pinned 1 GiB ext4 benchmark
+volume, then ran the production `tools/pvelab` `ext4-bench` scenario
+with `--cpu host --sockets 1 --cores 4`. Evidence:
+`20270101-180811-pve-test-ext4-lean-final-2.m8d-ev.byw80P` (rc 0,
+runner 1195 s). The complete pvelab run is archived at
+`.dsh/runs/m8d/20270101-180811-pve-test-ext4-lean-final-2.m8d-ev.byw80P/pve-run-20270101T150910Z-7eb14668/`.
+
+PVE report `20270101T150910Z-7eb14668` records HEAD `9f8ba3e4`, clean
+worktree, node `suptests`, VMID 100, q35/OVMF, one socket, four host
+cores, 1024 MiB, `result: pass`, duration 1,135,599 ms, 15 passing checks
+and `cleanup: ok`, `kept: false`. Checks cover normal boot, shell, ext4
+mount, fsbench rounds 1 through 5, memory plateau, read-only lookup/stat/read,
+10000 names and 8 MiB in one directory, filling and refilling the volume,
+RAMFS and FAT32 comparisons, and unmount. The report's ISO SHA-256
+matches the validation ISO above; ext4-bench transcripts and serial log
+are in the archived directory.
+
+Scope. This executes the repository's generic `test-pve-ext4` fsbench
+scenario under real KVM, replacing the false unavailability claim. It
+does not run the M8d deep large_dir cascade on PVE; the deep-tree guest
+evidence remains the pinned TCG QEMU VM, roundtrip and RW tests above.
+The M8d 10k/100k GoOS core benchmark numbers remain host file-backed
+measurements, not KVM/VFS measurements.
+
+### Final §17.2 memory correction (post-5adcf5ee)
+
+The final narrowly scoped iteration started at
+`5adcf5ee8074ba62554c1bb8db17ded9659439b4`. Earlier D06 findings F-01,
+F-02 and F-03 were accepted and closed and their replay assertions were
+not reopened. This iteration restores the M2 rule in Master
+Specification §17.2, "No allocation proportional to directory size."
+The prior `readDirIndexBitmap` allocated `make([]byte,(blocks+7)/8)` on
+the first canonical empty CRC16 leaf, retained that allocation for the
+ReadDir call and repeated it across paged ReadDir and PrefetchDir calls.
+
+Tested code/test candidate is
+`39af51d5b1a02e6650ea9d6f14f4cbdd29d34847` (tree
+`5a218d1daede3f19cdde0173c4203547e0872944`), committed with the
+Dmitry Shabalin identity. Production changes are limited to
+`userspace/ext4/dir.go`; tests changed in
+`qa_large_dir_empty_leaf_test.go`, `qa_large_dir_features_test.go` and
+`qa_large_dir_replay_test.go`. Lookup, descent, writer and
+metadata_csum behavior are unchanged.
+
+#### Bounded design and cost
+
+`readDirIndexBitmap`, `markReadDirIndexBlock` and the directory-sized
+slice are removed. `ReadDir` keeps only call-local state: up to three
+lazily allocated reusable block buffers (root, depth 1, depth 2; at most
+3*4096 = 12 KiB at 4 KiB blocks), a fixed `[3]uint64` ancestor path and
+two counters. `dirBlockInto` copies through the existing bounded block
+cache into a caller buffer; no FS field, shared scratch buffer, closure,
+recursive goroutine or cross-call cache is introduced. Index buffers die
+with the ReadDir call. Existing per-block copies made by the ordinary
+ReadDir leaf scan are unchanged.
+
+`readDirIndexRoot` validates block 0 with `dxRoot` and
+`parseDxEntries` once per call. For the first T canonical blocks,
+`readDirIndexNode` classifies a candidate on demand: a depth-0 tree has
+no non-root index node; depth 1 scans root children; depth 2 scans root
+children and parses every depth-1 node into the reused buffer, checking
+child bounds, self references and parsing limits/order. A candidate
+that is a reachable index position falls through to the existing
+indexed path, so a zeroed intermediate node returns KindCorrupt. A
+candidate outside index positions is skipped as an empty leaf. T is the
+no-checksum dx node entry limit, `(blockSize - dxNodeEntries)/8`: 511
+at 4096-byte blocks.
+
+After T canonical blocks in one ReadDir call,
+`validateReadDirIndexTree` and `validateReadDirIndexDepth` perform one
+bounded DFS over every reachable index position at depths 1..levels.
+Each node must be a noncanonical index block satisfying
+`parseDxEntries`; every child must be in `1..blocks-1` and must not
+equal any ancestor in the fixed path. At the deepest index level leaf
+pointers receive the same bounds and ancestor checks without reading
+leaves. Success sets `indexValidated`, and all remaining canonical
+blocks in that call are skipped without another walk.
+
+Let R be root entries and N the node entry limit. An on-demand depth-2
+check reads at most R parent blocks and performs at most R*N entry
+checks; depth 0/1 checks are bounded by R. At most T on-demand checks
+precede one full validation; the full depth-2 pass is bounded by
+O(R*N*N) leaf-pointer checks and O(R*N) node reads (at 4 KiB CRC16,
+R is at most 508 and N is 511). For E canonical blocks encountered,
+Q one on-demand check and V one full pass, the index-check work is
+`E*Q` when E<=T and `T*Q + V` when E>T. Since `T*Q` is about V at the
+format limit, the worst case is about twice one full index walk; a
+single emptied leaf pays only one parent scan, and repeated PrefetchDir
+batches recompute locally without shared state. The canonical branch
+retains the `blocks > maxDirBlocks()+1` corrupt guard before allocating
+root scratch.
+
+Accepted tradeoff: the old bitmap also rejected duplicate index
+references across siblings/cousins. Global duplicate detection needs
+memory proportional to the number of index blocks or quadratic
+cross-parent scanning. The bounded replacement drops that ReadDir
+duplicate check; ancestor/self cycles are rejected, Lookup/descent keep
+their existing cycle checks, and a duplicate zeroed node is invalid at
+every reachable index position. This is recorded as a limit, not
+hidden.
+
+#### Empty-leaf, threshold, boundary and cost coverage
+
+Positive fixtures at `indirect_levels` 1 and 2 (the latter with
+large_dir) start from real one-entry leaves, remove their names through
+production `Unlink` on fresh inode handles, `Sync`, clean `Unmount`,
+replace the target leaf with the exact canonical Linux empty shape,
+mount fresh and exercise the full lifecycle. Tests cover missing and
+remaining Lookup, file types and inode numbers, ReadDir, PrefetchDir,
+paged limits 1/7/64/256, cursors at, before and across the empty leaf,
+Create reinsertion into that leaf without growth or root changes,
+directory inode identity, root/node/key structure, Sync, `checkVolume`
+and a zero-write clean read-only remount with exact lists. Depth 1 uses
+two index nodes and seven one-entry leaves in 10 blocks; depth 2 uses
+large_dir, two depth-1 nodes, three depth-2 nodes and four one-entry
+leaves in 10 blocks. The wider depth-2 allocation fixture adds three
+one-entry leaves under the same index fanout, for seven leaves in 13
+blocks.
+
+Zeroed intermediate nodes are rejected by Lookup and ReadDir at depths
+1 and 2. Two threshold fixtures use 515 one-entry leaves (518 blocks at
+depth 1, 519 blocks at depth 2), with 512 target leaves emptied and
+three live entries interleaved at leaf indices 0, 255 and 511. The 512th
+canonical block crosses T and runs the full-validation branch. Both
+fixtures verify exact live lists and cursors across ReadDir/PrefetchDir
+and paged limits. Afterward, replacing an index-node ancestor of live
+leaf 512 with canonical zero bytes makes Lookup and ReadDir return
+KindCorrupt even though hundreds of valid canonical leaves precede it.
+
+Allocation and traversal measurements below use a warm block cache,
+same-shaped canonical and noncanonical controls, `testing.AllocsPerRun`
+and `runtime.MemStats.TotalAlloc` over 32 reads; the fixture log also
+checks repeated PrefetchDir passes. The noncanonical control changes
+only the target leaf's `name_len` from 0 to 1, so baseline per-block
+`dirBlock` copies cancel. Values are deterministic on this host:
+
+| Fixture | Blocks | Entries | ReadDir allocs canonical / control / delta | Bytes canonical / control / delta |
+|---|---:|---:|---|---|
+| depth 1 canonical | 10 | 6 | 24 / 22 / 2 | 49,616 / 45,504 / 4,112 |
+| depth 2 large_dir canonical | 10 | 3 | 27 / 22 / 5 | 53,744 / 45,504 / 8,240 |
+| depth 2 large_dir canonical, wider | 13 | 6 | 33 / 28 / 5 | 66,080 / 57,840 / 8,240 |
+| wide shallow control | 10 | 9 | 22 / not applicable / 0 | 45,504 / not applicable / 0 |
+
+The depth-2 10-block and 13-block fixtures have the same index fanout
+and add three directory blocks; both allocation deltas remain 5 and
+both byte deltas remain 8,240 (about two fixed 4 KiB index buffers plus
+small accounting), while total ReadDir bytes rise with the ordinary
+per-block copies. At these small sizes `(blocks+7)/8` itself is two
+bytes for both 10 and 13 blocks, so that equality alone does not detect
+a reintroduced bitmap; the absolute canonical-check byte bound and
+count bound below do. Measured canonical-check byte deltas are bounded
+by 13,312 bytes and count deltas by 6. Threshold fixtures (518/519
+blocks, full validation triggered) show allocation deltas of 3 and 4,
+also within 6. After warm-up all fixtures show zero device cache reads
+and zero prefetch device reads; prefetch still performs 10 fetches for
+10 passes. The 50-read elapsed logs in the final frozen run were
+0.176-0.257 ms across fixtures and are descriptive only, not a timing
+gate. Heap-live snapshots were negative because of GC and are logged
+without assertion; the static bound is the call-local 12 KiB of index
+buffers, discarded at return. There is no persistent or shared
+retention.
+
+`TestQALargeDirGrowDirMaxBlocksBoundary` adds behavioral coverage of
+the supported size limit without a huge image: for ordinary and
+large_dir volumes, both metadata_csum and CRC16, it copies the root
+inode with `Size = maxDirBlocks*blockSize`, calls production `growDir`,
+and requires KindNoSpace, zero/nil result, unchanged size and Blocks512,
+zero device writes, unchanged free-block/free-inode counts and ReadyRW
+state. The prior arithmetic `TestQALargeDirMaxDirBlocksCap` remains.
+
+Replay trace correction: `qaLdWriteReplayEvidence` now tests the
+journal-superblock offset before `log.inLog`, so events 15 and 17 are
+`journal superblock` instead of `log copy`; a self-check refuses to
+write the trace if any journal-superblock-offset event or the retirement
+event lacks that class. The persistent evidence was regenerated at
+`.dsh/runs/m8d/20270101-185242-final-replay-evidence.m8d-ev.5yW7wV`
+(rc 0, 11 s) and is archived at
+`.dsh/runs/m8d/corrective/replay-evidence/replay/`. Raw committed cut,
+interrupted image and meta are byte-identical to the prior accepted
+evidence (`71bee7c8...ef4fe`, `d8be625d...32620f`,
+`51fd3dae...a13f`); only the trace classification changed. New
+`replay-events.tsv` SHA-256 is
+`976a5e3d329b5cdf7db2da142465d7d51d2d1a1da583eb14b14716a57b28d56a`;
+the prior trace (`2b86e5d7...c08b6`) is retained under
+`corrective/replay-evidence-before-trace-fix/`.
+
+#### Frozen gates and isolated PVS-Studio
+
+The frozen candidate has full logs and exit-code artifacts under
+`.dsh/runs/m8d/`:
+
+| Gate / check | Frozen result | Evidence directory |
+|---|---|---|
+| focused empty-leaf, boundary, allocations, threshold and replay | PASS, 2 s; 12 tests, all listed measurements and zeroed-node checks | `20270101-185326-final-focused-all.m8d-ev.ThVre9` |
+| `make lint` | PASS, 82 s | `20270101-185331-final-lint.m8d-ev.mQNM5v` |
+| `make docs` (before corrective documentation edits) | PASS, 64 s | `20270101-185454-final-docs.m8d-ev.g5m4GE` |
+| `make test-resource-policy` | PASS, 50 s | `20270101-185559-final-test-resource-policy.m8d-ev.6xiBtV` |
+| `make docs` (final documentation content; diff equals commit `5486a5dd`) | PASS, 66 s | `20270101-192525-final-docs-v2-docs.m8d-ev.XTp8eL` |
+| `make test-resource-policy` (same final docs content) | PASS, 53 s | `20270101-192632-final-docs-v2-test-resource-policy.m8d-ev.enZY35` |
+| `make test-concurrency-audit` | PASS, 52 s | `20270101-185650-final-test-concurrency-audit.m8d-ev.f6mpyE` |
+| `make test-ext4-large-dir-unit` | PASS, 28 s | `20270101-185745-final-test-ext4-large-dir-unit.m8d-ev.O67HxA` |
+| `make test-ext4-unit` | PASS, 92 s; ext4 80.2 s plus ext4vol/fsdetect/volume/diskcompose | `20270101-185817-final-test-ext4-unit.m8d-ev.rhIofm` |
+| `make test-ext4-concurrency` | PASS, 1289 s under `taskpolicy -a`; equivalence 6.78 s + host 0.44 s; race ext4 1268.247 s, cmd/ext4 1.299 s | `20270101-190248-final-test-ext4-concurrency.m8d-ev.NSusn2` |
+
+Isolated PVS-Studio was run on the clean tracked candidate with
+`run.py isolated --keep-intermediate-files`. Runner status 1 is the
+expected analyzer warnings status: report
+`.dsh/runs/m8d/20270101-190001-final-pvs-isolated.m8d-ev.VJXwIM`
+(131 s), report directory
+`build/pvs/20270101T160002Z-isolated-8lrqqpup`. `run.json` records
+HEAD `39af51d5`, `dirty: false`, GOWORK off and 2,280 tracked files;
+1243 unique project paths were analyzed. The prior scan at `adae1995`
+had 1241 paths; the two added paths are the tracked test files
+`qa_large_dir_empty_leaf_test.go` and `qa_large_dir_replay_test.go`
+added by the D06 corrective commits. All log-summary error counters are
+zero: 0 package, 0 SSA, 0 blank paths, 0 read failures, 0 outside entries;
+`xattrw_test_seen: true`. The report has 24 records
+(V8009 14, V8022 7, V8001 2, V8005 1); after normalizing temporary
+snapshot roots, the (rule, level, message, relative path) set is exactly
+the same 24 records as the prior `adae1995` report. `dir.go` contains
+only the already-present V8022 unused `dir` parameter warning; the
+modified tests produce no warning and no new record appears.
+
+Reuse and limits. Earlier D06 raw replay, crash cuts, VM, QEMU
+roundtrip, RW/stress, KVM ext4-bench and benchmark evidence are reused
+because the new production delta is limited to ReadDir's no-csum
+canonical-empty-leaf branch; metadata_csum, linear and normal ReadDir
+paths do not enter it. The focused tests, affected full ext4 unit suite,
+race/concurrency gate, resource-policy and concurrency audit on the
+frozen candidate confirm that equivalence; the mutation/D06 raw images
+were preserved byte-identically and only the trace label changed. No
+unnecessary full-suite repetition was performed. Remaining limits:
+ReadDir does not globally detect duplicate sibling/cousin index
+references; ancestor and self cycles are rejected and Lookup unchanged.
+The on-demand phase costs up to R parent buffer reads per canonical
+block for the first T blocks; the full-validation threshold bounds the
+amortized worst case to about twice one full index walk, not linear in
+the number of canonical leaves. A full-validation pass may check up to
+R*N*N leaf pointers at the format maxima; the measured fixtures are
+small, so that worst-case arithmetic is bounded by fanout and depth and
+is not a large-directory timing measurement. Index buffers use up to
+12 KiB temporary heap per ReadDir call only on canonical handling and
+retain nothing. Linux canonical-leaf reproduction remains one pinned
+kernel and fixture. Finally, the new ReadDir helper itself was exercised
+by host tests and the race detector, not inside a QEMU/KVM guest; prior
+guest evidence remains attributable to the unchanged on-disk format,
+writer and metadata_csum guest paths.
+
+Independent acceptance (2027-01-01). QA task-22 audited the frozen
+candidate and returned §17.2 **PASS**, overall **DONE / ACCEPT**, with no
+blocking findings; its four nonblocking documentation advisories were
+corrected in docs-only commit `0fe64452afd0d42c9881a950d356fe67096e9c9e`.
+QA task-24 rechecked that delta and returned final **DONE / ACCEPT**
+with all advisories closed. Fresh `dept-review` task-23 independently
+returned **ACCEPT for DONE/push** on `5486a5dd` with no blocking
+findings; its four nonblocking documentation/complexity citations and
+the host-only helper limit were corrected in the same docs-only commit,
+and task-25 rechecked the delta and returned **ACCEPT for DONE/push**
+with no remaining blocking findings. Both reviewers confirmed the
+frozen code/test candidate remains `39af51d5` and the docs delta changes
+only ADR 0240 and this validation record.
