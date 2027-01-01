@@ -1748,10 +1748,20 @@ clean read-only remount yield the writer-declared manifest, every
 name-to-inode identity, root version/depth/count/limit, full HTree node
 and block map, all lookups, checksums and `verifyVolume` accounting.
 Repeated recovery reproduces the same result. The raw committed cut,
-interrupted image, replay metadata and actual event trace are preserved
-under `out/replay/` (`replay-committed-cut.img`, `replay-interrupted.img`,
-`replay-interrupted.meta`, `replay-events.tsv`); the mutations gate
-requires all four before running the checkers.
+interrupted image, replay metadata and actual event trace
+(`replay-committed-cut.img`, `replay-interrupted.img`,
+`replay-interrupted.meta`, `replay-events.tsv`) are written under
+`out/replay/` when the export is requested; the mutations gate requires
+all four before running the checkers. The gate's temporary export tree is
+removed on exit, so the acceptance run reran the focused test with
+`GOOS_EXT4_LARGE_DIR_EXPORT` set to a persistent directory. The retained
+copy is `.dsh/runs/m8d/corrective/replay-evidence/replay/`, with
+`SHA256SUMS`; the interrupted image hash is
+`d8be625d98cccef439bd1f3142b5d068d59e5baae50bfedd8e8e61deb632620f`,
+the committed cut hash is
+`71bee7c88256d6a6c1dd58eb0bc65d4d4bdde534812cd62c6968a8bbe60ef4fe`,
+and the event trace hash is
+`2b86e5d79fb32b624a82a640f264a91fd1ef04af5c715be789185e3ad72c08b6`.
 
 #### F-02 and F-03: independent raw phases and durability fences
 
@@ -1848,6 +1858,7 @@ group). The runner `head` files for lint through concurrency name
 |---|---|---|
 | full `TestQALargeDir*` (pre-freeze dirty tree, same test bytes) | PASS, 106 s; all M8d host tests including new replay and empty-leaf cases | `20270101-155619-corr-qald-full.m8d-ev.JTP8FU` |
 | focused empty-leaf regression | PASS, 14 s; four tests/subtests, including zero index node Lookup and ReadDir | `20270101-154602-corr-empty-leaf-tests-6.m8d-ev.SxsWkt` |
+| focused interrupted replay with persistent export | PASS, 12 s under `taskpolicy -a`; archived four replay artifacts and SHA256SUMS at `.dsh/runs/m8d/corrective/replay-evidence/replay/` | `20270101-170354-corr-replay-evidence.m8d-ev.tCsNnO` |
 | frozen `make lint` | PASS, 58 s | `20270101-160020-corr-frozen-lint-2.m8d-ev.FhPkg6` |
 | frozen `make docs` | PASS, 53 s | `20270101-160124-corr-frozen-docs.m8d-ev.HUmpy7` |
 | frozen `make test-resource-policy` | PASS, 43 s | `20270101-160218-corr-frozen-test-resource-policy.m8d-ev.fHA5QQ` |
@@ -1863,10 +1874,11 @@ group). The runner `head` files for lint through concurrency name
 | frozen `make test-ext4-mutations` | PASS, 578 s under `taskpolicy -a`; 5 clean trees and 6 crash cuts, pinned e2fsck/debugfs, 2030/2626/2145/12177/1505 entries | `20270101-164855-corr-frozen-test-ext4-mutations.m8d-ev.fGHfNW` |
 
 The first frozen lint invocation (`20270101-155856-corr-frozen-lint.m8d-ev.AdvTzR`)
-failed in `go vet` only because two private investigation programs under
-`.dsh/runs/m8d/corrective/` had a `.go` suffix and were picked up by the
-repository's `find ... -name '*.go'` gofmt check. Renaming those private
-probe sources to `.go.txt` restored lint; no tracked source changed.
+passed `go vet` but failed in the following gofmt check because two
+private investigation programs under `.dsh/runs/m8d/corrective/` had a
+`.go` suffix and were picked up by the repository's
+`find ... -name '*.go'` gofmt check. Renaming those private probe sources
+to `.go.txt` restored lint; no tracked source changed.
 Pre-freeze focused passes for the new suite were replay
 `20270101-153301-corr-replay-focused.m8d-ev.Z8sKPt` (8 s), existing crash
 cuts `20270101-153315-corr-crash-cuts.m8d-ev.QO6Q7d` (36 s), and a
