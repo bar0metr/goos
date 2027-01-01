@@ -1605,9 +1605,11 @@ in-memory counters (10k: 81 blocks, 10k names in 0.164 s; 100k: 897 blocks,
 root_depth 1, readdir 9.92 ms, prefetch 59.7 ms, prefetch_device_reads 820)
 and includes shared test-process heap overhead.
 
-PVE/KVM is unavailable from this host: `PVE_HOST` in the local environment
-refuses connections and `make pve-doctor` timed out. PVE/KVM performance
-results are therefore NOT RUN; all guest evidence here is TCG QEMU.
+The initial M8d pass did not run PVE/KVM: the attempted check reported
+the lab unavailable, and that conclusion was wrong. The Proxmox follow-up
+below reran the check and completed the KVM ext4 gate. The deep
+large_dir/HTree guest evidence in the tables above was collected under
+TCG QEMU.
 
 ### Final frozen candidate and closure record
 
@@ -1663,8 +1665,8 @@ candidate and baseline medians agree within 2% in every phase; 100k
 candidate completes five rounds at depth 1 and is candidate-only because
 the baseline writer stops at 507 leaf entries (index 58046). All timing
 is host file-backed core evidence, not KVM/VFS. `tools/pve-ext4` and
-`make pve-doctor` remain NOT RUN because the configured PVE host is
-unreachable from this checkout.
+`make pve-doctor` were not run in the original M8d pass; both were
+verified in the Proxmox follow-up below.
 
 Total QEMU TCG launches in this task's gate runs: 46 (21 for the five
 new M8d VM/roundtrip gates across three candidate freezes, 24 affected
@@ -1914,7 +1916,7 @@ is capped at the GoOS directory size bound; a canonical empty leaf in a
 larger read-only CRC16 indexed directory returns corrupt instead of
 allocating beyond the cap. Crash cuts still model JBD2/flush/sector
 boundaries rather than arbitrary controller reorder. PVE/KVM remains
-NOT RUN for the reason recorded above.
+covered by the follow-up below.
 
 Independent corrective acceptance. QA task-15 verified F-01/F-02/F-03,
 compatibility and the frozen gates, then returned INCOMPLETE only for
@@ -1941,3 +1943,51 @@ retained trace; the raw checker derives journal/home state from the
 image and checks recorded event/cut consistency. PVS was not rerun and
 the benchmark figures remain pre-corrective descriptive host evidence;
 both limits are stated above.
+
+### Proxmox KVM follow-up
+
+The earlier PVE/KVM NOT RUN statement was an error. `make pve-doctor`
+passes on `suptests` with PVE 7.4-16, TLS and token privileges verified,
+SSH and passwordless sudo working, tools present, `arch x86_64`, KVM
+`/dev/kvm` available and `cpu host`; evidence is
+`20270101-171413-pve-doctor-check.m8d-ev.wHzQri` (rc 0, 55 s).
+
+Attempt history. `make -j4 test-pve-ext4` was started on final HEAD
+`9f8ba3e4` and stopped after about 52 minutes because its default
+non-validation dependencies rebuilt the full distribution userland from
+scratch. It never reached PVE input creation or VM creation; no remote VM
+was made. Evidence directory
+`20270101-171530-pve-test-ext4-final.m8d-ev.AyCns4` has the terminated
+build log and no exit-code artifact; it is STOPPED/INVALID, not a gate
+result. A first lean invocation (`20270101-180803-pve-test-ext4-lean-final.m8d-ev.WFiIWH`,
+rc 1, 1 s) failed on a private preflight path typo (`system/bin` lives one
+level below the tree root); the corrected invocation passed.
+
+The successful lean run reused the already-built validation artifacts
+from the tested candidate tree `f5397b42`: ISO
+`819b40c88ea05a0d523e4181aa06f96799324454b79a4aa5efd4b3220d85cfbf`
+and `build/variants/hz250-validation-opt2/system`, both created at
+16:13/16:40 on 2027-01-01. No distribution rebuild occurred. The script
+made a fresh FAT32 system disk and a fresh pinned 1 GiB ext4 benchmark
+volume, then ran the production `tools/pvelab` `ext4-bench` scenario
+with `--cpu host --sockets 1 --cores 4`. Evidence:
+`20270101-180811-pve-test-ext4-lean-final-2.m8d-ev.byw80P` (rc 0,
+runner 1195 s). The complete pvelab run is archived at
+`.dsh/runs/m8d/20270101-180811-pve-test-ext4-lean-final-2.m8d-ev.byw80P/pve-run-20270101T150910Z-7eb14668/`.
+
+PVE report `20270101T150910Z-7eb14668` records HEAD `9f8ba3e4`, clean
+worktree, node `suptests`, VMID 100, q35/OVMF, one socket, four host
+cores, 1024 MiB, `result: pass`, duration 1,135,599 ms, 15 passing checks
+and `cleanup: ok`, `kept: false`. Checks cover normal boot, shell, ext4
+mount, fsbench rounds 1 through 5, memory plateau, read-only lookup/stat/read,
+10000 names and 8 MiB in one directory, filling and refilling the volume,
+RAMFS and FAT32 comparisons, and unmount. The report's ISO SHA-256
+matches the validation ISO above; ext4-bench transcripts and serial log
+are in the archived directory.
+
+Scope. This executes the repository's generic `test-pve-ext4` fsbench
+scenario under real KVM, replacing the false unavailability claim. It
+does not run the M8d deep large_dir cascade on PVE; the deep-tree guest
+evidence remains the pinned TCG QEMU VM, roundtrip and RW tests above.
+The M8d 10k/100k GoOS core benchmark numbers remain host file-backed
+measurements, not KVM/VFS measurements.
