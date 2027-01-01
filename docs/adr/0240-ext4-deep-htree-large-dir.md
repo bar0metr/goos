@@ -106,14 +106,32 @@ dx-tail/leaf-tail checksums, block alignment and the large_dir depth
 requirement stay in force. The hashes and collision continuation rule
 do not change.
 
+CRC16/GDT_CSUM directories need one exception for a valid Linux leaf.
+Deleting all names of a one-entry leaf in reverse order lets Linux leave
+an all-unused block whose first eight bytes are inode 0, a block-length
+record, name_len 0 and file_type 0, with zero bytes after the header.
+Those bytes equal an all-zero index node. Lookup, find and descent accept
+this canonical shape only at a leaf position; an actual index node or a
+metadata_csum leaf still fails. ReadDir distinguishes the two cases by
+tree role. When a CRC16 indexed walk meets the canonical shape, it lazily
+walks non-root index levels from the validated root into a temporary
+role bitmap. Only a logical block absent from that bitmap is skipped as
+an empty leaf; a zeroed intermediate index node stays corrupt. The
+bitmap is bounded by `maxDirBlocks()+1`: at most 64 KiB without large_dir
+or 128 KiB with it at 4 KiB blocks. Only a CRC16 indexed directory that
+contains the canonical shape allocates it. Linear, metadata_csum and
+other indexed directories keep the existing walk and allocations.
+
 ## Consequences
 
 Directories with metadata_csum can now hold up to 507 leaves at depth 0,
 or 507 nodes of 510 leaves at indirect_levels 1; large_dir adds a third
 index level and lifts the size cap to 4 GiB. The reader, cursor order,
 prefetch bounds, M3 read barriers and owner serialisation stay as they
-were. Every new index or leaf is listed as a skipped index node or
-leaf block by the existing walk, so no readdir redesign is needed.
+were. Every new index or leaf is listed as a skipped index node or leaf
+block by the existing walk. ReadDir adds only the lazy role check above
+for a canonical all-unused CRC16 leaf; it does not change listing order
+or the protocol cursor.
 
 CRC16/GDT_CSUM volumes have no directory checksum. A logically valid
 but altered hash, separator or entry in such a directory can therefore

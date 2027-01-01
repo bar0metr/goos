@@ -144,6 +144,25 @@ func isIndexNode(data []byte) bool {
 	return le32(data, 0) == 0 && recLen(data, 0) == len(data) && data[6] == 0
 }
 
+// isCanonicalEmptyLeaf reports whether a no-checksum indexed directory block
+// is the all-unused leaf Linux leaves behind: inode 0, one block-spanning
+// record with zero name length and file type, and zero bytes after its
+// header. Only leaf positions accept it: a zeroed index node has these bytes.
+func (fs *FS) isCanonicalEmptyLeaf(data []byte) bool {
+	if fs.sb.HasMetadataCsum() || len(data) != int(fs.blockSize) || len(data) < 8 {
+		return false
+	}
+	if le32(data, 0) != 0 || recLen(data, 0) != len(data) || data[6] != 0 || data[7] != 0 {
+		return false
+	}
+	for _, value := range data[8:] {
+		if value != 0 {
+			return false
+		}
+	}
+	return true
+}
+
 // dxNode describes the entry array of a hash-tree root or internal node.
 type dxNode struct {
 	data   []byte
@@ -186,6 +205,80 @@ func (fs *FS) parseDxEntries(dir *Inode, data []byte, offset int) (dxNode, error
 		}
 	}
 	return node, nil
+}
+
+// readDirIndexBitmap marks the non-root index blocks reachable from an
+// indexed directory's validated root. Only depths 1..levels are index
+// positions; the deepest level's entries point at leaves and do not affect
+// the bitmap. A nil bitmap means the root alone indexes the leaves.
+func (fs *FS) readDirIndexBitmap(dir *Inode, blocks uint64) ([]byte, error) {
+	limit := fs.maxDirBlocks() + 1
+	if blocks > limit {
+		return nil, corrupt("hash tree index bitmap exceeds directory size bound")
+	}
+	root, err := fs.dirBlock(dir, 0)
+	if err != nil {
+		return nil, err
+	}
+	if root == nil {
+		return nil, corrupt("hole in an indexed directory")
+	}
+	_, levels, err := fs.dxRoot(dir, root)
+	if err != nil {
+		return nil, err
+	}
+	if levels == 0 {
+		return nil, nil
+	}
+	node, err := fs.parseDxEntries(dir, root, dxRootEntries)
+	if err != nil {
+		return nil, err
+	}
+	indexBlocks := make([]byte, (blocks+7)/8)
+	for index := 0; index < node.count; index++ {
+		if err := fs.markReadDirIndexBlock(dir, blocks, indexBlocks, uint64(node.block(index)), 1, levels); err != nil {
+			return nil, err
+		}
+	}
+	return indexBlocks, nil
+}
+
+// markReadDirIndexBlock marks one non-root index block and walks its children
+// while their level remains an index position. Marked bits also detect
+// duplicate and cyclic references.
+func (fs *FS) markReadDirIndexBlock(dir *Inode, blocks uint64, indexBlocks []byte, block uint64, depth, levels int) error {
+	if block == 0 || block >= blocks {
+		return corrupt("hash tree points outside the directory")
+	}
+	slot := int(block >> 3)
+	bit := byte(1) << (block & 7)
+	if indexBlocks[slot]&bit != 0 {
+		return corrupt("hash tree references an index block twice")
+	}
+	indexBlocks[slot] |= bit
+	data, err := fs.dirBlock(dir, block)
+	if err != nil {
+		return err
+	}
+	if data == nil {
+		return corrupt("hole in an indexed directory")
+	}
+	if !isIndexNode(data) {
+		return corrupt("hash tree node is not an index block")
+	}
+	if depth == levels {
+		return nil
+	}
+	node, err := fs.parseDxEntries(dir, data, dxNodeEntries)
+	if err != nil {
+		return err
+	}
+	for index := 0; index < node.count; index++ {
+		if err := fs.markReadDirIndexBlock(dir, blocks, indexBlocks, uint64(node.block(index)), depth+1, levels); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // dxRoot validates block 0 of an indexed directory and returns its hash
@@ -244,6 +337,8 @@ func (fs *FS) ReadDir(dir *Inode, cursor uint64, emit func(*DirEntry) bool) (uin
 	blockSize := uint64(fs.blockSize)
 	var entry DirEntry
 	var leaf []byte
+	var indexBlocks []byte
+	indexBlocksBuilt := false
 	for index := cursor / blockSize; index < blocks; index++ {
 		data, err := fs.dirBlock(dir, index)
 		if err != nil {
@@ -263,6 +358,18 @@ func (fs *FS) ReadDir(dir *Inode, cursor uint64, emit func(*DirEntry) bool) (uin
 				return 0, err
 			}
 			continue
+		}
+		if indexed && fs.isCanonicalEmptyLeaf(data) {
+			if !indexBlocksBuilt {
+				indexBlocks, err = fs.readDirIndexBitmap(dir, blocks)
+				if err != nil {
+					return 0, err
+				}
+				indexBlocksBuilt = true
+			}
+			if len(indexBlocks) == 0 || indexBlocks[int(index>>3)]&(byte(1)<<(index&7)) == 0 {
+				continue
+			}
 		}
 		if isIndexNode(data) && (indexed || !fs.sb.HasMetadataCsum()) {
 			if indexed {
@@ -464,7 +571,7 @@ func (fs *FS) lookupIndexed(dir *Inode, name []byte) (uint32, uint8, bool, error
 		if data == nil {
 			return 0, 0, false, corrupt("hole in an indexed directory")
 		}
-		if isIndexNode(data) {
+		if isIndexNode(data) && !fs.isCanonicalEmptyLeaf(data) {
 			return 0, 0, false, corrupt("hash tree leaf is an index block")
 		}
 		inode, fileType, found, err := fs.searchLeaf(dir, data, name)

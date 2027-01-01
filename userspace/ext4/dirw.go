@@ -419,7 +419,7 @@ func (fs *FS) dxDescend(dir *Inode, name []byte) (dxDescent, error) {
 	if leaf == nil {
 		return descent, corrupt("hole in an indexed directory")
 	}
-	if isIndexNode(leaf) {
+	if isIndexNode(leaf) && !fs.isCanonicalEmptyLeaf(leaf) {
 		return descent, corrupt("hash tree leaf is an index block")
 	}
 	descent.leaf = block
@@ -786,7 +786,7 @@ func (fs *FS) findIndexed(dir *Inode, name []byte) (entryLoc, error) {
 		if data == nil {
 			return entryLoc{}, corrupt("hole in an indexed directory")
 		}
-		if isIndexNode(data) {
+		if isIndexNode(data) && !fs.isCanonicalEmptyLeaf(data) {
 			return entryLoc{}, corrupt("hash tree leaf is an index block")
 		}
 		loc, found, err := fs.scanLeaf(dir, data, name)
