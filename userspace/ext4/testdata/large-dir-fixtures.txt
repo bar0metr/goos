@@ -45,3 +45,14 @@ tools/ext4fixture/check-large-dir-fixture.sh inside the same pinned image:
 The gate log records the SHA-256 of the fresh large_dir fixture and all
 three fresh unsigned fixtures; no committed testdata bytes are replaced by
 this run.
+
+Crash-cut provenance: the three exported crash manifests are the writer's
+pre-operation snapshot or successful post-Sync snapshot, never a manifest
+obtained by mounting or recovering the tested crash image. The export
+metadata records the actual target sequence, descriptor/metadata blocks,
+commit block, first and second flush event indices, the commit-landed cut
+(commit event + 1), the post-second-fence durable cut (second flush + 1)
+and the checkpoint home writes. The export also preserves the committed
+cut and interrupted replay raw images plus the actual GoOS replay event
+trace under replay/; the independent raw checker derives phase and HTree
+state from the raw journal and home blocks, not from the sidecar state.

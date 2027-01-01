@@ -38,6 +38,9 @@ for name in crash-old-precommit crash-new-committed crash-new-checkpoint; do
 	[ -s "$out/crash/$name.img" ] && [ -s "$out/crash/$name.manifest.tsv" ] && [ -s "$out/crash/$name.meta" ] || {
 		echo "missing crash export $name" >&2; exit 1; }
 done
+for name in replay-committed-cut.img replay-interrupted.img replay-interrupted.meta replay-events.tsv; do
+	[ -s "$out/replay/$name" ] || { echo "missing interrupted replay evidence $name" >&2; exit 1; }
+done
 
 python3 "$here/check-large-dir-mutations-raw.py" "$out"
 
@@ -48,7 +51,7 @@ after=$work/after.sha
 done) >"$before"
 
 # shellcheck disable=SC2086
-tar -C "$work" -cf - out | docker run --rm -i ${DOCKER_FLAGS:-} --platform linux/amd64 "$IMAGE" sh -c '
+tar -C "$work" -cf - out/clean out/crash | docker run --rm -i ${DOCKER_FLAGS:-} --platform linux/amd64 "$IMAGE" sh -c '
 set -eu
 for try in 1 2 3; do
 	apk add -q e2fsprogs e2fsprogs-extra >/tmp/apk.log 2>&1 && break

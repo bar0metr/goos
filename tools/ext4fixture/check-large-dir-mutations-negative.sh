@@ -1,8 +1,10 @@
 #!/bin/sh
-# Negative controls for check-large-dir-mutations-raw.py: the independent
-# checker must reject a missing inventory case, a wrong meta depth, an old
-# manifest substituted for a committed cut, a raw feature-bit mismatch and
-# an extra image. It runs the export once and mutates disposable copies.
+# Negative controls for check-large-dir-mutations-raw.py: missing inventory,
+# wrong meta depth, old manifest for a committed cut, feature-bit mismatch,
+# extra image, truncated image, substituted precommit phase, inconsistent
+# target metadata, missing durability fence evidence, a pre-fence cut
+# relabelled durable, and a lost commit block. It runs the export once and
+# mutates disposable copies only.
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 repo=$(cd "$here/../.." && pwd)
@@ -29,6 +31,7 @@ expect_fail() {
 		exit 1
 	}
 	echo "negative $label: rejected as expected"
+	rm -rf "$dir"
 }
 
 cp -R "$work/out" "$work/missing"
@@ -60,4 +63,56 @@ cp -R "$work/out" "$work/extra"
 cp "$work/extra/clean/clean-leaf-d0.img" "$work/extra/clean/extra-case.img"
 expect_fail extra "$work/extra" "inventory"
 
-echo "PASS check-large-dir-mutations-negative (5 negative controls rejected)"
+cp -R "$work/out" "$work/truncated"
+python3 - "$work/truncated/crash/crash-new-committed.img" <<'PY'
+import sys
+path = sys.argv[1]
+data = open(path, "rb").read()
+open(path, "wb").write(data[:len(data) // 2])
+PY
+expect_fail truncated "$work/truncated" "truncated"
+
+cp -R "$work/out" "$work/phase"
+cp "$work/phase/crash/crash-old-precommit.img" "$work/phase/crash/crash-new-committed.img"
+expect_fail phase "$work/phase" "raw phase precommit"
+
+cp -R "$work/out" "$work/metadata"
+sed -i.bak 's/^target_seq=.*/target_seq=999/' "$work/metadata/crash/crash-new-committed.meta"
+rm -f "$work/metadata/crash/crash-new-committed.meta.bak"
+expect_fail metadata "$work/metadata" "target sequence"
+
+cp -R "$work/out" "$work/durability"
+sed -i.bak '/^second_flush_event=/d' "$work/durability/crash/crash-new-committed.meta"
+rm -f "$work/durability/crash/crash-new-committed.meta.bak"
+expect_fail durability "$work/durability" "missing durability evidence"
+
+cp -R "$work/out" "$work/prefence"
+python3 - "$work/prefence/crash/crash-new-committed.meta" <<'PY'
+import sys
+path = sys.argv[1]
+lines = open(path, encoding="utf-8").read().splitlines()
+values = dict(line.split("=", 1) for line in lines if "=" in line)
+landed = values["commit_landed_event"]
+with open(path, "w", encoding="utf-8") as out:
+    for line in lines:
+        if line.startswith("cut_event="):
+            line = "cut_event=" + landed
+        out.write(line + "\n")
+PY
+expect_fail prefence "$work/prefence" "pre-fence"
+
+cp -R "$work/out" "$work/lostcommit"
+python3 - "$work/lostcommit/crash/crash-new-committed.img" "$work/lostcommit/crash/crash-new-committed.meta" <<'PY'
+import sys
+path, meta = sys.argv[1], sys.argv[2]
+values = dict(line.strip().split("=", 1) for line in open(meta, encoding="utf-8") if "=" in line)
+commit = int(values["commit_block"])
+data = bytearray(open(path, "rb").read())
+bs = 1024 << int.from_bytes(data[1024 + 0x18:1024 + 0x1C], "little")
+off = commit * bs
+data[off:off + 12] = b"\0" * 12
+open(path, "wb").write(data)
+PY
+expect_fail lostcommit "$work/lostcommit" "raw phase precommit"
+
+echo "PASS check-large-dir-mutations-negative (11 negative controls rejected)"

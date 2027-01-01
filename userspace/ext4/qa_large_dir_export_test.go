@@ -63,44 +63,88 @@ func qaLdExportClean(t *testing.T, out string, built *qaLdBuiltTree, name string
 	}
 }
 
-func qaLdExportCrashCut(t *testing.T, out string, run *qaLdCrashRun, name string, point int, wantNew bool) {
+func qaLdBlockList(blocks []uint64) string {
+	parts := make([]string, len(blocks))
+	for i, block := range blocks {
+		parts[i] = fmt.Sprintf("%d", block)
+	}
+	return strings.Join(parts, ",")
+}
+
+// qaLdExportCrashCut writes an actual landed event prefix and a writer-side
+// predeclared manifest. It never mounts or recovers the crash image: old
+// outcomes use the snapshot before the operation, new outcomes use the
+// successful Sync snapshot, and the cut point and durability facts come from
+// the recorded descriptor/copy/commit/fence/checkpoint event trace.
+func qaLdExportCrashCut(t *testing.T, out string, run *qaLdCrashRun, name string, point int, phase string) {
 	t.Helper()
+	var manifest, state string
+	var wantDepth, wantCount int
+	switch phase {
+	case "precommit":
+		manifest, state, wantDepth, wantCount = run.oldManifest, "old", run.oldDepth, run.oldRootCount
+	case "durable-committed", "partial-checkpoint":
+		manifest, state, wantDepth, wantCount = run.newManifest, "new", run.newDepth, run.newRootCount
+	default:
+		t.Fatalf("%s: unknown crash export phase %q", name, phase)
+	}
+	if manifest == "" {
+		t.Fatalf("%s: writer-side manifest for phase %s was not captured", name, phase)
+	}
+	landedHome := 0
+	for i := run.firstHome; i < point && i < run.end; i++ {
+		if !run.device.events[i].flush {
+			landedHome++
+		}
+	}
+	switch phase {
+	case "precommit":
+		if point != run.commitEvent {
+			t.Fatalf("%s: precommit cut %d is not the commit-block event %d", name, point, run.commitEvent)
+		}
+	case "durable-committed":
+		if point != run.secondFlush+1 || point != run.firstHome {
+			t.Fatalf("%s: durable cut %d is not after the second fence at %d before first home event %d",
+				name, point, run.secondFlush+1, run.firstHome)
+		}
+	case "partial-checkpoint":
+		if point <= run.firstHome || point >= run.end || landedHome <= 0 || landedHome >= len(run.metadataBlocks) {
+			t.Fatalf("%s: partial checkpoint cut %d landed %d of %d home blocks", name, point, landedHome, len(run.metadataBlocks))
+		}
+	}
 	image := run.device.landed(point)
-	fs, err := mountScratch(&scratchDevice{data: append([]byte(nil), image...)}, testClock())
-	if err != nil {
-		t.Fatalf("%s: recovery mount: %v", name, err)
-	}
-	dir, err := fs.Inode(run.dirNumber)
-	if err != nil {
-		t.Fatalf("%s: recovery dir: %v", name, err)
-	}
-	_, levels, count, _ := qaLdRootInfo(t, fs, dir)
-	wantDepth := run.oldDepth
-	if wantNew {
-		wantDepth = run.newDepth
-	}
-	if levels != wantDepth {
-		t.Fatalf("%s: recovered depth %d, want %d", name, levels, wantDepth)
-	}
-	manifest := volumeManifest(t, fs)
-	state := "old"
-	if wantNew {
-		state = "new"
+	if len(image) != len(run.device.base) {
+		t.Fatalf("%s: exported crash image has wrong size", name)
 	}
 	var b strings.Builder
 	fmt.Fprintf(&b, "state=%s\n", state)
-	fmt.Fprintf(&b, "large_dir=%d\n", boolInt(run.built.largeDir))
-	fmt.Fprintf(&b, "metadata_csum=%d\n", boolInt(fs.sb.HasMetadataCsum()))
+	fmt.Fprintf(&b, "phase=%s\n", phase)
+	fmt.Fprintf(&b, "large_dir=%d\n", boolInt(run.largeDir))
+	fmt.Fprintf(&b, "metadata_csum=%d\n", boolInt(run.metadataCsum))
 	fmt.Fprintf(&b, "dir_inode=%d\n", run.dirNumber)
-	fmt.Fprintf(&b, "depth=%d\n", levels)
-	fmt.Fprintf(&b, "root_count=%d\n", count)
-	fmt.Fprintf(&b, "root_limit=%d\n", qaLdRootLimit(fs))
-	fmt.Fprintf(&b, "node_limit=%d\n", qaLdNodeLimit(fs))
-	fmt.Fprintf(&b, "leaf_limit=%d\n", fs.leafLimit())
+	fmt.Fprintf(&b, "depth=%d\n", wantDepth)
+	fmt.Fprintf(&b, "root_count=%d\n", wantCount)
+	fmt.Fprintf(&b, "root_limit=%d\n", run.rootLimit)
+	fmt.Fprintf(&b, "node_limit=%d\n", run.nodeLimit)
+	fmt.Fprintf(&b, "leaf_limit=%d\n", run.leafLimit)
 	fmt.Fprintf(&b, "name=%s\n", run.built.newName)
-	if err := fs.Unmount(); err != nil {
-		t.Fatalf("%s: recovery unmount: %v", name, err)
-	}
+	fmt.Fprintf(&b, "target_seq=%d\n", run.targetSeq)
+	fmt.Fprintf(&b, "journal_super_block=%d\n", run.journalSuperBlock)
+	fmt.Fprintf(&b, "descriptor_count=%d\n", len(run.descriptorBlocks))
+	fmt.Fprintf(&b, "descriptor_blocks=%s\n", qaLdBlockList(run.descriptorBlocks))
+	fmt.Fprintf(&b, "metadata_count=%d\n", len(run.metadataBlocks))
+	fmt.Fprintf(&b, "metadata_blocks=%s\n", qaLdBlockList(run.metadataBlocks))
+	fmt.Fprintf(&b, "commit_block=%d\n", run.commitBlock)
+	fmt.Fprintf(&b, "window_start=%d\n", run.start)
+	fmt.Fprintf(&b, "window_end=%d\n", run.end)
+	fmt.Fprintf(&b, "first_flush_event=%d\n", run.firstFlush)
+	fmt.Fprintf(&b, "commit_event=%d\n", run.commitEvent)
+	fmt.Fprintf(&b, "second_flush_event=%d\n", run.secondFlush)
+	fmt.Fprintf(&b, "commit_landed_event=%d\n", run.commitEvent+1)
+	fmt.Fprintf(&b, "durable_cut_event=%d\n", run.secondFlush+1)
+	fmt.Fprintf(&b, "first_home_event=%d\n", run.firstHome)
+	fmt.Fprintf(&b, "cut_event=%d\n", point)
+	fmt.Fprintf(&b, "home_blocks_landed=%d\n", landedHome)
 	if err := os.WriteFile(filepath.Join(out, "crash", name+".img"), image, 0o644); err != nil {
 		t.Fatalf("write crash image %s: %v", name, err)
 	}
@@ -153,24 +197,29 @@ func TestQALargeDirExportImages(t *testing.T) {
 	if run.oldDepth != 1 || run.newDepth != 2 {
 		t.Fatalf("export crash depths old=%d new=%d", run.oldDepth, run.newDepth)
 	}
-	// Old: everything before the journal commit block is written.
-	qaLdExportCrashCut(t, out, run, "crash-old-precommit", run.commitEvent, false)
-	// New committed, before checkpointing home metadata: commit block has
-	// been written and its flush handled it; no home write beyond that.
-	qaLdExportCrashCut(t, out, run, "crash-new-committed", run.commitEvent+1, true)
-	// New after some checkpoint home metadata has landed.
-	checkpoint := run.end
-	for i := run.commitEvent + 1; i < run.end; i++ {
-		if run.eventClasses[i] == classHome {
-			checkpoint = i + 1
-			break
-		}
+	// Old: everything before the journal commit block is written. The
+	// manifest is the writer's pre-operation snapshot, not a recovery result.
+	qaLdExportCrashCut(t, out, run, "crash-old-precommit", run.commitEvent, "precommit")
+	// New, proven durable only after the second flush, before any checkpoint
+	// home metadata has landed. This is not the earlier commit-landed-prefence
+	// cut at commitEvent+1.
+	qaLdExportCrashCut(t, out, run, "crash-new-committed", run.secondFlush+1, "durable-committed")
+	// New after some, but not all, checkpoint home metadata has landed.
+	landed := len(run.metadataBlocks) / 2
+	if landed < 1 {
+		landed = 1
 	}
-	if checkpoint == run.end {
-		t.Fatalf("export crash run has no home metadata event after commit")
+	if landed >= len(run.metadataBlocks) {
+		landed = len(run.metadataBlocks) - 1
 	}
-	qaLdExportCrashCut(t, out, run, "crash-new-checkpoint", checkpoint, true)
-	t.Logf("exported 6 clean and 3 crash large-dir images to %s", out)
+	checkpoint := run.firstHome + landed
+	if checkpoint <= run.firstHome || checkpoint >= run.end {
+		t.Fatalf("export checkpoint %d is not strictly inside (%d,%d)", checkpoint, run.firstHome, run.end)
+	}
+	qaLdExportCrashCut(t, out, run, "crash-new-checkpoint", checkpoint, "partial-checkpoint")
+	replay := qaLdBuildInterruptedReplay(t, run)
+	qaLdWriteReplayEvidence(t, out, replay)
+	t.Logf("exported 6 clean, 3 predeclared crash cuts and interrupted replay evidence to %s", out)
 }
 
 // TestQALargeDirVMImage writes one clean deep large_dir image for the
