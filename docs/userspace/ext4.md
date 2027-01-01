@@ -213,8 +213,8 @@ root-growth, hash/collision, rollback, crash-cut, corruption, lifecycle
 and host 10k/100k workload tests for M8d. `test-ext4-large-dir-fixtures`
 builds fresh explicit-feature `large_dir` and unsigned-hash images in the
 pinned e2fsprogs container and checks them with `e2fsck -fn`, `debugfs`
-and raw geometry. `test-ext4-large-dir-mutations` exports four clean
-depth-0/1/2 and CRC16 images plus deterministic commit/checkpoint cuts
+and raw geometry. `test-ext4-large-dir-mutations` exports six clean
+depth-0/1/2 metadata_csum and CRC16/GDT_CSUM images plus deterministic commit/checkpoint cuts
 and checks them independently. `test-ext4-large-dir-vm` and
 `test-ext4-large-dir-roundtrip` exercise a depth-2 large_dir tree through
 QEMU, Linux 6.12 handoffs and clean remounts. The `large_dir` gates are

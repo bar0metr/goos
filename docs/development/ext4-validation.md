@@ -1681,7 +1681,27 @@ structurally valid directory; unsigned fixtures are generated fresh in
 the pinned container rather than committed bytes; crash cuts model the
 JBD2/sector/flush boundaries, not arbitrary storage-controller reorder;
 SipHash, 1/2 KiB RW, `meta_bg`, resize, MMP/M8e and persistent-root work
-remain out of scope.
+remain out of scope. Three narrow reader-validation limits are also
+recorded: the new collision/ancestor/out-of-range and index-like-leaf
+checks are exercised alongside existing node self-cycle, bad-pointer,
+ordering, checksum and non-index-intermediate negatives rather than one
+dedicated test per branch; a no-checksum all-unused leaf whose name_len
+is zero has the same bytes as an index block and is therefore rejected as
+corrupt under ADR 0240 (no fixture requires accepting that shape); and
+baseline run-wrapper `head` files record the invoking candidate checkout,
+not the detached baseline worktree. The baseline commands ran in
+`/Volumes/Data/git/goos-m8d-baseline` at `f0b4b978` with a copied harness,
+and the baseline-only 100k failure at index 58046 confirms which writer
+ran; future benchmark wrappers should record the baseline worktree SHA
+and harness hash explicitly.
 
-Independent acceptance: QA final audit and fresh `dept-review` verdicts
-are recorded in the closure commit after this record.
+Independent acceptance (2027-01-01). QA task-9 reviewed final docs HEAD
+`a23cee9` and tested code/test `adae1995` against the original D01–D10
+requirements and returned **DONE / ACCEPT**: D01–D10 PASS, no blocking
+findings, with N-01 requiring these verdicts to be recorded in the final
+docs-only closure commit. Fresh `dept-review` task-10 returned
+**ACCEPT for DONE/push**, no blocking findings; its advisory to correct
+the "four clean" user-doc wording is fixed in this commit, and its other
+advisories are recorded in the limits above. Final HEAD after this
+docs-only verdict commit is the tested `adae1995` tree plus documentation
+changes only.
