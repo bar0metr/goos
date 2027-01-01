@@ -1834,18 +1834,17 @@ with that exact canonical shape is accepted at leaf positions in
 `lookupIndexed`, `dxDescend` and `findIndexed`. Metadata_csum leaves,
 noncanonical partial shapes and actual index blocks stay corrupt. For
 ReadDir the shape is ambiguous with a zeroed index node, so indexed
-CRC16 walks lazily build a role bitmap from the validated root, marking
-non-root index blocks at levels 1 through `levels` and rejecting invalid,
-duplicate or cyclic references. A canonical block is skipped as empty
-only when no index role bit is set; a zeroed intermediate node still
-falls through to `parseDxEntries` and returns corrupt. The bitmap is
-allocation-free for linear, metadata_csum and normal CRC16 directories
-without the canonical shape, and bounded by `(maxDirBlocks()+1)/8`:
-at most 64 KiB ordinary or 128 KiB large_dir at 4 KiB blocks. A canonical
-leaf beyond that bound returns corrupt instead of allocating more.
+CRC16 walks originally used a role bitmap. That bitmap allocated
+`(blocks+7)/8` bytes, so the final §17.2 iteration below replaced it
+with call-local reusable buffers and bounded index checks: no temporary
+allocation depends on directory block count. A zeroed intermediate node
+still returns corrupt, metadata_csum and linear paths are unchanged,
+and the guard for directories beyond `maxDirBlocks()+1` remains.
 `qa_large_dir_empty_leaf_test.go` covers the Linux shape, metadata_csum
-rejection, three noncanonical shapes and a zeroed intermediate index node;
-all four pass.
+rejection, three noncanonical shapes and zeroed intermediate index nodes
+at depths 1 and 2; the final iteration adds positive depth 1 and 2
+fixtures, the threshold full-validation branch, allocation measurements
+and the size-boundary behavior test.
 
 #### Frozen corrective gates and preserved earlier evidence
 
@@ -1911,12 +1910,12 @@ invocations failed on the private harness command before exercising a
 leaf and were not product evidence. Remaining limits: the Linux
 reproduction proves the ordinary reverse-order unlink lifecycle on one
 pinned kernel and fixture; other noncanonical empty shapes, metadata_csum
-zero blocks and zeroed intermediate nodes stay rejected. The role bitmap
-is capped at the GoOS directory size bound; a canonical empty leaf in a
-larger read-only CRC16 indexed directory returns corrupt instead of
-allocating beyond the cap. Crash cuts still model JBD2/flush/sector
-boundaries rather than arbitrary controller reorder. PVE/KVM remains
-covered by the follow-up below.
+zero blocks and zeroed intermediate nodes stay rejected. The earlier
+role-bitmap allocation was removed by the final §17.2 iteration below:
+its oversized-directory bound remains on the canonical branch, and the
+replacement uses only fixed call-local buffers. Crash cuts still model
+JBD2/flush/sector boundaries rather than arbitrary controller reorder.
+PVE/KVM remains covered by the follow-up below.
 
 Independent corrective acceptance. QA task-15 verified F-01/F-02/F-03,
 compatibility and the frozen gates, then returned INCOMPLETE only for
@@ -1927,22 +1926,16 @@ B-01 and returned **DONE / ACCEPT** on current HEAD `f1eee1b2` (task-17
 rechecked the four artifacts, SHA256SUMS, raw block difference, meta,
 event trace and docs). Fresh `dept-review` task-16 returned **ACCEPT for
 DONE/push** with no blocking findings on the same HEAD. Its nonblocking
-advisories remain visible rather than waived: the replay trace currently
-labels the journal-superblock write inside the log as `log copy` because
-its classifier tests `log.inLog` first; offsets, block numbers, raw
-images, meta and the retirement assertions are correct, and the trace is
-not the authority for phase or retirement. The positive canonical-leaf
-fixture is depth 0; depth-1 zeroed-node rejection is tested, while the
-successful role-bitmap path at depth 1 or 2 has only code and broader
-gate coverage, not a dedicated positive fixture. The
-`blocks > maxDirBlocks()+1` rejection has arithmetic/code coverage, not
-a behavioral fixture. A crash image alone cannot tell a fully landed
-commit write before F2 from the post-F2 snapshot: their bytes are
-identical. Durability comes from the writer-side event analysis and the
-retained trace; the raw checker derives journal/home state from the
-image and checks recorded event/cut consistency. PVS was not rerun and
-the benchmark figures remain pre-corrective descriptive host evidence;
-both limits are stated above.
+advisories were recorded rather than waived. The final §17.2 iteration
+below corrects the replay trace's journal-superblock classification,
+adds positive canonical-leaf fixtures at depths 1 and 2, replaces the
+role bitmap, adds a behavioral size-limit boundary test, and runs
+isolated PVS on the new tracked candidate. A crash image alone cannot
+tell a fully landed commit write before F2 from the post-F2 snapshot:
+their bytes are identical. Durability comes from the writer-side event
+analysis and the retained trace; the raw checker derives journal/home
+state from the image and checks recorded event/cut consistency. Benchmark
+figures remain pre-corrective descriptive host evidence.
 
 ### Proxmox KVM follow-up
 
@@ -1991,3 +1984,217 @@ does not run the M8d deep large_dir cascade on PVE; the deep-tree guest
 evidence remains the pinned TCG QEMU VM, roundtrip and RW tests above.
 The M8d 10k/100k GoOS core benchmark numbers remain host file-backed
 measurements, not KVM/VFS measurements.
+
+### Final §17.2 memory correction (post-5adcf5ee)
+
+The final narrowly scoped iteration started at
+`5adcf5ee8074ba62554c1bb8db17ded9659439b4`. Earlier D06 findings F-01,
+F-02 and F-03 were accepted and closed and their replay assertions were
+not reopened. This iteration restores the M2 rule in Master
+Specification §17.2, "No allocation proportional to directory size."
+The prior `readDirIndexBitmap` allocated `make([]byte,(blocks+7)/8)` on
+the first canonical empty CRC16 leaf, retained that allocation for the
+ReadDir call and repeated it across paged ReadDir and PrefetchDir calls.
+
+Tested code/test candidate is
+`39af51d5b1a02e6650ea9d6f14f4cbdd29d34847` (tree
+`5a218d1daede3f19cdde0173c4203547e0872944`), committed with the
+Dmitry Shabalin identity. Production changes are limited to
+`userspace/ext4/dir.go`; tests changed in
+`qa_large_dir_empty_leaf_test.go`, `qa_large_dir_features_test.go` and
+`qa_large_dir_replay_test.go`. Lookup, descent, writer and
+metadata_csum behavior are unchanged.
+
+#### Bounded design and cost
+
+`readDirIndexBitmap`, `markReadDirIndexBlock` and the directory-sized
+slice are removed. `ReadDir` keeps only call-local state: up to three
+lazily allocated reusable block buffers (root, depth 1, depth 2; at most
+3*4096 = 12 KiB at 4 KiB blocks), a fixed `[3]uint64` ancestor path and
+two counters. `dirBlockInto` copies through the existing bounded block
+cache into a caller buffer; no FS field, shared scratch buffer, closure,
+recursive goroutine or cross-call cache is introduced. Index buffers die
+with the ReadDir call. Existing per-block copies made by the ordinary
+ReadDir leaf scan are unchanged.
+
+`readDirIndexRoot` validates block 0 with `dxRoot` and
+`parseDxEntries` once per call. For the first T canonical blocks,
+`readDirIndexNode` classifies a candidate on demand: a depth-0 tree has
+no non-root index node; depth 1 scans root children; depth 2 scans root
+children and parses every depth-1 node into the reused buffer, checking
+child bounds, self references and parsing limits/order. A candidate
+that is a reachable index position falls through to the existing
+indexed path, so a zeroed intermediate node returns KindCorrupt. A
+candidate outside index positions is skipped as an empty leaf. T is the
+no-checksum dx node entry limit, `(blockSize - dxNodeEntries)/8`: 511
+at 4096-byte blocks.
+
+After T canonical blocks in one ReadDir call,
+`validateReadDirIndexTree` and `validateReadDirIndexDepth` perform one
+bounded DFS over every reachable index position at depths 1..levels.
+Each node must be a noncanonical index block satisfying
+`parseDxEntries`; every child must be in `1..blocks-1` and must not
+equal any ancestor in the fixed path. At the deepest index level leaf
+pointers receive the same bounds and ancestor checks without reading
+leaves. Success sets `indexValidated`, and all remaining canonical
+blocks in that call are skipped without another walk.
+
+Let R be root entries and N the node entry limit. An on-demand depth-2
+check reads at most R parent blocks and performs at most R*N entry
+checks; depth 0/1 checks are bounded by R. At most T on-demand checks
+precede one full validation; the full depth-2 pass is bounded by
+O(R*N*N) leaf-pointer checks and O(R*N) node reads (at 4 KiB CRC16,
+R is at most 508 and N is 511). The per-call cost is
+`min(E*Q, T*Q + V)`, where E is canonical blocks encountered, Q one
+on-demand check and V one full pass. Thus the worst case is about twice
+one full index walk; a single emptied leaf pays only one parent scan,
+and repeated PrefetchDir batches recompute locally without shared
+state. The canonical branch retains the `blocks > maxDirBlocks()+1`
+corrupt guard before allocating root scratch.
+
+Accepted tradeoff: the old bitmap also rejected duplicate index
+references across siblings/cousins. Global duplicate detection needs
+memory proportional to the number of index blocks or quadratic
+cross-parent scanning. The bounded replacement drops that ReadDir
+duplicate check; ancestor/self cycles are rejected, Lookup/descent keep
+their existing cycle checks, and a duplicate zeroed node is invalid at
+every reachable index position. This is recorded as a limit, not
+hidden.
+
+#### Empty-leaf, threshold, boundary and cost coverage
+
+Positive fixtures at `indirect_levels` 1 and 2 (the latter with
+large_dir) start from real one-entry leaves, remove their names through
+production `Unlink` on fresh inode handles, `Sync`, clean `Unmount`,
+replace the target leaf with the exact canonical Linux empty shape,
+mount fresh and exercise the full lifecycle. Tests cover missing and
+remaining Lookup, file types and inode numbers, ReadDir, PrefetchDir,
+paged limits 1/7/64/256, cursors at, before and across the empty leaf,
+Create reinsertion into that leaf without growth or root changes,
+directory inode identity, root/node/key structure, Sync, `checkVolume`
+and a zero-write clean read-only remount with exact lists. Depth 1 uses
+two index nodes and seven one-entry leaves in 10 blocks; depth 2 uses
+large_dir, two depth-1 nodes, three depth-2 nodes and seven one-entry
+leaves in 10 blocks.
+
+Zeroed intermediate nodes are rejected by Lookup and ReadDir at depths
+1 and 2. Two threshold fixtures use 515 one-entry leaves (518 blocks at
+depth 1, 519 blocks at depth 2), with 512 target leaves emptied and
+three live entries interleaved at leaf indices 0, 255 and 511. The 512th
+canonical block crosses T and runs the full-validation branch. Both
+fixtures verify exact live lists and cursors across ReadDir/PrefetchDir
+and paged limits. Afterward, replacing an index-node ancestor of live
+leaf 512 with canonical zero bytes makes Lookup and ReadDir return
+KindCorrupt even though hundreds of valid canonical leaves precede it.
+
+Allocation and traversal measurements below use a warm block cache,
+same-shaped canonical and noncanonical controls, `testing.AllocsPerRun`
+and `runtime.MemStats.TotalAlloc` over 32 reads; the fixture log also
+checks repeated PrefetchDir passes. The noncanonical control changes
+only the target leaf's `name_len` from 0 to 1, so baseline per-block
+`dirBlock` copies cancel. Values are deterministic on this host:
+
+| Fixture | Blocks | Entries | ReadDir allocs canonical / control / delta | Bytes canonical / control / delta |
+|---|---:|---:|---|---|
+| depth 1 canonical | 10 | 6 | 24 / 22 / 2 | 49,616 / 45,504 / 4,112 |
+| depth 2 large_dir canonical | 10 | 3 | 27 / 22 / 5 | 53,744 / 45,504 / 8,240 |
+| depth 2 large_dir canonical, wider | 13 | 6 | 33 / 28 / 5 | 66,080 / 57,840 / 8,240 |
+| wide shallow control | 10 | 9 | 22 / not applicable / 0 | 45,504 / not applicable / 0 |
+
+The depth-2 10-block and 13-block fixtures have the same index fanout
+and add three directory blocks; both allocation deltas remain 5 and
+both byte deltas remain 8,240 (about two fixed 4 KiB index buffers plus
+small accounting), while total ReadDir bytes rise with the ordinary
+per-block copies. The earlier `(blocks+7)/8` bitmap would add 1,536
+more bytes at 13 blocks than at 10 before scaling further. Measured
+canonical-check byte deltas are bounded by 13,312 bytes and count deltas
+by 6. Threshold fixtures (518/519 blocks, full validation triggered)
+show allocation deltas of 3 and 4, also within 6. After warm-up all
+fixtures show zero device cache reads and zero prefetch device reads;
+prefetch still performs 10 fetches for 10 passes. The 50-read elapsed
+logs were 0.22-1.31 ms across fixtures and are descriptive only, not a
+timing gate. Heap-live snapshots were negative because of GC and are
+logged without assertion; the static bound is the call-local 12 KiB of
+index buffers, discarded at return. There is no persistent or shared
+retention.
+
+`TestQALargeDirGrowDirMaxBlocksBoundary` adds behavioral coverage of
+the supported size limit without a huge image: for ordinary and
+large_dir volumes, both metadata_csum and CRC16, it copies the root
+inode with `Size = maxDirBlocks*blockSize`, calls production `growDir`,
+and requires KindNoSpace, zero/nil result, unchanged size and Blocks512,
+zero device writes, unchanged free-block/free-inode counts and ReadyRW
+state. The prior arithmetic `TestQALargeDirMaxDirBlocksCap` remains.
+
+Replay trace correction: `qaLdWriteReplayEvidence` now tests the
+journal-superblock offset before `log.inLog`, so events 15 and 17 are
+`journal superblock` instead of `log copy`; a self-check refuses to
+write the trace if any journal-superblock-offset event or the retirement
+event lacks that class. The persistent evidence was regenerated at
+`.dsh/runs/m8d/20270101-185242-final-replay-evidence.m8d-ev.5yW7wV`
+(rc 0, 11 s) and is archived at
+`.dsh/runs/m8d/corrective/replay-evidence/replay/`. Raw committed cut,
+interrupted image and meta are byte-identical to the prior accepted
+evidence (`71bee7c8...ef4fe`, `d8be625d...32620f`,
+`51fd3dae...a13f`); only the trace classification changed. New
+`replay-events.tsv` SHA-256 is
+`976a5e3d329b5cdf7db2da142465d7d51d2d1a1da583eb14b14716a57b28d56a`;
+the prior trace (`2b86e5d7...c08b6`) is retained under
+`corrective/replay-evidence-before-trace-fix/`.
+
+#### Frozen gates and isolated PVS-Studio
+
+The frozen candidate has full logs and exit-code artifacts under
+`.dsh/runs/m8d/`:
+
+| Gate / check | Frozen result | Evidence directory |
+|---|---|---|
+| focused empty-leaf, boundary, allocations, threshold and replay | PASS, 2 s; 12 tests, all listed measurements and zeroed-node checks | `20270101-185326-final-focused-all.m8d-ev.ThVre9` |
+| `make lint` | PASS, 82 s | `20270101-185331-final-lint.m8d-ev.mQNM5v` |
+| `make docs` (before corrective documentation edits) | PASS, 64 s | `20270101-185454-final-docs.m8d-ev.g5m4GE` |
+| `make test-resource-policy` | PASS, 50 s | `20270101-185559-final-test-resource-policy.m8d-ev.6xiBtV` |
+| `make test-concurrency-audit` | PASS, 52 s | `20270101-185650-final-test-concurrency-audit.m8d-ev.f6mpyE` |
+| `make test-ext4-large-dir-unit` | PASS, 28 s | `20270101-185745-final-test-ext4-large-dir-unit.m8d-ev.O67HxA` |
+| `make test-ext4-unit` | PASS, 92 s; ext4 80.2 s plus ext4vol/fsdetect/volume/diskcompose | `20270101-185817-final-test-ext4-unit.m8d-ev.rhIofm` |
+| `make test-ext4-concurrency` | PASS, 1289 s under `taskpolicy -a`; equivalence 6.78 s + host 0.44 s; race ext4 1268.247 s, cmd/ext4 1.299 s | `20270101-190248-final-test-ext4-concurrency.m8d-ev.NSusn2` |
+
+Isolated PVS-Studio was run on the clean tracked candidate with
+`run.py isolated --keep-intermediate-files`. Runner status 1 is the
+expected analyzer warnings status: report
+`.dsh/runs/m8d/20270101-190001-final-pvs-isolated.m8d-ev.VJXwIM`
+(131 s), report directory
+`build/pvs/20270101T160002Z-isolated-8lrqqpup`. `run.json` records
+HEAD `39af51d5`, `dirty: false`, GOWORK off and 2,280 tracked files;
+1243 unique project paths were analyzed. The prior scan at `adae1995`
+had 1241 paths; the two added paths are the tracked test files
+`qa_large_dir_empty_leaf_test.go` and `qa_large_dir_replay_test.go`
+added by the D06 corrective commits. All log-summary error counters are
+zero: 0 package, 0 SSA, 0 blank paths, 0 read failures, 0 outside entries;
+`xattrw_test_seen: true`. The report has 24 records
+(V8009 14, V8022 7, V8001 2, V8005 1); after normalizing temporary
+snapshot roots, the (rule, level, message, relative path) set is exactly
+the same 24 records as the prior `adae1995` report. `dir.go` contains
+only the already-present V8022 unused `dir` parameter warning; the
+modified tests produce no warning and no new record appears.
+
+Reuse and limits. Earlier D06 raw replay, crash cuts, VM, QEMU
+roundtrip, RW/stress, KVM ext4-bench and benchmark evidence are reused
+because the new production delta is limited to ReadDir's no-csum
+canonical-empty-leaf branch; metadata_csum, linear and normal ReadDir
+paths do not enter it. The focused tests, affected full ext4 unit suite,
+race/concurrency gate, resource-policy and concurrency audit on the
+frozen candidate confirm that equivalence; the mutation/D06 raw images
+were preserved byte-identically and only the trace label changed. No
+unnecessary full-suite repetition was performed. Remaining limits:
+ReadDir does not globally detect duplicate sibling/cousin index
+references; ancestor and self cycles are rejected and Lookup unchanged.
+The on-demand phase costs up to R parent buffer reads per canonical
+block for the first T blocks; the full-validation threshold bounds the
+amortized worst case to about twice one full index walk, not linear in
+the number of canonical leaves. A full-validation pass may check up to
+R*N*N leaf pointers at the format maxima; the measured fixtures are
+small, so that worst-case arithmetic is bounded by fanout and depth and
+is not a large-directory timing measurement. Index buffers use up to
+12 KiB temporary heap per ReadDir call only on canonical handling and
+retain nothing. Linux canonical-leaf reproduction remains one pinned
+kernel and fixture.

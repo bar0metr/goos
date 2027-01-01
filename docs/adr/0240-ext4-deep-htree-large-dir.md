@@ -113,14 +113,51 @@ record, name_len 0 and file_type 0, with zero bytes after the header.
 Those bytes equal an all-zero index node. Lookup, find and descent accept
 this canonical shape only at a leaf position; an actual index node or a
 metadata_csum leaf still fails. ReadDir distinguishes the two cases by
-tree role. When a CRC16 indexed walk meets the canonical shape, it lazily
-walks non-root index levels from the validated root into a temporary
-role bitmap. Only a logical block absent from that bitmap is skipped as
-an empty leaf; a zeroed intermediate index node stays corrupt. The
-bitmap is bounded by `maxDirBlocks()+1`: at most 64 KiB without large_dir
-or 128 KiB with it at 4 KiB blocks. Only a CRC16 indexed directory that
-contains the canonical shape allocates it. Linear, metadata_csum and
-other indexed directories keep the existing walk and allocations.
+tree role without allocating memory proportional to the directory.
+All state lives in the calling ReadDir: a `[3][]byte` of lazily
+allocated, reusable block buffers (root, depth 1 and depth 2, at most
+three blocks: 12 KiB at 4 KiB blocks), a `[3]uint64` ancestor path and
+two counters. No FS field or shared scratch cache is added.
+
+The first T canonical blocks, where T is the no-checksum dx node entry
+limit (511 at 4 KiB), are classified on demand. The root is read into
+buffer 0 and validated once. A depth-1 candidate is an index node if it
+matches a root entry; a depth-2 candidate is an index node if it matches
+a root entry or an entry of a root child index node. The depth-1 parents
+are parsed with `parseDxEntries`, their buffers are reused, and all
+child bounds and self references are checked. A candidate that matches
+an index position falls through to the existing `isIndexNode` and
+`parseDxEntries` path, which rejects a zeroed node as corrupt. Any other
+canonical block is an empty leaf and is skipped.
+
+After T canonical blocks, one bounded depth-first pass validates every
+reachable index position at depths 1 through `levels`. It requires each
+node to be a noncanonical index block satisfying `parseDxEntries`, checks
+every child bound and rejects any child equal to an ancestor on the
+`[3]uint64` path. At the deepest index level it validates leaf pointers
+without reading leaves. On success, the remaining canonical blocks in
+that ReadDir call are skipped without another walk.
+
+Let R be the root entry count and N the node entry limit. An on-demand
+depth-2 check reads at most R parent blocks and performs at most R*N
+entry checks; at most T such checks precede one full validation. The
+full depth-2 pass is bounded by the same index fanout (at 4 KiB CRC16,
+R is at most 508 and N is 511). The per-call index-check work is
+therefore bounded by `min(E*Q, T*Q + V)`, where E is the number of
+canonical blocks met, Q one on-demand check and V one full pass. This
+keeps the worst case within about twice one full index walk while a
+single emptied leaf pays only one parent scan. Buffers are reused per
+depth, die when ReadDir returns, and retain nothing across calls.
+
+The canonical branch keeps the `blocks > maxDirBlocks()+1` corrupt
+guard. Linear, metadata_csum and indexed directories without a canonical
+block do not allocate these buffers or enter the helpers. Ancestor and
+self cycles are rejected. Global detection of duplicate index references
+across siblings or cousins was dropped with the bitmap: proving global
+uniqueness needs storage proportional to the index count or quadratic
+cross-parent scans. A duplicated zeroed node is still invalid at every
+reachable index position, and Lookup/descent retain their existing cycle
+checks.
 
 ## Consequences
 
@@ -129,9 +166,10 @@ or 507 nodes of 510 leaves at indirect_levels 1; large_dir adds a third
 index level and lifts the size cap to 4 GiB. The reader, cursor order,
 prefetch bounds, M3 read barriers and owner serialisation stay as they
 were. Every new index or leaf is listed as a skipped index node or leaf
-block by the existing walk. ReadDir adds only the lazy role check above
-for a canonical all-unused CRC16 leaf; it does not change listing order
-or the protocol cursor.
+block by the existing walk. ReadDir adds only the bounded call-local
+check above for a canonical all-unused CRC16 leaf; it does not change
+listing order or the protocol cursor. No temporary allocation depends
+on the directory's block count.
 
 CRC16/GDT_CSUM volumes have no directory checksum. A logically valid
 but altered hash, separator or entry in such a directory can therefore
