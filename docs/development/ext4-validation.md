@@ -1608,3 +1608,80 @@ and includes shared test-process heap overhead.
 PVE/KVM is unavailable from this host: `PVE_HOST` in the local environment
 refuses connections and `make pve-doctor` timed out. PVE/KVM performance
 results are therefore NOT RUN; all guest evidence here is TCG QEMU.
+
+### Final frozen candidate and closure record
+
+Final code/test candidate: `adae1995db5ff142a384a56815ddbf0bf27eb93b`
+("test: simplify crash cut export"), with production source identical to
+`2abda567489947ee8386377f3413407917e0a0a5`. The two corrective test
+commits are `24a33ff8c167e60f3e58403a71cd5cfccd1a2849` (CRC16 deep
+transitions and unsigned fixture provenance) and `adae1995`. The final
+documentation-only commit is recorded in the closure entry below. Base:
+`f0b4b978ea52dad8c14f31d462527cf79ddf1960`.
+
+| Gate / check | Frozen result | Evidence under `.dsh/runs/m8d/` |
+|---|---|---|
+| `make test-ext4-unit` | PASS on `adae1995`, rc 0, 560 s; ext4 510 s | `20270101-142640-suite-test-ext4-unit.m8d-ev.j2gsE3` |
+| `make test-ext4-large-dir-unit` | PASS on `adae1995`, rc 0, 133 s; includes 3 new CRC16 deep tests | `20270101-141859-suite-test-ext4-large-dir-unit.m8d-ev.Uq4lQc` |
+| `make test-ext4-large-dir-fixtures` | PASS on `adae1995`, rc 0, 56 s; fresh pinned `large_dir` and unsigned legacy/half_md4/tea fixtures with high-byte names | `20270101-142112-suite-test-ext4-large-dir-fixtures.m8d-ev.Q1SRrV` |
+| `make test-ext4-large-dir-mutations` | PASS on `adae1995`, rc 0; 6 clean images (incl. `clean-crc16-node-d1`, `clean-crc16-large-d2`) + 3 deterministic crash cuts, raw validator, pinned e2fsck/debugfs replay, raw inputs unchanged, 5 negative controls | `20270101-143601-suite-test-ext4-large-dir-mutations.m8d-ev.Z8cst1` |
+| `make test-ext4-large-dir-vm` | PASS on `adae1995`, rc 0, 74 s under `taskpolicy -a`; 1 QEMU TCG boot | `20270101-142209-suite-test-ext4-large-dir-vm.m8d-ev.HLdsyd` |
+| `make test-ext4-large-dir-roundtrip` | PASS on `adae1995`, rc 0, 197 s under `taskpolicy -a`; Linux 6.12 -> GoOS -> Linux -> GoOS depth-2 handoff, dirty cut preserved and recovered, 6 QEMU TCG launches | `20270101-142323-suite-test-ext4-large-dir-roundtrip.m8d-ev.Gxnhkj` |
+| `make test-ext4-mutations` | PASS on `391927d`, rc 0, 680 s; production source identical to `adae1995`, selected tests/fixtures unchanged | `20261230-233909-frozen-test-ext4-mutations.m8d-ev.fdVF7R` |
+| `make test-ext4-rw` | PASS on `391927d`, rc 0, 352 s under `taskpolicy -a`; production source identical to `adae1995` | `20261230-235037-frozen-test-ext4-rw.m8d-ev.0P5cHp` |
+| `make test-ext4-stress` | PASS on `391927d`, rc 0, 329 s under `taskpolicy -a`; production source identical to `adae1995` | `20261230-235646-frozen-test-ext4-stress.m8d-ev.nljUZx` |
+| `make test-ext4-concurrency` | PASS on `24a33ff` (test-only delta from `adae1995`), rc 0, 1248 s under `taskpolicy -a`; equivalence plus race ext4 1227 s, cmd/ext4 1.3 s | `20270101-135538-suite-test-ext4-concurrency.m8d-ev.9osclV` |
+| `lint`, `docs`, `test-resource-policy`, `test-concurrency-audit` | PASS on `24a33ff`, rc 0; test-only delta to `adae1995` | `.dsh/runs/m8d/suite-20270101-125321.log` and matching `suite-*` directories |
+| PVS-Studio isolated | 1241 paths, 24 records, 0 technical, 0 package/SSA/read failures; same 24-record set as the prior M8c report, no report from new files | `20270101-144402-pvs-isolated-final.m8d-ev.gz1jBM`; report `build/pvs/20270101T114403Z-isolated-gbidsaw5` |
+
+The `24a33ff` suite also passed every affected modern-feature regression
+on the same package state: `test-ext4-{xattr,orphan,uninit,sparse-super2}`
+unit, fixtures, mutations, VM and roundtrip gates, each with rc 0 and its
+own `20270101-*` evidence directory. The full 26-line suite record is
+`.dsh/runs/m8d/suite-20270101-125321.log`; the final test-commit suite
+record is `.dsh/runs/m8d/suite-20270101-141859.log`. Production files in
+`24a33ff` and `adae1995` are identical to `391927d`'s production files.
+
+Corrective audit findings. F-01 (Medium) is closed by
+`qa_large_dir_crc16_test.go`: CRC16 depth-1 node split with root room,
+CRC16 ordinary depth-1 max-depth ENOSPC with byte-identical untouched
+image, and CRC16+large_dir root growth 1->2 plus node/leaf split and a
+clean writable remount, all through production `Create`/link paths. The
+independent mutations inventory now also checks two CRC16 clean deep
+images through the raw validator and pinned e2fsck/debugfs. F-02 (Low) is
+closed by fresh pinned unsigned legacy, half_md4 and tea fixtures with
+high-byte names, `e2fsck -fyD/-fn` and `debugfs htree_dump` validation,
+with SHA-256 values logged by the fixture gate. F-03 (frozen evidence
+binding) is closed by rerunning all five new M8d gates and the full
+`test-ext4-unit` on `adae1995`; the affected-family suite ran on
+`24a33ff`, whose only later delta is one dead branch removed in the
+skipped export test. F-04 is this closure record and the independent
+verdicts below.
+
+Benchmark conclusions: on the same pinned 10k image with `taskpolicy -a`,
+candidate and baseline medians agree within 2% in every phase; 100k
+candidate completes five rounds at depth 1 and is candidate-only because
+the baseline writer stops at 507 leaf entries (index 58046). All timing
+is host file-backed core evidence, not KVM/VFS. `tools/pve-ext4` and
+`make pve-doctor` remain NOT RUN because the configured PVE host is
+unreachable from this checkout.
+
+Total QEMU TCG launches in this task's gate runs: 46 (21 for the five
+new M8d VM/roundtrip gates across three candidate freezes, 24 affected
+xattr/orphan/uninit/sparse VM and roundtrip boots, 1 RW boot); 0 QEMU
+attempts were invalid. One `test-ext4-concurrency` attempt was invalid
+because the host shut down (signal 15, no exit-code artifact); attempt 2
+passed. One fixture gate invocation failed before Docker started
+(Colima was stopped); after preflight restart it passed.
+
+Remaining limits: `maxDirBlocks` caps are verified by arithmetic tests,
+not an end-to-end 2 GiB/4 GiB directory; CRC16/GDT_CSUM has no
+directory-block checksums and cannot detect every logically altered but
+structurally valid directory; unsigned fixtures are generated fresh in
+the pinned container rather than committed bytes; crash cuts model the
+JBD2/sector/flush boundaries, not arbitrary storage-controller reorder;
+SipHash, 1/2 KiB RW, `meta_bg`, resize, MMP/M8e and persistent-root work
+remain out of scope.
+
+Independent acceptance: QA final audit and fresh `dept-review` verdicts
+are recorded in the closure commit after this record.
